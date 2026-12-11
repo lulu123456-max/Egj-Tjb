@@ -1,0 +1,22 @@
+# ---- MIDAS Civil 大文件（分析结果/缓存，单文件可达 GB 级，GitHub 不收） ----
+*.CA6
+*.OUT
+*.out
+
+# ---- Office 临时文件 ----
+~$*
+*.tmp
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# ---- 系统/编辑器 ----
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
