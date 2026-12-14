@@ -30,7 +30,10 @@
 | 文件 | SHA-256 |
 | --- | --- |
 | `TJB.mcb` | `5a85d090850c7bbf78475dbb4269f9d92c29ef8de77a1dcd96e1840a5f3fb0d5` |
-| `TJB.mct` | `06fbb04c368c84d3260728bff25e2c65919bdaa0324267971f14c0984e8b695d` |
+| `TJB.mct` | `64299f8407b31c9201df8b47fe9d3bc006baff5cefa8f2e8bbd765ed89269ae8` |
+
+> 指纹针对仓库中存储的字节。`.mct` 在仓库中以 LF 存储（Windows 导出为 CRLF，
+> 首次入库时已归一化），`.gitattributes` 已固定 `*.mct -text`，新克隆不会再转换。
 
 校验（Git Bash / Linux）：
 
