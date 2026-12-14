@@ -1,0 +1,8 @@
+# MIDAS 二进制模型：不做文本 diff / 行尾转换
+*.mcb binary
+*.bak binary
+*.CA1 binary
+*.TD1 binary
+
+# .mct 为 GBK 编码文本，禁止行尾归一化，保持原始字节
+*.mct -text
