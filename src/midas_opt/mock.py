@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""MockEvaluator：B 侧在没有 MIDAS 时也能跑通全流程。
+"""MockEvaluator：不连 MIDAS 也能按 Spec v1.0 跑通全流程。
 
 设计要点：
-- 完全确定性：同一 layout_id 永远得到同一组指标（用 sha256 派生，不用 random）。
+- 完全确定性：同一 layout_id 永远得到同一组六项应力指标（用 sha256 派生，不用 random）。
+- 指标形状与真实模型一致：value（MPa）、critical_stage（阶段编号）、critical_section（单元号）。
 - 默认不开延迟；需要模拟真实耗时传 delay_s。
 - 可注入固定表（fixtures），用于回归测试。
 """
@@ -13,28 +14,28 @@ import time
 from typing import Callable, Mapping, Sequence
 
 from .contracts import (
-    METRIC_SPEC,
     REQUIRED_METRICS,
     EvalResult,
     Layout,
     MetricValue,
     ModelCapabilities,
-    SPEC_REGISTRY,
     StageInfo,
     Status,
 )
 
-# 每个指标的合成区间（下限, 上限），大致贴着工程量级
+# 六项指标的量级区间（下限, 上限），单位 MPa，大致贴着工程量级
 _RANGES: dict[str, tuple[float, float]] = {
-    "max_pos_stress": (60.0, 260.0),
-    "max_neg_stress": (-240.0, -50.0),
-    "defl_z": (5.0, 180.0),
-    "defl_y": (0.5, 40.0),
-    "guide_defl": (10.0, 220.0),
-    "guide_root_stress": (40.0, 300.0),
-    "pier_reaction": (300.0, 6000.0),
-    "pier_tilt": (0.5, 45.0),
+    "guide_beam.combined_stress_max_abs_mpa": (40.0, 260.0),
+    "guide_beam.shear_stress_max_abs_mpa": (10.0, 120.0),
+    "main_girder.main_arch.combined_stress_max_abs_mpa": (50.0, 275.0),
+    "main_girder.main_arch.shear_stress_max_abs_mpa": (10.0, 160.0),
+    "main_girder.tie_beam.combined_stress_max_abs_mpa": (50.0, 275.0),
+    "main_girder.tie_beam.shear_stress_max_abs_mpa": (10.0, 160.0),
 }
+
+_STAGES: tuple[StageInfo, ...] = tuple(
+    StageInfo(name=f"顶推{i * 5}m", index=i) for i in range(1, 15)
+)
 
 
 def _derive(layout_id: str, key: str, low: float, high: float) -> float:
@@ -44,33 +45,12 @@ def _derive(layout_id: str, key: str, low: float, high: float) -> float:
     return low + (high - low) * unit
 
 
-def _mock_stress_detail(layout_id: str, tag: str, unit: str, stages: int) -> dict:
-    """造一份形状正确的应力明细：逐阶段极值 + 最不利单元。"""
-    series = []
-    for index in range(stages):
-        stage = f"顶推{(index + 1) * 10}m"
-        series.append({
-            "stage": stage,
-            "max": round(_derive(layout_id, f"{tag}-max-{index}", 40.0, 260.0), 2),
-            "min": round(_derive(layout_id, f"{tag}-min-{index}", -240.0, -20.0), 2),
-        })
-    worst = max(series, key=lambda item: abs(item["max"]))
-    top = [{
-        "element": f"E{1000 + int(_derive(layout_id, tag + '-e', 0, 500))}",
-        "part": "I",
-        "value": worst["max"],
-        "stage": worst["stage"],
-        "sign": "tension" if worst["max"] >= 0 else "compression",
-    }]
-    return {"component": "Cb(max)", "unit": unit, "series": series, "top": top}
-
-
 class MockEvaluator:
     """实现 contracts.Evaluator 协议。"""
 
     def __init__(
         self,
-        fixtures: Mapping[str, Mapping[str, float]] | None = None,
+        fixtures: Mapping[str, Mapping[str, float | MetricValue]] | None = None,
         *,
         delay_s: float = 0.0,
         est_eval_seconds: float = 0.05,
@@ -85,7 +65,7 @@ class MockEvaluator:
         return ModelCapabilities(
             model_fingerprint="mock",
             coordinates="continuous",
-            stages=tuple(StageInfo(name=f"顶推{i * 5}m", index=i) for i in range(1, 15)),
+            stages=_STAGES,
             support_groups=("临时支撑",),
             simplifications=(),
             fidelity={key: 0.0 for key in REQUIRED_METRICS},
@@ -94,42 +74,52 @@ class MockEvaluator:
 
     def evaluate(self, layout: Layout, *, timeout_s: float = 900.0) -> EvalResult:
         if self._closed:
-            return EvalResult.failed(layout.layout_id(), Status.CANCELLED, reason="closed")
+            return EvalResult.failed(layout.layout_id(), Status.CANCELLED,
+                                     error_code="UNKNOWN_ERROR", reason="closed", recoverable=True)
 
         started = time.perf_counter()
         layout_id = layout.layout_id()
 
         if not layout.piers:
-            return EvalResult.failed(layout_id, Status.INVALID_GEOMETRY, reason="零支墩")
+            return EvalResult.failed(layout_id, Status.INVALID_GEOMETRY,
+                                     error_code="EMPTY_PIERS", reason="零支墩")
 
         if self._delay_s:
             time.sleep(self._delay_s)
             if time.perf_counter() - started > timeout_s:
-                return EvalResult.failed(layout_id, Status.TIMEOUT, reason="mock delay")
+                return EvalResult.failed(layout_id, Status.TIMEOUT,
+                                         error_code="SOLVER_FAILED", reason="mock delay")
 
         metrics: dict[str, MetricValue] = {}
         table = self._fixtures.get(layout_id)
         for key in REQUIRED_METRICS:
-            if table and key in table:
-                value = float(table[key])
+            given = table.get(key) if table else None
+            if isinstance(given, MetricValue):
+                metrics[key] = given
+                continue
+            if given is not None:
+                value = float(given)
             else:
                 low, high = _RANGES[key]
                 value = _derive(layout_id, key, low, high)
-            metrics[key] = MetricValue(value=value, unit=METRIC_SPEC[key]["unit"])
+            stage_no = _STAGES[int(_derive(layout_id, key + "|stage", 0, len(_STAGES) - 0.001))]
+            section = f"E{1000 + int(_derive(layout_id, key + '|section', 0, 500))}"
+            metrics[key] = MetricValue(
+                value=round(value, 2),
+                critical_stage=stage_no.index,
+                critical_section=section,
+            )
 
-        cost = sum(SPEC_REGISTRY[p.spec] for p in layout.piers)
         return EvalResult(
             layout_id=layout_id,
             status=Status.OK,
             metrics=metrics,
-            details={
-                "main_stress": _mock_stress_detail(layout_id, "main", "MPa", 6),
-                "guide_stress": _mock_stress_detail(layout_id, "guide", "MPa", 5),
-            },
-            cost=cost,
             elapsed_s=round(time.perf_counter() - started, 4),
             cached=False,
             diagnostics={"source": "mock", "n_piers": len(layout.piers)},
+            stage_count=len(_STAGES),
+            model_rebuild_success=True,
+            solver="Mock",
         )
 
     def evaluate_many(

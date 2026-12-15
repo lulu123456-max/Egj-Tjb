@@ -1,9 +1,15 @@
 # -*- coding: utf-8 -*-
-"""A 侧评价核心：跑施工阶段分析、导表、聚合成 8 项指标。
+"""A 侧评价核心：跑施工阶段分析、导表、聚合成六项应力指标（Spec v1.0）。
 
 拆成两层：
 1. 纯函数聚合层（可离线单测，不碰网络）；
 2. MapiEvaluator 编排层（负责缓存、超时、错误翻译）。
+
+六项指标口径（docs/MIDAS_API使用笔记.md 第 4 节）：
+- 导梁、主拱、系梁分别在各自结构组内遍历所有单元、所有施工阶段；
+- 组合应力取 Cb(min/max) 与 Cb1~Cb4 的最大绝对值；
+- 剪应力取 Shear-y、Shear-z 的最大绝对值；
+- value 均为全过程最大绝对值（MPa），并记录 critical_stage / critical_section。
 
 已知假设（P0 待实测确认）：
 - `/POST/TABLE` 的响应里直接带 `DATA`，同时可用 `EXPORT_PATH` 落盘；
@@ -22,7 +28,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .contracts import (
     METRIC_SPEC,
-    SPEC_REGISTRY,
+    ContractError,
     EvalResult,
     Layout,
     MetricValue,
@@ -36,10 +42,15 @@ from .support_mapper import map_layout
 
 logger = logging.getLogger(__name__)
 
-TABLE_DISP = "Displacements(Global)"
 TABLE_STRESS = "BeamStress"
-TABLE_REACTION = "Reactions(Global)"
-TABLE_REACTION_ALT = "Reactions"
+
+#: 组合应力候选列；实际取所有出现列中的最大绝对值（Cb(min/max) 或 Cb1~Cb4 优先）。
+COMBINED_STRESS_COMPONENTS = (
+    "Cb(min/max)", "Cb(max/min)", "Cb(max)", "Cb(min)", "Combined(max)",
+    "Cb1(-y+z)", "Cb2(+y+z)", "Cb3(+y-z)", "Cb4(-y-z)",
+    "Bend(+z)", "Bend(-z)", "Bend(+y)", "Bend(-y)", "Axial",
+)
+SHEAR_STRESS_COMPONENTS = ("Shear-y", "Shear-z")
 
 
 # --------------------------------------------------------------------------
@@ -60,118 +71,39 @@ def _stage_of(row: Mapping[str, Any]) -> str | None:
     return None
 
 
-def aggregate_extreme(rows: Iterable[Mapping[str, Any]], component: str, *,
-                      want_max: bool = True, absolute: bool = False,
-                      entity_key: str = "Node", unit: str = "") -> MetricValue | None:
-    """在行集里取某分量的极值（可带符号比较，也可按绝对值）。"""
-    best: tuple[float, float, str | None, str | None] | None = None
-    for row in rows:
-        raw = _to_float(row.get(component))
-        if raw is None:
-            continue
-        score = abs(raw) if absolute else raw
-        if best is None or (score > best[0] if want_max else score < best[0]):
-            best = (score, raw, _stage_of(row), str(row.get(entity_key, "")) or None)
-    if best is None:
-        return None
-    return MetricValue(value=best[1], unit=unit, stage=best[2], entity=best[3])
+def aggregate_max_abs(
+    rows: Iterable[Mapping[str, Any]],
+    components: Sequence[str],
+    *,
+    entity_key: str = "Elem",
+    stage_index: Mapping[str, int] | None = None,
+) -> MetricValue | None:
+    """在行集里取指定应力分量的全过程最大绝对值。
 
-
-def aggregate_stress(rows: Iterable[Mapping[str, Any]], *,
-                     entity_key: str = "Elem") -> tuple[MetricValue | None, MetricValue | None]:
-    """从 BEAMSTRESS 行里取最大拉、最大压。优先用组合应力列。"""
-    rows = list(rows)
-    candidates = ["Cb(max)", "Cb(max/min)", "Combined(max)", "Bend(+z)", "Bend(-z)",
-                  "Bend(+y)", "Bend(-y)", "Axial"]
-    positive = None
-    negative = None
-    for component in candidates:
-        if not any(component in row for row in rows):
-            continue
-        positive = aggregate_extreme(rows, component, want_max=True, entity_key=entity_key,
-                                     unit=METRIC_SPEC["max_pos_stress"]["unit"])
-        negative = aggregate_extreme(rows, component, want_max=False, entity_key=entity_key,
-                                     unit=METRIC_SPEC["max_neg_stress"]["unit"])
-        if positive is not None and negative is not None:
-            break
-    return positive, negative
-
-
-def aggregate_reaction(rows: Iterable[Mapping[str, Any]]) -> MetricValue | None:
-    """临时墩最大竖向反力（FZ 绝对值的最大值）。"""
-    best: tuple[float, float, str | None, str | None] | None = None
-    for row in rows:
-        value = _to_float(row.get("FZ"))
-        if value is None:
-            continue
-        if best is None or abs(value) > best[0]:
-            best = (abs(value), value, _stage_of(row), str(row.get("Node", "")) or None)
-    if best is None:
-        return None
-    return MetricValue(best[1], METRIC_SPEC["pier_reaction"]["unit"], best[2], best[3])
-
-
-_STRESS_COMPONENTS = ("Cb(max)", "Cb(min)", "Combined(max)", "Bend(+z)", "Bend(-z)",
-                      "Bend(+y)", "Bend(-y)", "Axial")
-
-
-def _pick_stress_component(rows: Sequence[Mapping[str, Any]]) -> str | None:
-    for component in _STRESS_COMPONENTS:
-        if any(component in row for row in rows):
-            return component
-    return None
-
-
-def build_stress_detail(rows: Iterable[Mapping[str, Any]], *, unit: str = "MPa",
-                        top_n: int = 3) -> dict[str, Any]:
-    """把应力行整理成"每阶段极值序列 + 最不利的 N 个单元"。
-
-    B 侧优化只用标量；这份明细是给人复核、写报告用的，所以按阶段排好、
-    并带上单元号与部位（I/J 端），方便回模型里定位。
+    - components 里出现过的列都会参与比较（如组合应力同时看 Cb(min/max) 与 Cb1~Cb4）；
+    - value 为最大绝对值（MPa）；能对上阶段编号时写 critical_stage，单元号写 critical_section。
     """
     rows = list(rows)
-    component = _pick_stress_component(rows)
-    if component is None:
-        return {"component": None, "unit": unit, "series": [], "top": []}
-
-    order: list[str] = []
-    buckets: dict[str, list[float]] = {}
+    present = [name for name in components if any(name in row for row in rows)]
+    if not present:
+        return None
+    best: tuple[float, str | None, str | None] | None = None
     for row in rows:
-        value = _to_float(row.get(component))
-        if value is None:
-            continue
-        stage = _stage_of(row) or "-"
-        if stage not in buckets:
-            buckets[stage] = []
-            order.append(stage)
-        buckets[stage].append(value)
-
-    series = [
-        {"stage": stage,
-         "max": round(max(buckets[stage]), 3),
-         "min": round(min(buckets[stage]), 3)}
-        for stage in order
-    ]
-
-    ranked: list[tuple[float, float, str, str, str]] = []
-    for row in rows:
-        value = _to_float(row.get(component))
-        if value is None:
-            continue
-        ranked.append((
-            abs(value), value,
-            str(row.get("Elem", "")),
-            str(row.get("Part", "")) or "I",
-            _stage_of(row) or "-",
-        ))
-    ranked.sort(key=lambda item: item[0], reverse=True)
-
-    top = [
-        {"element": element, "part": part, "value": round(value, 3),
-         "stage": stage, "sign": "tension" if value >= 0 else "compression"}
-        for _abs, value, element, part, stage in ranked[:max(1, top_n)]
-    ]
-    return {"component": component, "unit": unit, "series": series, "top": top}
+        stage = _stage_of(row)
+        element = row.get(entity_key)
+        for component in present:
+            raw = _to_float(row.get(component))
+            if raw is None:
+                continue
+            score = abs(raw)
+            if best is None or score > best[0]:
+                best = (score, stage, str(element) if element is not None else None)
+    if best is None:
+        return None
+    stage_no = None
+    if stage_index and best[1] in stage_index:
+        stage_no = int(stage_index[best[1]])
+    return MetricValue(value=round(best[0], 3), critical_stage=stage_no, critical_section=best[2])
 
 
 # --------------------------------------------------------------------------
@@ -179,11 +111,19 @@ def build_stress_detail(rows: Iterable[Mapping[str, Any]], *, unit: str = "MPa",
 # --------------------------------------------------------------------------
 @dataclass
 class MonitorPlan:
-    """哪些组参与哪项指标。名称匹配，大小写/空格不敏感。"""
+    """六项应力指标分别从哪些结构组取。名称匹配，大小写/空格不敏感。"""
 
-    main_groups: tuple[str, ...] = ("主梁", "系梁", "拱肋")
     guide_groups: tuple[str, ...] = ("导梁",)
-    pier_groups: tuple[str, ...] = ("临时支撑", "支撑", "支架")
+    arch_groups: tuple[str, ...] = ("主拱", "拱肋")
+    tie_groups: tuple[str, ...] = ("系梁",)
+
+    def branches(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """(指标路径前缀, 结构组关键词)。"""
+        return (
+            ("guide_beam", self.guide_groups),
+            ("main_girder.main_arch", self.arch_groups),
+            ("main_girder.tie_beam", self.tie_groups),
+        )
 
 
 def _match_group(name: str, keywords: Sequence[str]) -> bool:
@@ -205,7 +145,6 @@ class MapiEvaluator:
         tolerance_m: float = 1.0,
         apply_supports: bool = False,
         monitor: MonitorPlan | None = None,
-        detail_groups: Sequence[str] = ("main_stress", "guide_stress"),
     ) -> None:
         self.client = client
         self.model_path = str(Path(model_path).resolve())
@@ -215,8 +154,6 @@ class MapiEvaluator:
         self.tolerance_m = tolerance_m
         self.apply_supports = apply_supports
         self.monitor = monitor or MonitorPlan()
-        # 应力明细分组：只在需要复核/报告时才开，默认两项都开（不额外调接口）
-        self.detail_groups = tuple(detail_groups)
 
         self._inventory: Inventory | None = None
         self._capabilities: ModelCapabilities | None = None
@@ -233,7 +170,9 @@ class MapiEvaluator:
             inventory = self._ensure_inventory()
             self._capabilities = build_capabilities(
                 inventory,
-                monitored_groups=self.monitor.main_groups + self.monitor.guide_groups,
+                monitored_groups=(
+                    self.monitor.guide_groups + self.monitor.arch_groups + self.monitor.tie_groups
+                ),
                 simplifications=(),
                 est_eval_seconds=None,
             )
@@ -250,19 +189,11 @@ class MapiEvaluator:
             return None
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if raw.get("status") != Status.OK.value:
+                return None
+            return EvalResult.from_dict(raw, layout_id=layout_id, cached=True)
+        except (OSError, ValueError, KeyError, TypeError, ContractError):
             return None
-        if raw.get("status") != Status.OK.value:
-            return None
-        metrics = {
-            key: MetricValue(value=float(item["value"]), unit=item["unit"],
-                             stage=item.get("stage"), entity=item.get("entity"))
-            for key, item in raw["metrics"].items()
-        }
-        return EvalResult(layout_id=layout_id, status=Status.OK, metrics=metrics,
-                          cost=raw.get("cost"), elapsed_s=0.0, cached=True,
-                          details=raw.get("details") or {},
-                          diagnostics={"source": "cache"})
 
     def _write_cache(self, result: EvalResult) -> None:
         if not result.ok:
@@ -275,13 +206,15 @@ class MapiEvaluator:
     # ---------------- 核心评价 ----------------
     def evaluate(self, layout: Layout, *, timeout_s: float = 900.0) -> EvalResult:
         if self._closed:
-            return EvalResult.failed(layout.layout_id(), Status.CANCELLED, reason="closed")
+            return EvalResult.failed(layout.layout_id(), Status.CANCELLED,
+                                     error_code="UNKNOWN_ERROR", reason="closed", recoverable=True)
 
         started = time.perf_counter()
         layout_id = layout.layout_id()
 
         if not layout.piers:
-            return EvalResult.failed(layout_id, Status.INVALID_GEOMETRY, reason="零支墩")
+            return EvalResult.failed(layout_id, Status.INVALID_GEOMETRY,
+                                     error_code="EMPTY_PIERS", reason="零支墩")
 
         cached = self._read_cache(layout_id)
         if cached is not None:
@@ -290,9 +223,13 @@ class MapiEvaluator:
         try:
             capabilities = self.capabilities()
         except ClientAbsent as exc:
-            return EvalResult.failed(layout_id, Status.MODEL_NOT_READY, reason=str(exc))
+            return EvalResult.failed(layout_id, Status.MODEL_NOT_READY,
+                                     error_code="MODEL_REBUILD_FAILED", reason=str(exc),
+                                     recoverable=True)
         except (MapiError, FileNotFoundError) as exc:
-            return EvalResult.failed(layout_id, Status.MODEL_NOT_READY, reason=str(exc))
+            return EvalResult.failed(layout_id, Status.MODEL_NOT_READY,
+                                     error_code="MODEL_REBUILD_FAILED", reason=str(exc),
+                                     recoverable=True)
 
         inventory = self._ensure_inventory()
         mapping = map_layout(
@@ -305,6 +242,7 @@ class MapiEvaluator:
         if not mapping.ok:
             return EvalResult.failed(
                 layout_id, Status.UNSUPPORTED_LAYOUT,
+                error_code="INVALID_COORDINATE",
                 unsupported_indices=list(mapping.unsupported),
                 warnings=list(mapping.warnings),
                 coordinates=capabilities.coordinates,
@@ -315,6 +253,7 @@ class MapiEvaluator:
                 self._apply_supports(mapping.targets)
             except MapiError as exc:
                 return EvalResult.failed(layout_id, Status.FEA_FAILED,
+                                         error_code="MODEL_REBUILD_FAILED",
                                          reason=f"支承写入失败：{exc}",
                                          status_code=exc.status)
 
@@ -322,17 +261,20 @@ class MapiEvaluator:
         try:
             self.client.analyse(timeout=remaining)
         except MapiError as exc:
-            return EvalResult.failed(layout_id, Status.FEA_FAILED, reason=str(exc))
+            return EvalResult.failed(layout_id, Status.FEA_FAILED,
+                                     error_code="SOLVER_FAILED", reason=str(exc))
 
         try:
-            metrics, details = self._collect_metrics(inventory, capabilities, timeout_s)
+            metrics, info = self._collect_metrics(inventory, capabilities, timeout_s)
         except MapiError as exc:
-            return EvalResult.failed(layout_id, Status.FEA_FAILED, reason=str(exc))
+            return EvalResult.failed(layout_id, Status.FEA_FAILED,
+                                     error_code="RESULT_EXTRACT_FAILED", reason=str(exc))
 
         missing = [key for key in METRIC_SPEC if key not in metrics]
         if missing:
             return EvalResult.failed(
                 layout_id, Status.FEA_FAILED,
+                error_code="RESULT_EXTRACT_FAILED",
                 reason=f"指标缺失：{missing}",
                 hint="检查监控组名是否与模型一致，或导表组件名是否变化",
             )
@@ -341,12 +283,13 @@ class MapiEvaluator:
             layout_id=layout_id,
             status=Status.OK,
             metrics=metrics,
-            details=details,
-            cost=sum(SPEC_REGISTRY.get(p.spec, 0.0) for p in layout.piers),
             elapsed_s=round(time.perf_counter() - started, 3),
             cached=False,
             diagnostics={"coordinates": capabilities.coordinates,
                          "mapped": len(mapping.targets)},
+            stage_count=int(info.get("stage_count", 0)) or None,
+            model_rebuild_success=True,
+            solver="MIDAS/Civil",
         )
         self._write_cache(result)
         return result
@@ -412,76 +355,28 @@ class MapiEvaluator:
             [s for s in capabilities.stages], mode=self.stage_mode, max_stages=self.max_stages
         )
         stages = list(selection.names)
-
-        def nodes_of(keywords: Sequence[str]) -> list[int]:
-            return [n for g in inventory.groups
-                    if _match_group(g.name, keywords) for n in g.nodes]
+        stage_index = {stage.name: stage.index for stage in capabilities.stages}
 
         def elems_of(keywords: Sequence[str]) -> list[int]:
             return [e for g in inventory.groups
                     if _match_group(g.name, keywords) for e in g.elems]
 
-        main_nodes = nodes_of(self.monitor.main_groups)
-        guide_nodes = nodes_of(self.monitor.guide_groups)
-        pier_nodes = nodes_of(self.monitor.pier_groups)
-        main_elems = elems_of(self.monitor.main_groups)
-        guide_elems = elems_of(self.monitor.guide_groups)
-
         metrics: dict[str, MetricValue] = {}
-        details: dict[str, Any] = {}
-        stress_unit = METRIC_SPEC["max_pos_stress"]["unit"]
+        for branch, keywords in self.monitor.branches():
+            elements = elems_of(keywords)
+            rows: list[dict] = []
+            if elements:
+                rows = self._rows_from_table(
+                    self.client.post_table(
+                        self._table_argument(TABLE_STRESS, "BEAMSTRESS", elements, stages)
+                    ),
+                    TABLE_STRESS,
+                )
+            combined = aggregate_max_abs(rows, COMBINED_STRESS_COMPONENTS, stage_index=stage_index)
+            shear = aggregate_max_abs(rows, SHEAR_STRESS_COMPONENTS, stage_index=stage_index)
+            if combined is not None:
+                metrics[f"{branch}.combined_stress_max_abs_mpa"] = combined
+            if shear is not None:
+                metrics[f"{branch}.shear_stress_max_abs_mpa"] = shear
 
-        disp_main = self._rows_from_table(
-            self.client.post_table(self._table_argument(TABLE_DISP, "DISPLACEMENTG", main_nodes, stages)),
-            TABLE_DISP,
-        )
-        for key, component in (("defl_z", "DZ"), ("defl_y", "DY")):
-            value = aggregate_extreme(disp_main, component, absolute=True)
-            if value is not None:
-                metrics[key] = MetricValue(value.value, METRIC_SPEC[key]["unit"],
-                                           value.stage, value.entity)
-
-        disp_guide = self._rows_from_table(
-            self.client.post_table(self._table_argument(TABLE_DISP, "DISPLACEMENTG", guide_nodes, stages)),
-            TABLE_DISP,
-        )
-        guide_defl = aggregate_extreme(disp_guide, "DZ", absolute=True)
-        if guide_defl is not None:
-            metrics["guide_defl"] = MetricValue(guide_defl.value, METRIC_SPEC["guide_defl"]["unit"],
-                                                guide_defl.stage, guide_defl.entity)
-
-        stress_main = self._rows_from_table(
-            self.client.post_table(self._table_argument(TABLE_STRESS, "BEAMSTRESS", main_elems, stages)),
-            TABLE_STRESS,
-        )
-        pos, neg = aggregate_stress(stress_main)
-        if pos is not None:
-            metrics["max_pos_stress"] = pos
-        if neg is not None:
-            metrics["max_neg_stress"] = neg
-        if "main_stress" in self.detail_groups and stress_main:
-            details["main_stress"] = build_stress_detail(stress_main, unit=stress_unit)
-
-        stress_guide = self._rows_from_table(
-            self.client.post_table(self._table_argument(TABLE_STRESS, "BEAMSTRESS", guide_elems, stages)),
-            TABLE_STRESS,
-        )
-        gpos, _ = aggregate_stress(stress_guide)
-        if gpos is not None:
-            metrics["guide_root_stress"] = MetricValue(
-                gpos.value, METRIC_SPEC["guide_root_stress"]["unit"], gpos.stage, gpos.entity)
-        if "guide_stress" in self.detail_groups and stress_guide:
-            details["guide_stress"] = build_stress_detail(stress_guide, unit=stress_unit)
-
-        reaction_rows: list[dict] = []
-        for name, table_type in ((TABLE_REACTION, "REACTIONG"), (TABLE_REACTION_ALT, "REACTIONG")):
-            reaction_rows = self._rows_from_table(
-                self.client.post_table(self._table_argument(name, table_type, pier_nodes, stages)), name
-            )
-            if reaction_rows:
-                break
-        reaction = aggregate_reaction(reaction_rows)
-        if reaction is not None:
-            metrics["pier_reaction"] = reaction
-
-        return metrics, details
+        return metrics, {"stage_count": len(stages)}

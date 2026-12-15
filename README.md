@@ -10,7 +10,7 @@
 | --- | --- |
 | `models/tjb/` | TJB 基准模型：`TJB.mcb`（权威源）+ `TJB.mct`（文本导出），说明见 `models/tjb/MODEL.md` |
 | `src/midas_opt/optimizer.py` | 优化主程序（遗传算法 + 地面约束），当前为单文件原型 |
-| `src/midas_opt/contracts.py` | **两人对接契约**：数据结构、状态码、指标表、服务协议 |
+| `src/midas_opt/contracts.py` | **契约常量**：六项应力指标表、错误码、内部对象与状态翻译 |
 | `src/midas_opt/mock.py` | Mock 评价器：不连 MIDAS 也能跑通全流程 |
 | `src/midas_opt/config.py` | MAPI Key 与 base_url 的唯一来源 |
 | `src/midas_opt/mapi_client.py` | MAPI HTTP 封装（重试/超时/错误翻译） |
@@ -18,14 +18,13 @@
 | `src/midas_opt/simplify.py` | 复杂模型简化规则 + 保真校验 |
 | `src/midas_opt/stage_plan.py` | 施工阶段筛选（事件阶段全留 + 推进阶段抽样） |
 | `src/midas_opt/support_mapper.py` | 墩位 → 节点/支承组的映射与可行性判定 |
-| `src/midas_opt/fea.py` | 评价编排：求解、导表、聚合成 8 项指标、缓存 |
-| `src/midas_opt/exchange.py` | JSON 交互层：请求/结果的读写、校验、JSONL 队列 |
+| `src/midas_opt/fea.py` | 评价编排：求解、导表、聚合成六项应力指标、缓存 |
+| `src/midas_opt/exchange.py` | JSON 收发层：`AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写 |
 | `scripts/probe_mapi.py` | MAPI 能力探针（连不上时先跑它） |
-| `scripts/exchange_demo.py` | JSON 交互演示（B 提交 → A 回填 → B 取回） |
+| `scripts/exchange_demo.py` | JSON 联调演示（B 提交 → A 回填 → B 按 case_id 取回） |
 | `scripts/mct_outline.py` | 打印 `.mct` 骨架与基线指纹（纯文本解析，不需要 MIDAS） |
 | `scripts/demo_pipeline.py` | 用 Mock 跑通端到端演示 |
-| `docs/接口契约.md` | 两人对接说明书（改契约前必读） |
-| `docs/json交互方案.md` | 墩位 ↔ 计算结果的 JSON 格式与用法 |
+| `docs/MIDAS_JSON_API_Spec_v1.0.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
 | `docs/技术路线.md` | 六阶段实施路线 |
 | `docs/分工计划.md` | 两人分工与功能点 |
 | `docs/算法说明.md` | 算法组成、编码、适应度与当前实现状态 |
@@ -42,6 +41,9 @@ python -m unittest discover -s tests -t .
 
 # 不连 MIDAS 的端到端演示
 python scripts/demo_pipeline.py
+
+# 按 Spec v1.0 走一遍 JSON 联调（产物写到 runs/exchange/）
+python scripts/exchange_demo.py
 
 # 连 MIDAS 前先做能力探针
 python scripts/probe_mapi.py --model models/tjb/TJB.mcb
@@ -62,7 +64,8 @@ python scripts/probe_mapi.py --model models/tjb/TJB.mcb
 
 ## 当前状态
 
-- 适应度中的 8 项力学指标目前由随机函数生成（`_generate_mechanical_indicators`），**尚未接入 MIDAS 分析结果**，因此现阶段优化结果只对几何与经济项有参考意义。
+- 对外接口以 `docs/MIDAS_JSON_API_Spec_v1.0.md` 为准：B→A 发 `AnalysisRequest`，A→B 回 `AnalysisResponse`，只传六项应力指标（导梁、主拱、系梁的组合/剪应力，MPa，全过程最大绝对值），按 `case_id` 匹配，不含经济指标。
+- 旧原型 `src/midas_opt/optimizer.py` 里的 8 项指标仍由随机函数生成（尚未接入 MIDAS），仅作历史参考；新链路 `src/midas_opt/fea.py` 已按六项应力口径取数。
 - 钢材型号的选择在现有实现下会被造价项主导（Q345 单价更高，而强度优势未进入真实响应），实际会收敛到 Q235。
 - 无随机种子、无结果落盘、交互式输入，尚不支持批量运行。
 

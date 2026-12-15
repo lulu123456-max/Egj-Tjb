@@ -16,10 +16,9 @@ if str(ROOT) not in sys.path:
 from src.midas_opt.config import MapiConfig  # noqa: E402
 from src.midas_opt.contracts import Layout, Pier, StageInfo  # noqa: E402
 from src.midas_opt.fea import (  # noqa: E402
-    aggregate_extreme,
-    aggregate_reaction,
-    aggregate_stress,
-    build_stress_detail,
+    COMBINED_STRESS_COMPONENTS,
+    SHEAR_STRESS_COMPONENTS,
+    aggregate_max_abs,
 )
 from src.midas_opt.mapi_client import ClientAbsent, MapiClient, MapiError  # noqa: E402
 from src.midas_opt.model_intake import GroupInfo, Inventory, derive_candidates  # noqa: E402
@@ -72,41 +71,38 @@ class TestMapiClient(unittest.TestCase):
 
 class TestAggregate(unittest.TestCase):
     rows = [
-        {"Node": 1, "DZ": -12.0, "Stage": "CS1"},
-        {"Node": 2, "DZ": 8.0, "Stage": "CS2"},
-        {"Node": 3, "DZ": 15.0, "Stage": "CS3"},
+        {"Elem": 10, "Cb(min/max)": 180.0, "Shear-y": 30.0, "Stage": "A"},
+        {"Elem": 11, "Cb(min/max)": -220.0, "Shear-z": -45.0, "Stage": "B"},
     ]
+    stage_index = {"A": 1, "B": 2}
 
-    def test_absolute_extreme(self):
-        value = aggregate_extreme(self.rows, "DZ", absolute=True, unit="mm")
-        self.assertEqual(value.value, 15.0)
-        self.assertEqual(value.stage, "CS3")
-        self.assertEqual(value.unit, "mm")
+    def test_combined_max_abs(self):
+        value = aggregate_max_abs(self.rows, COMBINED_STRESS_COMPONENTS,
+                                  stage_index=self.stage_index)
+        self.assertEqual(value.value, 220.0)
+        self.assertEqual(value.critical_stage, 2)
+        self.assertEqual(value.critical_section, "11")
 
-    def test_signed_extremes(self):
-        high = aggregate_extreme(self.rows, "DZ", want_max=True, unit="mm")
-        low = aggregate_extreme(self.rows, "DZ", want_max=False, unit="mm")
-        self.assertEqual(high.value, 15.0)
-        self.assertEqual(low.value, -12.0)
+    def test_shear_picks_max_abs_across_components(self):
+        value = aggregate_max_abs(self.rows, SHEAR_STRESS_COMPONENTS,
+                                  stage_index=self.stage_index)
+        self.assertEqual(value.value, 45.0)
+        self.assertEqual(value.critical_section, "11")
+        self.assertEqual(value.critical_stage, 2)
+
+    def test_cb1_to_cb4_used_without_cb_minmax(self):
+        rows = [{"Elem": 5, "Cb1(-y+z)": 90.0, "Cb3(+y-z)": -120.0, "Stage": "S"}]
+        value = aggregate_max_abs(rows, COMBINED_STRESS_COMPONENTS)
+        self.assertEqual(value.value, 120.0)
+        self.assertIsNone(value.critical_stage)
 
     def test_missing_component(self):
-        self.assertIsNone(aggregate_extreme([{"Node": 1}], "DZ"))
+        self.assertIsNone(aggregate_max_abs([{"Elem": 1}], SHEAR_STRESS_COMPONENTS))
 
-    def test_stress_picks_combined(self):
-        rows = [
-            {"Elem": 10, "Cb(max)": 180.0, "Stage": "A"},
-            {"Elem": 11, "Cb(max)": -220.0, "Stage": "B"},
-        ]
-        pos, neg = aggregate_stress(rows)
-        self.assertEqual(pos.value, 180.0)
-        self.assertEqual(neg.value, -220.0)
-        self.assertEqual(neg.unit, "MPa")
-
-    def test_reaction(self):
-        rows = [{"Node": 5, "FZ": -1200.0, "Stage": "S"}, {"Node": 6, "FZ": 900.0, "Stage": "S"}]
-        value = aggregate_reaction(rows)
-        self.assertEqual(value.value, -1200.0)
-        self.assertEqual(value.unit, "kN")
+    def test_unknown_stage_name_leaves_stage_empty(self):
+        rows = [{"Elem": 1, "Shear-y": 10.0, "Stage": "X"}]
+        value = aggregate_max_abs(rows, SHEAR_STRESS_COMPONENTS, stage_index={"A": 1})
+        self.assertIsNone(value.critical_stage)
 
 
 class TestStagePlan(unittest.TestCase):
@@ -201,35 +197,6 @@ class TestSimplify(unittest.TestCase):
         self.assertIn("S4", ids)
         self.assertTrue(plan.needed)
         self.assertEqual(len(plan.keep_groups), 30)
-
-
-class TestStressDetail(unittest.TestCase):
-    rows = [
-        {"Elem": 10, "Part": "I", "Cb(max)": 180.0, "Stage": "顶推45m"},
-        {"Elem": 11, "Part": "J", "Cb(max)": -220.0, "Stage": "顶推45m"},
-        {"Elem": 12, "Part": "I", "Cb(max)": 90.0, "Stage": "顶推52m"},
-    ]
-
-    def test_series_is_per_stage(self):
-        detail = build_stress_detail(self.rows)
-        self.assertEqual([item["stage"] for item in detail["series"]], ["顶推45m", "顶推52m"])
-        self.assertEqual(detail["series"][0]["max"], 180.0)
-        self.assertEqual(detail["series"][0]["min"], -220.0)
-
-    def test_top_sorted_by_absolute(self):
-        detail = build_stress_detail(self.rows, top_n=2)
-        self.assertEqual(detail["top"][0]["element"], "11")
-        self.assertEqual(detail["top"][0]["sign"], "compression")
-        self.assertEqual(detail["top"][1]["element"], "10")
-
-    def test_empty_rows(self):
-        detail = build_stress_detail([])
-        self.assertIsNone(detail["component"])
-        self.assertEqual(detail["series"], [])
-
-    def test_component_detected(self):
-        detail = build_stress_detail([{"Elem": 1, "Bend(+z)": 12.0, "Stage": "S"}])
-        self.assertEqual(detail["component"], "Bend(+z)")
 
 
 if __name__ == "__main__":

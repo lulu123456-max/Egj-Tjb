@@ -25,7 +25,7 @@ class SupportTarget:
     y: float
     node_id: int | None
     snap_distance: float
-    spec: str
+    section_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +94,7 @@ def map_layout(
         used_nodes[node_id] = index
         targets.append(SupportTarget(
             pier_index=index, x=pier.x, y=pier.y,
-            node_id=node_id, snap_distance=round(distance, 3), spec=pier.spec,
+            node_id=node_id, snap_distance=round(distance, 3), section_id=pier.section_id,
         ))
 
     return MappingResult(tuple(targets), tuple(unsupported), tuple(warnings))
