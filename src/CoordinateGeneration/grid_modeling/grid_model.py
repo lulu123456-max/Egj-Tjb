@@ -1,0 +1,261 @@
+# -*- coding: utf-8 -*-
+"""二值栅格场地模型。
+
+约定：
+- permission = 0：可行，允许布墩；
+- permission = 1：禁布，不允许布墩；
+- 栅格索引 (i, j)：i 为列号，沿工程 X 方向；j 为行号，沿工程 Y 方向；
+- 行优先存储：idx = j * ncols + i。
+"""
+
+import json
+import math
+import random
+
+from .affine import AffineTransformer
+
+
+class GridModel:
+    """施工场地栅格模型。"""
+
+    def __init__(self, x0, y0, width, height, grid_size=0.5):
+        self.x0 = float(x0)
+        self.y0 = float(y0)
+        self.width = float(width)
+        self.height = float(height)
+        self.grid_size = float(grid_size)
+        if self.grid_size <= 0:
+            raise ValueError("栅格尺寸必须大于 0")
+
+        self.ncols = int(math.ceil(self.width / self.grid_size))
+        self.nrows = int(math.ceil(self.height / self.grid_size))
+        self.permission = [0] * (self.ncols * self.nrows)
+
+        self.affine = None
+        self.push_direction_deg = 0.0
+
+    # ---------------- 坐标映射 ----------------
+    def cell_center_world(self, i, j):
+        return (self.x0 + (i + 0.5) * self.grid_size,
+                self.y0 + (j + 0.5) * self.grid_size)
+
+    def world_to_cell(self, x, y):
+        return (int(math.floor((x - self.x0) / self.grid_size)),
+                int(math.floor((y - self.y0) / self.grid_size)))
+
+    def in_bounds(self, i, j):
+        return 0 <= i < self.ncols and 0 <= j < self.nrows
+
+    # ---------------- 禁布 / 可行标记 ----------------
+    def set_cell(self, i, j, forbidden):
+        if self.in_bounds(i, j):
+            self.permission[j * self.ncols + i] = 1 if forbidden else 0
+
+    def is_forbidden(self, i, j):
+        if not self.in_bounds(i, j):
+            return True
+        return self.permission[j * self.ncols + i] == 1
+
+    def is_world_forbidden(self, x, y):
+        return self.is_forbidden(*self.world_to_cell(x, y))
+
+    def mark_world_point(self, x, y, forbidden):
+        i, j = self.world_to_cell(x, y)
+        self.set_cell(i, j, forbidden)
+        return i, j
+
+    def forbidden_cells(self):
+        out = []
+        for j in range(self.nrows):
+            for i in range(self.ncols):
+                if self.permission[j * self.ncols + i] == 1:
+                    out.append([i, j])
+        return out
+
+    def feasible_cells(self):
+        out = []
+        for j in range(self.nrows):
+            for i in range(self.ncols):
+                if self.permission[j * self.ncols + i] == 0:
+                    out.append([i, j])
+        return out
+
+    def clear_marks(self):
+        self.permission = [0] * (self.ncols * self.nrows)
+
+    def stats(self):
+        total = self.ncols * self.nrows
+        forbidden = sum(self.permission)
+        return {
+            "total": total,
+            "forbidden": forbidden,
+            "feasible": total - forbidden,
+            "ratio": forbidden / total if total else 0.0,
+        }
+
+    # ---------------- 生成即修复 ----------------
+    def repair_point(self, x, y, max_radius=30):
+        """禁区点修复到最近可行栅格中心；可行点保持原坐标。
+
+        可行点不吸附到栅格中心，避免同一染色体重复评价时发生漂移。
+        """
+        i, j = self.world_to_cell(x, y)
+        i = max(0, min(self.ncols - 1, i))
+        j = max(0, min(self.nrows - 1, j))
+
+        if not self.is_forbidden(i, j):
+            return (x, y)
+
+        for radius in range(1, max_radius + 1):
+            candidates = []
+            for di in range(-radius, radius + 1):
+                for dj in range(-radius, radius + 1):
+                    if max(abs(di), abs(dj)) != radius:
+                        continue
+                    ii, jj = i + di, j + dj
+                    if self.in_bounds(ii, jj) and not self.is_forbidden(ii, jj):
+                        candidates.append((ii, jj))
+            if candidates:
+                best = min(
+                    candidates,
+                    key=lambda c: (c[0] - i) ** 2 + (c[1] - j) ** 2,
+                )
+                return self.cell_center_world(*best)
+        return None
+
+    # ---------------- 随机候选点位 ----------------
+    def random_points(self, n, min_spacing=10.0, max_try=5000):
+        feasible = self.feasible_cells()
+        if not feasible:
+            return []
+
+        points = []
+        for _ in range(max_try):
+            if len(points) >= n:
+                break
+            i, j = random.choice(feasible)
+            point = self.cell_center_world(i, j)
+            if all(math.hypot(point[0] - q[0], point[1] - q[1]) >= min_spacing
+                   for q in points):
+                points.append(point)
+        return points
+
+    # ---------------- 组合候选点位 ----------------
+    def combination_candidate_points(
+            self, min_spacing=None, min_x_count=3, max_x_count=8,
+            max_try=500):
+        """按“X 等间距点 × Y 两个随机值”组合生成临时墩坐标。
+
+        生成步骤：
+        1. x 方向随机生成若干个点，相邻点的 x 间距完全相同；
+        2. y 方向在取值范围内随机生成两个值；
+        3. x、y 做笛卡尔积，得到临时墩坐标。
+
+        约束：
+        - x 等间距不小于 min_spacing（通过限制点数保证）；
+        - y 两个值之间的间距不小于 min_spacing；
+        - 所有组合点均避开禁布栅格，否则整体重试。
+
+        返回点列表 [(x, y), ...]，先按 x、再按 y 排序。
+        """
+        min_spacing = float(
+            min_spacing if min_spacing is not None else self.grid_size * 4)
+        min_x_count = max(2, int(min_x_count))
+        max_x_count = max(min_x_count, int(max_x_count))
+        max_try = max(1, int(max_try))
+
+        # 内缩半个栅格，避免边界点落到栅格外被误判为禁区。
+        margin = self.grid_size * 0.5
+        x_min = self.x0 + margin
+        x_max = self.x0 + self.width - margin
+        y_min = self.y0 + margin
+        y_max = self.y0 + self.height - margin
+        if x_max <= x_min or y_max - y_min < min_spacing - 1e-9:
+            return []
+
+        # 等间距覆盖 [x_min, x_max]；间距须不小于 min_spacing。
+        feasible_counts = [
+            n for n in range(min_x_count, max_x_count + 1)
+            if (x_max - x_min) / (n - 1) >= min_spacing - 1e-9
+        ]
+        if not feasible_counts:
+            return []
+
+        for _ in range(max_try):
+            x_count = random.choice(feasible_counts)
+            step = (x_max - x_min) / (x_count - 1)
+            xs = [x_min + k * step for k in range(x_count)]
+
+            y_low = random.uniform(y_min, y_max - min_spacing)
+            y_high = random.uniform(y_low + min_spacing, y_max)
+            ys = [y_low, y_high]
+
+            points = [(x, y) for x in xs for y in ys]
+            if all(not self.is_world_forbidden(px, py) for px, py in points):
+                return points
+
+        return []
+
+    # ---------------- 顶推方向 ----------------
+
+    # ---------------- 顶推方向 ----------------
+    def push_dir_radians(self):
+        return math.radians(self.push_direction_deg)
+
+    def project_along_push(self, x, y):
+        """工程坐标 -> (沿顶推方向里程, 横向偏距)。"""
+        angle = self.push_dir_radians()
+        dx, dy = x - self.x0, y - self.y0
+        return (dx * math.cos(angle) + dy * math.sin(angle),
+                -dx * math.sin(angle) + dy * math.cos(angle))
+
+    def world_from_mile_lat(self, mileage, lateral):
+        """(里程, 横向偏距) -> 工程坐标。"""
+        angle = self.push_dir_radians()
+        return (self.x0 + mileage * math.cos(angle) - lateral * math.sin(angle),
+                self.y0 + mileage * math.sin(angle) + lateral * math.cos(angle))
+
+    # ---------------- 序列化 ----------------
+    def to_dict(self, meta=None):
+        data = {
+            "type": "grid_constraint",
+            "version": 2,
+            "grid_size": self.grid_size,
+            "origin": [self.x0, self.y0],
+            "size": [self.width, self.height],
+            "ncols": self.ncols,
+            "nrows": self.nrows,
+            "forbidden": self.forbidden_cells(),
+            "push_direction_deg": self.push_direction_deg,
+            "affine": self.affine.to_dict() if self.affine else None,
+            "stats": self.stats(),
+        }
+        if meta:
+            data["meta"] = meta
+        return data
+
+    def save(self, path, meta=None):
+        with open(path, "w", encoding="utf-8") as fp:
+            json.dump(self.to_dict(meta), fp, ensure_ascii=False, indent=2)
+
+    @classmethod
+    def load(cls, path):
+        with open(path, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+
+        model = cls(
+            data["origin"][0],
+            data["origin"][1],
+            data["size"][0],
+            data["size"][1],
+            data.get("grid_size", 0.5),
+        )
+        model.ncols = data["ncols"]
+        model.nrows = data["nrows"]
+        model.permission = [0] * (model.ncols * model.nrows)
+        for i, j in data.get("forbidden", []):
+            model.set_cell(i, j, True)
+        model.push_direction_deg = data.get("push_direction_deg", 0.0)
+        if data.get("affine"):
+            model.affine = AffineTransformer.from_dict(data["affine"])
+        return model

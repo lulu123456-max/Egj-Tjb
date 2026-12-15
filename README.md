@@ -13,6 +13,15 @@
 | `scripts/mct_outline.py` | 打印 `.mct` 骨架与基线指纹（纯文本解析，不需要 MIDAS） |
 | `docs/算法说明.md` | 算法组成、编码、适应度与当前实现状态 |
 | `docs/reference/` | 参考资料（`辅助墩优化思路.docx`，内容为拱桥施工控制摘录） |
+| `docs/MIDAS_JSON_API_Spec_v1.0.md` | B→A / A→B 的 JSON 数据接口对接说明 |
+| `src/CoordinateGeneration/` | 坐标生成子系统（合作开发版），包含以下模块 |
+| `src/CoordinateGeneration/grid_modeling/` | 场地栅格建模：图纸导入、框选、2 控制点仿射标定、禁区标记、坐标导出（PyQt5） |
+| `src/CoordinateGeneration/contracts/` | A/B 双方 JSON 数据契约：AnalysisRequest 构造与 AnalysisResponse 解析 |
+| `src/CoordinateGeneration/optimization/` | 适应度函数（六个力学指标）与限值/权重配置 |
+| `src/CoordinateGeneration/main.py` | 栅格建模工具入口；`qt_runtime.py` 负责 Qt 插件环境初始化 |
+| `scripts/run_grid_tool.py` | 启动栅格建模工具 |
+| `scripts/generate_samples.py` | 生成请求/响应/配置样例 JSON（输出到 `examples/`） |
+| `examples/` | JSON 接口样例（AnalysisRequest / AnalysisResponse / fitness_config） |
 | `runs/` | 预留：每次运行的中间产物（不入库） |
 
 ## 运行
@@ -23,6 +32,12 @@ python src/midas_opt/optimizer.py
 ```
 
 程序为交互式输入，按提示填写桥长、墩数、约束区、钢材单价与遗传算法参数。
+
+启动场地栅格建模工具（需 PyQt5，建议使用虚拟环境解释器）：
+
+```bash
+python scripts/run_grid_tool.py
+```
 
 ## 模型
 

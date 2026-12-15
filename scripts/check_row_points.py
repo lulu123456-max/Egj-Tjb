@@ -1,0 +1,79 @@
+# -*- coding: utf-8 -*-
+"""验证“X 等间距点 × Y 两个随机值”组合生成规则。
+
+规则：
+- X 方向生成若干点，相邻 X 间距完全相同；
+- Y 方向生成两个值；
+- 两者笛卡尔积得到临时墩坐标；
+- X 间距与 Y 间距均 >= 最小间距，且避开禁布栅格。
+"""
+
+import math
+import os
+import sys
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from src.CoordinateGeneration.grid_modeling.grid_model import GridModel  # noqa: E402
+
+
+MIN_SPACING = 4.0
+
+
+def build_grid():
+    grid = GridModel(0.0, 0.0, 60.0, 60.0, grid_size=1.0)
+    # 人为设置少量禁区，验证生成点仍避开禁布栅格。
+    for j in range(10, 30):
+        grid.set_cell(20, j, True)
+    return grid
+
+
+def verify(points, grid):
+    assert points, "未生成任何点位"
+
+    xs = sorted({round(x, 6) for x, _ in points})
+    ys = sorted({round(y, 6) for _, y in points})
+
+    assert len(ys) == 2, "Y 取值应恰好为 2 个: {}".format(ys)
+    assert len(xs) >= 2, "X 取值应至少为 2 个: {}".format(xs)
+    assert len(points) == len(xs) * len(ys), "点数应为 X×Y 笛卡尔积"
+
+    # X 等间距
+    steps = [round(b - a, 6) for a, b in zip(xs, xs[1:])]
+    assert len(set(steps)) == 1, "X 间距不完全相同: {}".format(steps)
+    assert steps[0] >= MIN_SPACING - 1e-9, "X 间距小于最小间距"
+
+    # Y 两值间距
+    assert ys[1] - ys[0] >= MIN_SPACING - 1e-9, "Y 间距小于最小间距"
+
+    # 全部点避开禁区，且任意两点距离满足最小间距
+    for x, y in points:
+        assert not grid.is_world_forbidden(x, y), (x, y)
+    for a_idx, (ax, ay) in enumerate(points):
+        for bx, by in points[a_idx + 1:]:
+            dist = math.hypot(ax - bx, ay - by)
+            assert dist >= MIN_SPACING - 1e-9, (ax, ay, bx, by, dist)
+
+    return xs, ys
+
+
+def main():
+    grid = build_grid()
+    points = grid.combination_candidate_points(min_spacing=MIN_SPACING)
+    xs, ys = verify(points, grid)
+    print("combination points ok")
+    print("  X (等间距): {}".format([round(v, 2) for v in xs]))
+    print("  X 间距: {:.2f} m".format(xs[1] - xs[0]))
+    print("  Y (2 个): {}".format([round(v, 2) for v in ys]))
+    print("  组合点数: {}".format(len(points)))
+
+    # 极小场地 + 过大间距 -> 无法生成
+    tiny = GridModel(0.0, 0.0, 3.0, 3.0, grid_size=0.5)
+    assert tiny.combination_candidate_points(min_spacing=20.0) == []
+    print("min spacing guard ok")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0",
+  "message_type": "AnalysisResponse",
+  "task_id": "TASK-20261215-0001",
+  "project_id": "TiedArchBridge_Push_01",
+  "sender": "A",
+  "receiver": "B",
+  "created_at": "2026-12-15T15:10:06+08:00",
+  "status": "completed",
+  "units": {
+    "stress": "MPa"
+  },
+  "error": null,
+  "results": [
+    {
+      "case_id": "G0012_I003",
+      "status": "success",
+      "mechanics": {
+        "guide_beam": {
+          "combined_stress_max_abs_mpa": {
+            "value": 154.32,
+            "critical_stage": 18,
+            "critical_section": "GB-S07"
+          },
+          "shear_stress_max_abs_mpa": {
+            "value": 46.78,
+            "critical_stage": 20,
+            "critical_section": "GB-S09"
+          }
+        },
+        "main_girder": {
+          "main_arch": {
+            "combined_stress_max_abs_mpa": {
+              "value": 132.45,
+              "critical_stage": 22,
+              "critical_section": "MA-S12"
+            },
+            "shear_stress_max_abs_mpa": {
+              "value": 38.1,
+              "critical_stage": 17,
+              "critical_section": "MA-S09"
+            }
+          },
+          "tie_beam": {
+            "combined_stress_max_abs_mpa": {
+              "value": 141.23,
+              "critical_stage": 21,
+              "critical_section": "TB-S10"
+            },
+            "shear_stress_max_abs_mpa": {
+              "value": 29.87,
+              "critical_stage": 19,
+              "critical_section": "TB-S06"
+            }
+          }
+        }
+      },
+      "analysis_info": {
+        "stage_count": 36,
+        "model_rebuild_success": true,
+        "solver": "MIDAS/Civil",
+        "runtime_seconds": 326.5
+      },
+      "error": null
+    }
+  ],
+  "failed_case_ids": []
+}
