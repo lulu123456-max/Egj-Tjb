@@ -1,0 +1,63 @@
+{
+  "type": "fitness_config",
+  "schema_version": "1.0",
+  "objective": "minimize_weighted_utilization",
+  "penalty_big": 10000.0,
+  "metrics": [
+    {
+      "key": "guide_combined",
+      "name": "导梁组合应力",
+      "path": "mechanics.guide_beam.combined_stress_max_abs_mpa.value",
+      "limit_mpa": 275.0,
+      "weight": 0.16666666666666666,
+      "limit_source": "placeholder"
+    },
+    {
+      "key": "guide_shear",
+      "name": "导梁剪应力",
+      "path": "mechanics.guide_beam.shear_stress_max_abs_mpa.value",
+      "limit_mpa": 160.0,
+      "weight": 0.16666666666666666,
+      "limit_source": "placeholder"
+    },
+    {
+      "key": "arch_combined",
+      "name": "主拱组合应力",
+      "path": "mechanics.main_girder.main_arch.combined_stress_max_abs_mpa.value",
+      "limit_mpa": 275.0,
+      "weight": 0.16666666666666666,
+      "limit_source": "placeholder"
+    },
+    {
+      "key": "arch_shear",
+      "name": "主拱剪应力",
+      "path": "mechanics.main_girder.main_arch.shear_stress_max_abs_mpa.value",
+      "limit_mpa": 160.0,
+      "weight": 0.16666666666666666,
+      "limit_source": "placeholder"
+    },
+    {
+      "key": "tie_combined",
+      "name": "系梁组合应力",
+      "path": "mechanics.main_girder.tie_beam.combined_stress_max_abs_mpa.value",
+      "limit_mpa": 275.0,
+      "weight": 0.16666666666666666,
+      "limit_source": "placeholder"
+    },
+    {
+      "key": "tie_shear",
+      "name": "系梁剪应力",
+      "path": "mechanics.main_girder.tie_beam.shear_stress_max_abs_mpa.value",
+      "limit_mpa": 160.0,
+      "weight": 0.16666666666666666,
+      "limit_source": "placeholder"
+    }
+  ],
+  "soft": {
+    "min_spacing": 10.0,
+    "max_angle_dev": 5.0,
+    "lambda1": 5.0,
+    "lambda2": 3.0,
+    "note": "软约束由 B 端基于坐标计算，不来自 MIDAS JSON"
+  }
+}

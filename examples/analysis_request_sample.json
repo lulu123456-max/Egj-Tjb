@@ -1,0 +1,62 @@
+{
+  "schema_version": "1.0",
+  "message_type": "AnalysisRequest",
+  "task_id": "TASK-20261215-0001",
+  "project_id": "TiedArchBridge_Push_01",
+  "sender": "B",
+  "receiver": "A",
+  "created_at": "2026-12-15T15:10:06+08:00",
+  "units": {
+    "coordinate": "m",
+    "stress": "MPa"
+  },
+  "coordinate_system": "PROJECT_XY",
+  "model_config": {
+    "midas_model_version": "MIDAS_V1.0",
+    "analysis_scope": "full_launch_process",
+    "launch_direction": {
+      "x": 1.0,
+      "y": 0.0
+    }
+  },
+  "result_definition": {
+    "stress_value": "max_absolute_over_all_stages"
+  },
+  "cases": [
+    {
+      "case_id": "G0012_I003",
+      "piers": [
+        {
+          "pier_id": "P01",
+          "x": 125.36,
+          "y": 18.5,
+          "grid_row": 36,
+          "grid_col": 12
+        },
+        {
+          "pier_id": "P02",
+          "x": 125.36,
+          "y": 28.5,
+          "grid_row": 56,
+          "grid_col": 12
+        },
+        {
+          "pier_id": "P03",
+          "x": 165.36,
+          "y": 18.5,
+          "grid_row": 36,
+          "grid_col": 14
+        },
+        {
+          "pier_id": "P04",
+          "x": 165.36,
+          "y": 28.5,
+          "grid_row": 56,
+          "grid_col": 14
+        }
+      ],
+      "generation": 12,
+      "individual_id": 3
+    }
+  ]
+}

@@ -1,0 +1,756 @@
+# -*- coding: utf-8 -*-
+"""PyQt5 栅格建模交互组件。
+
+包含：
+1. 施工图纸导入；
+2. 区域框选；
+3. 两控制点仿射标定；
+4. 禁布 / 可行栅格标记；
+5. 栅格约束 JSON 导出；
+6. B -> A AnalysisRequest 坐标 JSON 导出。
+"""
+
+import os
+from datetime import datetime
+
+from ..qt_runtime import configure_qt_environment
+
+configure_qt_environment()
+
+from PyQt5.QtCore import Qt, QRectF, QPointF  # noqa: E402
+from PyQt5.QtGui import (
+    QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap,
+)
+from PyQt5.QtWidgets import (
+    QButtonGroup, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPushButton,
+    QVBoxLayout, QWidget, QGraphicsScene, QGraphicsView,
+    QGraphicsRectItem, QGraphicsPathItem, QGraphicsPixmapItem,
+    QGraphicsEllipseItem,
+)
+
+from ..contracts.analysis_json import (
+    build_analysis_case,
+    build_analysis_request,
+    export_analysis_request,
+)
+from .affine import AffineTransformer
+from .grid_model import GridModel
+
+MODE_NONE, MODE_SELECT, MODE_CALIB, MODE_MARK, MODE_ERASE = range(5)
+
+
+class GridGraphicsView(QGraphicsView):
+    """支持框选、控制点拾取、禁区标记、滚轮缩放和中键平移的视图。"""
+
+    ZOOM_FACTOR = 1.15
+
+    def __init__(self, tab):
+        super().__init__()
+        self.tab = tab
+        self.setRenderHint(QPainter.Antialiasing)
+        self.setDragMode(QGraphicsView.NoDrag)
+        self.setMouseTracking(True)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self._pan_start = None
+
+    def wheelEvent(self, event):
+        if not self.tab.pixmap_item:
+            event.ignore()
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            event.ignore()
+            return
+        factor = self.ZOOM_FACTOR if delta > 0 else 1.0 / self.ZOOM_FACTOR
+        self.scale(factor, factor)
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MiddleButton:
+            self._pan_start = event.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+        if event.button() in (Qt.LeftButton, Qt.RightButton):
+            self.tab.on_view_press(event)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._pan_start is not None and event.buttons() & Qt.MiddleButton:
+            delta = event.pos() - self._pan_start
+            self._pan_start = event.pos()
+            self.horizontalScrollBar().setValue(
+                self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(
+                self.verticalScrollBar().value() - delta.y())
+            event.accept()
+            return
+        self.tab.on_view_move(event)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MiddleButton:
+            self._pan_start = None
+            self.setCursor(Qt.ArrowCursor)
+            event.accept()
+            return
+        self.tab.on_view_release(event)
+        super().mouseReleaseEvent(event)
+
+    def fit_image(self):
+        scene_rect = self.scene().sceneRect() if self.scene() else QRectF()
+        if scene_rect.width() > 0:
+            self.resetTransform()
+            self.fitInView(scene_rect, Qt.KeepAspectRatio)
+
+
+class GridTab(QWidget):
+    """栅格建模主控件。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.mode = MODE_NONE
+        self.image_path = None
+        self.pixmap_item = None
+        self.img_pts = []
+        self.world_pts = []
+        self.affine = None
+        self.region_img = None
+        self.grid = None
+        self.press_cell = None
+        self.candidate_points = []
+        self.candidate_items = []
+
+        self._setup_ui()
+
+    # ---------------- UI ----------------
+    def _setup_ui(self):
+        layout = QHBoxLayout(self)
+
+        panel = QGroupBox("栅格建模工具")
+        panel.setFixedWidth(250)
+        tool_layout = QVBoxLayout(panel)
+
+        def add_button(text, slot, checkable=False):
+            button = QPushButton(text)
+            button.setCheckable(checkable)
+            button.clicked.connect(slot)
+            tool_layout.addWidget(button)
+            return button
+
+        self.b_load = add_button("① 加载施工图纸", self.load_image)
+
+        view_layout = QHBoxLayout()
+        b_fit = QPushButton("适应窗口")
+        b_fit.setToolTip("恢复整图显示；滚轮缩放，中键拖动平移")
+        b_fit.clicked.connect(lambda: self.view.fit_image())
+        b_in = QPushButton("＋")
+        b_in.setFixedWidth(32)
+        b_in.clicked.connect(lambda: self.view.scale(1.2, 1.2))
+        b_out = QPushButton("－")
+        b_out.setFixedWidth(32)
+        b_out.clicked.connect(lambda: self.view.scale(1 / 1.2, 1 / 1.2))
+        view_layout.addWidget(b_fit)
+        view_layout.addWidget(b_in)
+        view_layout.addWidget(b_out)
+        tool_layout.addLayout(view_layout)
+
+        self.b_region = add_button(
+            "② 框选研究区域", lambda: self.set_mode(MODE_SELECT), True)
+        self.b_calib = add_button(
+            "③ 控制点标定（2 点）", lambda: self.set_mode(MODE_CALIB), True)
+        self.b_grid = add_button("④ 生成栅格", self.build_grid)
+
+        form = QFormLayout()
+        self.sp_grid = QDoubleSpinBox()
+        self.sp_grid.setRange(0.1, 5.0)
+        self.sp_grid.setSingleStep(0.1)
+        self.sp_grid.setValue(0.5)
+        self.sp_grid.setSuffix(" m")
+        form.addRow("栅格尺寸", self.sp_grid)
+
+        self.sp_min_spacing = QDoubleSpinBox()
+        self.sp_min_spacing.setRange(0.5, 50.0)
+        self.sp_min_spacing.setSingleStep(0.5)
+        self.sp_min_spacing.setValue(10.0)
+        self.sp_min_spacing.setSuffix(" m")
+        self.sp_min_spacing.setToolTip("任意两个临时墩之间的最小距离")
+        self.sp_min_spacing.valueChanged.connect(self._on_min_spacing_changed)
+        form.addRow("最小墩间距", self.sp_min_spacing)
+
+        self.sp_dir = QDoubleSpinBox()
+        self.sp_dir.setRange(-360, 360)
+        self.sp_dir.setValue(0.0)
+        self.sp_dir.setSuffix(" °")
+        form.addRow("顶推方向方位角", self.sp_dir)
+        tool_layout.insertLayout(tool_layout.indexOf(self.b_grid), form)
+
+        mark_group = QGroupBox("⑤ 禁布 / 可行标记")
+        mark_layout = QHBoxLayout(mark_group)
+        self.grp_mode = QButtonGroup(self)
+        self.b_mark = QPushButton("标记禁布")
+        self.b_erase = QPushButton("恢复可行")
+        for index, button in enumerate((self.b_mark, self.b_erase)):
+            button.setCheckable(True)
+            self.grp_mode.addButton(button, index)
+            mark_layout.addWidget(button)
+        self.b_mark.setChecked(True)
+        self.grp_mode.buttonClicked.connect(
+            lambda: self.set_mode(
+                MODE_MARK if self.b_mark.isChecked() else MODE_ERASE
+            )
+        )
+        tool_layout.addWidget(mark_group)
+
+        self.b_clear = add_button("清空禁布标记", self.clear_marks)
+        self.b_random = add_button("生成候选点位（X等间距×2行）", self.random_points)
+        self.b_save_grid = add_button("⑥ 导出栅格约束 JSON", self.export_grid)
+        self.b_save_request = add_button(
+            "⑦ 导出 MIDAS 坐标 JSON", self.export_midas_request)
+        self.b_load_grid = add_button("载入栅格约束 JSON", self.import_grid)
+
+        self.lbl_info = QLabel("未加载图纸")
+        self.lbl_info.setWordWrap(True)
+        tool_layout.addWidget(self.lbl_info)
+        tool_layout.addStretch(1)
+
+        layout.addWidget(panel)
+
+        self.scene = QGraphicsScene(self)
+        self.view = GridGraphicsView(self)
+        self.view.setScene(self.scene)
+        layout.addWidget(self.view, 1)
+
+        self.hover_item = QGraphicsRectItem()
+        self.hover_item.setPen(QPen(QColor(255, 140, 0), 1.5))
+        self.hover_item.setBrush(QBrush(QColor(255, 140, 0, 60)))
+        self.hover_item.hide()
+
+        self.rect_item = QGraphicsRectItem()
+        self.rect_item.setPen(QPen(QColor(0, 120, 215), 2, Qt.DashLine))
+        self.rect_item.hide()
+        self.scene.addItem(self.rect_item)
+
+        self.grid_path_item = None
+        self.forbid_path_item = None
+
+    # ---------------- 状态 ----------------
+    def set_mode(self, mode):
+        self.mode = mode
+        for button in (self.b_region, self.b_calib, self.b_mark, self.b_erase):
+            button.setChecked(False)
+
+        if mode == MODE_SELECT:
+            self.b_region.setChecked(True)
+        elif mode == MODE_CALIB:
+            self.img_pts, self.world_pts = [], []
+            self.b_calib.setChecked(True)
+            self.status("请点击第 1 个控制点")
+        elif mode == MODE_MARK:
+            self.b_mark.setChecked(True)
+        elif mode == MODE_ERASE:
+            self.b_erase.setChecked(True)
+
+    def status(self, message):
+        self.lbl_info.setText(message)
+
+    # ---------------- 图纸 ----------------
+    def load_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择施工图纸",
+            "",
+            "图片 (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)",
+        )
+        if not path:
+            return
+
+        pixmap = QPixmap(path)
+        if pixmap.isNull():
+            QMessageBox.warning(self, "错误", "图片加载失败")
+            return
+
+        self.image_path = path
+        self.scene.clear()
+        self.pixmap_item = QGraphicsPixmapItem(pixmap)
+        self.scene.addItem(self.pixmap_item)
+        self.scene.setSceneRect(QRectF(pixmap.rect()))
+
+        self.rect_item = QGraphicsRectItem()
+        self.rect_item.setPen(QPen(QColor(0, 120, 215), 2, Qt.DashLine))
+        self.rect_item.hide()
+        self.scene.addItem(self.rect_item)
+
+        self.hover_item = QGraphicsRectItem()
+        self.hover_item.setPen(QPen(QColor(255, 140, 0), 1.5))
+        self.hover_item.setBrush(QBrush(QColor(255, 140, 0, 60)))
+        self.hover_item.hide()
+        self.scene.addItem(self.hover_item)
+
+        self.grid = None
+        self.affine = None
+        self.region_img = None
+        self.candidate_points = []
+        self.candidate_items = []
+        self.grid_path_item = None
+        self.forbid_path_item = None
+        self.view.fit_image()
+
+        self.status(
+            "已加载：{}（{}×{} px）。滚轮缩放、中键拖动平移，请框选研究区域".format(
+                os.path.basename(path), pixmap.width(), pixmap.height()
+            )
+        )
+
+    # ---------------- 鼠标交互 ----------------
+    def _scene_pos(self, event):
+        return self.view.mapToScene(event.pos())
+
+    def on_view_press(self, event):
+        if not self.pixmap_item:
+            return
+        pos = self._scene_pos(event)
+
+        if self.mode == MODE_SELECT and event.button() == Qt.LeftButton:
+            self._rubber_origin = pos
+            self.rect_item.setRect(QRectF(pos, pos))
+            self.rect_item.show()
+            self.status("按住左键拖拽矩形区域，松开完成框选")
+            return
+
+        if self.mode == MODE_CALIB and event.button() == Qt.LeftButton:
+            self._pick_control_point(pos)
+            return
+
+        if self.mode in (MODE_MARK, MODE_ERASE):
+            forbidden = (
+                (self.mode == MODE_MARK)
+                if event.button() == Qt.LeftButton
+                else (self.mode == MODE_ERASE)
+            )
+            self.press_cell = self._mark_at(pos, forbidden)
+
+    def on_view_move(self, event):
+        if not self.pixmap_item:
+            return
+        pos = self._scene_pos(event)
+
+        if (self.mode == MODE_SELECT and event.buttons() & Qt.LeftButton
+                and hasattr(self, "_rubber_origin")):
+            self.rect_item.setRect(QRectF(self._rubber_origin, pos))
+            return
+
+        if not self.grid or not self.affine:
+            return
+
+        cell = self._cell_from_image(pos)
+        if cell:
+            _, _, rect = cell
+            self.hover_item.setRect(rect)
+            self.hover_item.show()
+        else:
+            self.hover_item.hide()
+
+        if (self.mode in (MODE_MARK, MODE_ERASE)
+                and event.buttons() & Qt.LeftButton
+                and self.press_cell is not None):
+            self._mark_at(pos, self.mode == MODE_MARK)
+
+    def on_view_release(self, event):
+        if (self.mode == MODE_SELECT and event.button() == Qt.LeftButton
+                and hasattr(self, "_rubber_origin")):
+            rect = self.rect_item.rect()
+            if rect.width() > 10 and rect.height() > 10:
+                self.region_img = rect.normalized()
+                self.status("已框选区域，请进行 2 点标定或直接生成栅格")
+            else:
+                self.rect_item.hide()
+                self.status("框选区域过小，请按住左键拖拽出足够大的矩形")
+        self.press_cell = None
+
+    # ---------------- 两控制点仿射标定 ----------------
+    def _pick_control_point(self, pos):
+        number = len(self.img_pts) + 1
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("控制点大地坐标")
+        dialog.setLabelText(
+            "控制点 {} 图像坐标 ({:.1f}, {:.1f})，请输入工程坐标 X,Y (m)：".format(
+                number, pos.x(), pos.y()
+            )
+        )
+        if not dialog.exec_():
+            return
+
+        text = dialog.textValue().replace("，", ",")
+        try:
+            x, y = [float(value) for value in text.split(",")]
+        except ValueError:
+            QMessageBox.warning(self, "格式错误", "请输入 X,Y 两个数值，用英文逗号分隔")
+            return
+
+        self.img_pts.append((pos.x(), pos.y()))
+        self.world_pts.append((x, y))
+
+        if len(self.img_pts) < 2:
+            self.status("控制点 1 已记录，请点击第 2 个控制点")
+            return
+
+        try:
+            self.affine = AffineTransformer.from_control_points(
+                self.img_pts, self.world_pts)
+        except ValueError as error:
+            QMessageBox.warning(self, "标定失败", str(error))
+            self.img_pts, self.world_pts = [], []
+            return
+
+        sx, sy = self.affine.scale()
+        self.set_mode(MODE_NONE)
+        self.status(
+            "标定完成：比例尺 X={:.2f} cm/px，Y={:.2f} cm/px，可生成栅格".format(
+                sx * 100, sy * 100
+            )
+        )
+
+    # ---------------- 栅格生成与绘制 ----------------
+    def build_grid(self):
+        if not self.pixmap_item:
+            QMessageBox.warning(self, "提示", "请先加载施工图纸")
+            return
+        if not self.affine:
+            QMessageBox.warning(self, "提示", "请先完成 2 个控制点的仿射标定")
+            return
+        if not self.region_img:
+            QMessageBox.warning(self, "提示", "请先框选研究区域")
+            return
+
+        top_left = self.affine.to_world(
+            self.region_img.left(), self.region_img.top())
+        bottom_right = self.affine.to_world(
+            self.region_img.right(), self.region_img.bottom())
+        x0, x1 = sorted((top_left[0], bottom_right[0]))
+        y0, y1 = sorted((top_left[1], bottom_right[1]))
+
+        self.grid = GridModel(x0, y0, x1 - x0, y1 - y0, self.sp_grid.value())
+        self.grid.affine = self.affine
+        self.grid.push_direction_deg = self.sp_dir.value()
+        self.candidate_points = []
+        self._clear_candidate_items()
+        self._draw_grid()
+        self.set_mode(MODE_MARK)
+
+        stats = self.grid.stats()
+        self.status(
+            "栅格生成完成：{} 个（{} 列 × {} 行）。左键标记禁布，右键恢复可行".format(
+                stats["total"], self.grid.ncols, self.grid.nrows
+            )
+        )
+
+    def _cell_from_image(self, pos):
+        if not self.grid or not self.affine:
+            return None
+        world = self.affine.to_world(pos.x(), pos.y())
+        i, j = self.grid.world_to_cell(world[0], world[1])
+        if not self.grid.in_bounds(i, j):
+            return None
+
+        cell_size = self.grid.grid_size
+        x0, y0 = self.grid.x0 + i * cell_size, self.grid.y0 + j * cell_size
+        p1 = self.affine.to_image(x0, y0)
+        p2 = self.affine.to_image(x0 + cell_size, y0 + cell_size)
+        rect = QRectF(
+            QPointF(min(p1[0], p2[0]), min(p1[1], p2[1])),
+            QPointF(max(p1[0], p2[0]), max(p1[1], p2[1])),
+        )
+        return i, j, rect
+
+    def _mark_at(self, pos, forbidden):
+        cell = self._cell_from_image(pos)
+        if not cell:
+            return None
+        i, j, _ = cell
+        self.grid.set_cell(i, j, forbidden)
+        # 禁区发生变化后，已生成候选点位可能失效，强制重新生成。
+        if self.candidate_points:
+            self.candidate_points = []
+            self._clear_candidate_items()
+        self._redraw_forbidden()
+        return i, j
+
+    def _draw_grid(self):
+        self._remove_item(self.grid_path_item)
+        self._remove_item(self.forbid_path_item)
+
+        path = QPainterPath()
+        grid = self.grid
+        cell_size = grid.grid_size
+
+        for i in range(grid.ncols + 1):
+            a1 = self.affine.to_image(grid.x0 + i * cell_size, grid.y0)
+            a2 = self.affine.to_image(
+                grid.x0 + i * cell_size, grid.y0 + grid.nrows * cell_size)
+            path.moveTo(a1[0], a1[1])
+            path.lineTo(a2[0], a2[1])
+
+        for j in range(grid.nrows + 1):
+            a1 = self.affine.to_image(grid.x0, grid.y0 + j * cell_size)
+            a2 = self.affine.to_image(
+                grid.x0 + grid.ncols * cell_size, grid.y0 + j * cell_size)
+            path.moveTo(a1[0], a1[1])
+            path.lineTo(a2[0], a2[1])
+
+        self.grid_path_item = QGraphicsPathItem(path)
+        self.grid_path_item.setPen(QPen(QColor(120, 120, 120, 120), 0.5))
+        self.scene.addItem(self.grid_path_item)
+
+        self.forbid_path_item = QGraphicsPathItem()
+        self.forbid_path_item.setPen(QPen(Qt.NoPen))
+        self.forbid_path_item.setBrush(QBrush(QColor(0, 0, 0, 140)))
+        self.scene.addItem(self.forbid_path_item)
+        self._redraw_forbidden()
+
+    def _redraw_forbidden(self):
+        if not self.forbid_path_item or not self.grid or not self.affine:
+            return
+
+        path = QPainterPath()
+        cell_size = self.grid.grid_size
+        for i, j in self.grid.forbidden_cells():
+            a1 = self.affine.to_image(
+                self.grid.x0 + i * cell_size, self.grid.y0 + j * cell_size)
+            a2 = self.affine.to_image(
+                self.grid.x0 + (i + 1) * cell_size,
+                self.grid.y0 + (j + 1) * cell_size,
+            )
+            path.addRect(QRectF(
+                QPointF(min(a1[0], a2[0]), min(a1[1], a2[1])),
+                QPointF(max(a1[0], a2[0]), max(a1[1], a2[1])),
+            ))
+        self.forbid_path_item.setPath(path)
+
+        stats = self.grid.stats()
+        self.status(
+            "总栅格 {} | 禁布 {} | 占比 {:.1f}%".format(
+                stats["total"], stats["forbidden"], stats["ratio"] * 100
+            )
+        )
+
+    def _remove_item(self, item):
+        if item is None:
+            return
+        try:
+            self.scene.removeItem(item)
+        except RuntimeError:
+            pass
+
+    def _clear_candidate_items(self):
+        for item in self.candidate_items:
+            self._remove_item(item)
+        self.candidate_items = []
+
+    def _on_min_spacing_changed(self, _=None):
+        """最小间距改变后，旧候选点位可能不再满足约束，强制重新生成。"""
+        if self.candidate_points:
+            self.candidate_points = []
+            self._clear_candidate_items()
+            self.status("最小墩间距已修改，请重新生成候选点位")
+
+    def clear_marks(self):
+        if not self.grid:
+            return
+        self.grid.clear_marks()
+        if self.candidate_points:
+            self.candidate_points = []
+            self._clear_candidate_items()
+        self._redraw_forbidden()
+
+    # ---------------- 候选点位 ----------------
+    def _generate_combination_points(self):
+        """按“X 等间距 × Y 两个随机值”组合规则生成候选点位。"""
+        points = self.grid.combination_candidate_points(
+            min_spacing=self.sp_min_spacing.value(),
+        )
+        return points or None
+
+    @staticmethod
+    def _combination_summary(points):
+        """返回 (X 取值列表, Y 取值列表)。"""
+        xs = sorted({round(float(x), 6) for x, _ in points})
+        ys = sorted({round(float(y), 6) for _, y in points})
+        return xs, ys
+
+    def random_points(self):
+        """生成候选点位：X 方向等间距若干点，Y 方向两个值，笛卡尔积组合。"""
+        if not self.grid:
+            QMessageBox.warning(self, "提示", "请先生成栅格")
+            return
+
+        points = self._generate_combination_points()
+        if points is None:
+            QMessageBox.warning(
+                self,
+                "无法生成候选点位",
+                "当前最小间距 {:.2f} m 与禁区条件下，无法生成组合点位。\n"
+                "请减小最小墩间距，或调整禁区标记。".format(
+                    self.sp_min_spacing.value()),
+            )
+            return
+
+        self._clear_candidate_items()
+        self.candidate_points = points
+
+        xs, ys = self._combination_summary(points)
+        x_index = {value: index + 1 for index, value in enumerate(xs)}
+        for index, (x, y) in enumerate(points, start=1):
+            image_point = self.affine.to_image(x, y)
+            item = QGraphicsEllipseItem(
+                image_point[0] - 6, image_point[1] - 6, 12, 12)
+            item.setPen(QPen(QColor(200, 0, 0), 2))
+            item.setBrush(QBrush(QColor(200, 0, 0, 150)))
+            item.setToolTip(
+                "P{}: X={:.2f}(第{}列), Y={:.2f}".format(
+                    index, x, x_index[round(float(x), 6)], y))
+            self.scene.addItem(item)
+            self.candidate_items.append(item)
+
+        self.status(
+            "已生成 {} 个候选点位 = {} 个 X × {} 个 Y；X 间距 {:.2f} m".format(
+                len(points), len(xs), len(ys),
+                xs[1] - xs[0] if len(xs) > 1 else 0.0)
+        )
+
+    # ---------------- 导入 / 导出 ----------------
+    def export_grid(self):
+        if not self.grid:
+            QMessageBox.warning(self, "提示", "暂无栅格模型，请先生成栅格")
+            return
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出栅格约束文件",
+            "exports/grid_constraint.json",
+            "JSON 文件 (*.json)",
+        )
+        if not path:
+            return
+
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+
+        meta = {"image": os.path.basename(self.image_path or "")}
+        self.grid.save(path, meta)
+        stats = self.grid.stats()
+        QMessageBox.information(
+            self,
+            "导出完成",
+            "栅格约束文件已导出：{}\n总栅格 {}，禁布 {}".format(
+                path, stats["total"], stats["forbidden"]
+            ),
+        )
+
+    def export_midas_request(self):
+        """导出 B -> A 的 AnalysisRequest 坐标 JSON。"""
+        if not self.grid:
+            QMessageBox.warning(self, "提示", "请先生成栅格")
+            return
+
+        case_count, ok = QInputDialog.getInt(
+            self, "导出 MIDAS 坐标 JSON", "导出候选方案数量：", 1, 1, 200)
+        if not ok:
+            return
+
+        if self.candidate_points:
+            point_sets = [self.candidate_points for _ in range(case_count)]
+        else:
+            # 未手动生成候选点时，按 2 排规则为每套方案独立随机生成。
+            point_sets = [
+                self.grid.combination_candidate_points(
+                    min_spacing=self.sp_min_spacing.value(),
+                )
+                for _ in range(case_count)
+            ]
+
+        generated_count = len(point_sets)
+        point_sets = [points for points in point_sets if points]
+        if not point_sets:
+            QMessageBox.warning(self, "提示", "没有可导出的候选点位")
+            return
+        if generated_count < case_count:
+            QMessageBox.warning(
+                self,
+                "部分方案生成失败",
+                "请求导出 {} 套，实际成功 {} 套；已导出成功方案。".format(
+                    case_count, generated_count),
+            )
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出 MIDAS 坐标 JSON",
+            "exports/AnalysisRequest.json",
+            "JSON 文件 (*.json)",
+        )
+        if not path:
+            return
+
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        cases = []
+        for index, points in enumerate(point_sets, start=1):
+            piers = []
+            for pier_index, (x, y) in enumerate(points, start=1):
+                col, row = self.grid.world_to_cell(x, y)
+                piers.append({
+                    "pier_id": "P{:02d}".format(pier_index),
+                    "x": round(float(x), 3),
+                    "y": round(float(y), 3),
+                    "grid_row": int(row),
+                    "grid_col": int(col),
+                })
+            cases.append(build_analysis_case(
+                "G{}_I{:03d}".format(timestamp, index),
+                piers,
+                generation=0,
+                individual_id=index,
+            ))
+
+        request = build_analysis_request(
+            task_id="TASK-{}".format(timestamp),
+            project_id="TiedArchBridge_Push_01",
+            cases=cases,
+            coordinate_system="PROJECT_XY",
+            launch_direction=(1.0, 0.0),
+        )
+        export_analysis_request(path, request)
+
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        QMessageBox.information(
+            self,
+            "导出完成",
+            "已导出 {} 套坐标方案：\n{}".format(len(cases), path),
+        )
+
+    def import_grid(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "载入栅格约束文件", "", "JSON 文件 (*.json)")
+        if not path:
+            return
+
+        try:
+            self.grid = GridModel.load(path)
+            self.affine = self.grid.affine
+            self.candidate_points = []
+            self._clear_candidate_items()
+
+            if self.affine and self.pixmap_item:
+                self._draw_grid()
+            stats = self.grid.stats()
+            self.status(
+                "约束文件已载入：{}，总栅格 {}，禁布 {}".format(
+                    os.path.basename(path), stats["total"], stats["forbidden"]
+                )
+            )
+        except Exception as error:
+            QMessageBox.warning(self, "载入失败", str(error))
