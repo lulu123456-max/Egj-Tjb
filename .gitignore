@@ -25,6 +25,7 @@ Desktop.ini
 models/**/*.bak
 models/**/*.CA1
 models/**/*.TD1
+models/**/FORT.*
 
 # ---- 本地草稿模型（不入库） ----
 models/scratch/
@@ -32,3 +33,10 @@ models/scratch/
 # ---- 运行产物 ----
 runs/
 *.log
+
+# ---- 本地凭据与第三方包（绝不入库） ----
+_mapi_key.txt
+lib/
+
+# ---- 简化后的模型副本 ----
+runs/models/

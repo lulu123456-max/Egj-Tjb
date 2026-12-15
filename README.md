@@ -9,20 +9,45 @@
 | 路径 | 内容 |
 | --- | --- |
 | `models/tjb/` | TJB 基准模型：`TJB.mcb`（权威源）+ `TJB.mct`（文本导出），说明见 `models/tjb/MODEL.md` |
-| `src/midas_opt/optimizer.py` | 优化主程序（遗传算法 + 地面约束），当前为单文件 |
+| `src/midas_opt/optimizer.py` | 优化主程序（遗传算法 + 地面约束），当前为单文件原型 |
+| `src/midas_opt/contracts.py` | **两人对接契约**：数据结构、状态码、指标表、服务协议 |
+| `src/midas_opt/mock.py` | Mock 评价器：不连 MIDAS 也能跑通全流程 |
+| `src/midas_opt/config.py` | MAPI Key 与 base_url 的唯一来源 |
+| `src/midas_opt/mapi_client.py` | MAPI HTTP 封装（重试/超时/错误翻译） |
+| `src/midas_opt/model_intake.py` | 模型体检：读施工阶段与结构组，产出能力清单 |
+| `src/midas_opt/simplify.py` | 复杂模型简化规则 + 保真校验 |
+| `src/midas_opt/stage_plan.py` | 施工阶段筛选（事件阶段全留 + 推进阶段抽样） |
+| `src/midas_opt/support_mapper.py` | 墩位 → 节点/支承组的映射与可行性判定 |
+| `src/midas_opt/fea.py` | 评价编排：求解、导表、聚合成 8 项指标、缓存 |
+| `src/midas_opt/exchange.py` | JSON 交互层：请求/结果的读写、校验、JSONL 队列 |
+| `scripts/probe_mapi.py` | MAPI 能力探针（连不上时先跑它） |
+| `scripts/exchange_demo.py` | JSON 交互演示（B 提交 → A 回填 → B 取回） |
 | `scripts/mct_outline.py` | 打印 `.mct` 骨架与基线指纹（纯文本解析，不需要 MIDAS） |
+| `scripts/demo_pipeline.py` | 用 Mock 跑通端到端演示 |
+| `docs/接口契约.md` | 两人对接说明书（改契约前必读） |
+| `docs/json交互方案.md` | 墩位 ↔ 计算结果的 JSON 格式与用法 |
+| `docs/技术路线.md` | 六阶段实施路线 |
+| `docs/分工计划.md` | 两人分工与功能点 |
 | `docs/算法说明.md` | 算法组成、编码、适应度与当前实现状态 |
 | `docs/reference/` | 参考资料（`辅助墩优化思路.docx`，内容为拱桥施工控制摘录） |
-| `runs/` | 预留：每次运行的中间产物（不入库） |
+| `runs/` | 运行产物：缓存、简化模型、日志（不入库） |
 
 ## 运行
 
 ```bash
 pip install -r requirements.txt
-python src/midas_opt/optimizer.py
+
+# 契约测试（两侧改动后都要跑）
+python -m unittest discover -s tests -t .
+
+# 不连 MIDAS 的端到端演示
+python scripts/demo_pipeline.py
+
+# 连 MIDAS 前先做能力探针
+python scripts/probe_mapi.py --model models/tjb/TJB.mcb
 ```
 
-程序为交互式输入，按提示填写桥长、墩数、约束区、钢材单价与遗传算法参数。
+原型算法仍是交互式输入：`python src/midas_opt/optimizer.py`。
 
 ## 模型
 
