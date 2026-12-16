@@ -31,4 +31,5 @@ models/scratch/
 
 # ---- 运行产物 ----
 runs/
+exports/
 *.log
