@@ -1,0 +1,45 @@
+name: CI 自动检查
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 1. Python 语法检查
+        run: python -m compileall -q src scripts
+
+      - name: 2. 基准模型骨架校验
+        run: |
+          python scripts/mct_outline.py models/tjb/TJB.mct > outline.txt
+          cat outline.txt
+          grep -q "节点数    : 5444" outline.txt
+          grep -q "单元数    : 6566" outline.txt
+          grep -q "施工阶段  : 73" outline.txt
+
+      - name: 3. 基准模型指纹校验
+        run: |
+          echo "5a85d090850c7bbf78475dbb4269f9d92c29ef8de77a1dcd96e1840a5f3fb0d5  models/tjb/TJB.mcb" | sha256sum -c -
+          echo "64299f8407b31c9201df8b47fe9d3bc006baff5cefa8f2e8bbd765ed89269ae8  models/tjb/TJB.mct" | sha256sum -c -
+
+      - name: 4. 禁止入库的文件检查
+        run: |
+          if find runs -type f 2>/dev/null | grep -q .; then
+            echo "错误：runs/ 下有文件被提交，应排除"; exit 1
+          fi
+          if git ls-files | grep -Ei '\.(bak|CA1|TD1|CA6|out)$'; then
+            echo "错误：缓存/备份文件被提交"; exit 1
+          fi
+          echo "入库文件检查通过"

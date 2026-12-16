@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPushButton,
     QVBoxLayout, QWidget, QGraphicsScene, QGraphicsView,
     QGraphicsRectItem, QGraphicsPathItem, QGraphicsPixmapItem,
-    QGraphicsEllipseItem,
+    QGraphicsEllipseItem, QSpinBox,
 )
 
 from ..contracts.analysis_json import (
@@ -34,6 +34,8 @@ from ..contracts.analysis_json import (
     build_analysis_request,
     export_analysis_request,
 )
+from ..optimization.config import default_fitness_config
+from ..optimization.ga import GeneticSolver
 from .affine import AffineTransformer
 from .grid_model import GridModel
 
@@ -210,6 +212,78 @@ class GridTab(QWidget):
         self.b_save_request = add_button(
             "⑦ 导出 MIDAS 坐标 JSON", self.export_midas_request)
         self.b_load_grid = add_button("载入栅格约束 JSON", self.import_grid)
+
+        # ---- 遗传算法参数 ----
+        ga_group = QGroupBox("遗传算法参数")
+        ga_form = QFormLayout(ga_group)
+
+        self.sp_pop = QSpinBox()
+        self.sp_pop.setRange(4, 500)
+        self.sp_pop.setValue(50)
+        self.sp_pop.setToolTip("每代个体（方案）数量")
+        ga_form.addRow("种群规模", self.sp_pop)
+
+        self.sp_maxgen = QSpinBox()
+        self.sp_maxgen.setRange(1, 5000)
+        self.sp_maxgen.setValue(200)
+        ga_form.addRow("最大迭代代数", self.sp_maxgen)
+
+        self.sp_elite = QSpinBox()
+        self.sp_elite.setRange(0, 100)
+        self.sp_elite.setValue(2)
+        self.sp_elite.setToolTip("直接保留到下一代的最优个体数")
+        ga_form.addRow("精英保留数", self.sp_elite)
+
+        self.sp_pc = QDoubleSpinBox()
+        self.sp_pc.setRange(0.0, 1.0)
+        self.sp_pc.setSingleStep(0.05)
+        self.sp_pc.setValue(0.8)
+        ga_form.addRow("交叉概率", self.sp_pc)
+
+        self.sp_pm = QDoubleSpinBox()
+        self.sp_pm.setRange(0.0, 1.0)
+        self.sp_pm.setSingleStep(0.05)
+        self.sp_pm.setValue(0.2)
+        self.sp_pm.setToolTip("y 与 x 两类变异各自以此概率触发")
+        ga_form.addRow("变异概率", self.sp_pm)
+
+        self.sp_nmin = QSpinBox()
+        self.sp_nmin.setRange(1, 50)
+        self.sp_nmin.setValue(3)
+        ga_form.addRow("最少 x 列数", self.sp_nmin)
+
+        self.sp_nmax = QSpinBox()
+        self.sp_nmax.setRange(1, 50)
+        self.sp_nmax.setValue(8)
+        ga_form.addRow("最多 x 列数", self.sp_nmax)
+
+        self.sp_sigma_y = QDoubleSpinBox()
+        self.sp_sigma_y.setRange(0.0, 100.0)
+        self.sp_sigma_y.setSingleStep(0.5)
+        self.sp_sigma_y.setValue(3.0)
+        self.sp_sigma_y.setSuffix(" m")
+        self.sp_sigma_y.setToolTip("y 变异的高斯步长（改变 |a|）")
+        ga_form.addRow("y 变异步长", self.sp_sigma_y)
+
+        self.sp_sigma_x = QDoubleSpinBox()
+        self.sp_sigma_x.setRange(0.0, 100.0)
+        self.sp_sigma_x.setSingleStep(0.5)
+        self.sp_sigma_x.setValue(3.0)
+        self.sp_sigma_x.setSuffix(" m")
+        self.sp_sigma_x.setToolTip("x 变异的高斯步长（改起点/终点/间距）")
+        ga_form.addRow("x 变异步长", self.sp_sigma_x)
+
+        self.sp_seed = QSpinBox()
+        self.sp_seed.setRange(-1, 2147483647)
+        self.sp_seed.setValue(-1)
+        self.sp_seed.setToolTip("-1 表示不固定随机种子（每次不同）")
+        ga_form.addRow("随机种子", self.sp_seed)
+
+        tool_layout.addWidget(ga_group)
+
+        self.b_ga_init = add_button(
+            "⑧ 生成初始种群并导出 JSON", self.generate_initial_population)
+        self.solver = None
 
         self.lbl_info = QLabel("未加载图纸")
         self.lbl_info.setWordWrap(True)
@@ -618,6 +692,102 @@ class GridTab(QWidget):
             "已生成 {} 个候选点位 = {} 个 X × {} 个 Y；X 间距 {:.2f} m".format(
                 len(points), len(xs), len(ys),
                 xs[1] - xs[0] if len(xs) > 1 else 0.0)
+        )
+
+    # ---------------- 遗传算法 ----------------
+    def _collect_ga_params(self):
+        """从界面读取遗传算法参数。"""
+        return {
+            "pop_size": self.sp_pop.value(),
+            "max_gen": self.sp_maxgen.value(),
+            "elite": self.sp_elite.value(),
+            "pc": self.sp_pc.value(),
+            "pm": self.sp_pm.value(),
+            "n_min": self.sp_nmin.value(),
+            "n_max": self.sp_nmax.value(),
+            "min_spacing": self.sp_min_spacing.value(),
+            "sigma_y": self.sp_sigma_y.value(),
+            "sigma_x": self.sp_sigma_x.value(),
+            "seed": (None if self.sp_seed.value() < 0 else self.sp_seed.value()),
+        }
+
+    def generate_initial_population(self):
+        """生成初始种群并导出为多方案 AnalysisRequest JSON。"""
+        if not self.grid:
+            QMessageBox.warning(self, "提示", "请先生成栅格（含 2 点标定与禁区标记）")
+            return
+
+        ga_params = self._collect_ga_params()
+        if ga_params["n_min"] > ga_params["n_max"]:
+            QMessageBox.warning(self, "参数错误", "最少 x 列数不能大于最多 x 列数")
+            return
+
+        try:
+            solver = GeneticSolver(
+                self.grid,
+                ga=ga_params,
+                fitness_config=default_fitness_config(),
+            )
+        except ValueError as error:
+            QMessageBox.warning(self, "无法生成初始种群", str(error))
+            return
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出初始种群坐标 JSON",
+            "exports/GA_InitialPopulation.json",
+            "JSON 文件 (*.json)",
+        )
+        if not path:
+            return
+
+        request = solver.export_population(
+            generation=0,
+            task_id="TASK-GA-INIT",
+            project_id="TiedArchBridge_Push_01",
+            launch_direction=(1.0, 0.0),
+            path=path,
+        )
+        self.solver = solver
+
+        # 在图上高亮第一个方案，便于用户核对坐标
+        self._clear_candidate_items()
+        self.candidate_points = list(solver.pop[0].genes)
+        xs = sorted({round(x, 6) for x, _ in self.candidate_points})
+        ys = sorted({round(y, 6) for _, y in self.candidate_points})
+        x_index = {value: index + 1 for index, value in enumerate(xs)}
+        for x, y in self.candidate_points:
+            if self.affine:
+                image_point = self.affine.to_image(x, y)
+                item = QGraphicsEllipseItem(
+                    image_point[0] - 6, image_point[1] - 6, 12, 12)
+                item.setPen(QPen(QColor(0, 160, 120), 2))
+                item.setBrush(QBrush(QColor(0, 160, 120, 150)))
+                item.setToolTip(
+                    "X={:.2f}(第{}列), Y={:.2f}".format(
+                        x, x_index[round(float(x), 6)], y))
+                self.scene.addItem(item)
+                self.candidate_items.append(item)
+
+        self.status(
+            "初始种群已生成：{} 个方案（每方案 {} 个墩，{} 列 × 2 排，"
+            "{} x {}），已导出 {}。该种群可发给 MIDAS 分析，"
+            "回传结果后按六指标计算适应度。".format(
+                len(request["cases"]),
+                solver.pop[0].n_x * 2,
+                solver.pop[0].n_x,
+                "±{:.2f}".format(solver.pop[0].a),
+                "{:.2f}".format(solver.pop[0].step),
+                os.path.basename(path),
+            )
+        )
+        QMessageBox.information(
+            self,
+            "初始种群已导出",
+            "已生成 {} 个方案，仅含坐标（无钢筋用料编码）：\n{}\n\n"
+            "文件为 B → A 的 AnalysisRequest，可发送给 MIDAS 分析；\n"
+            "收到 AnalysisResponse 后按六项力学指标计算适应度。".format(
+                len(request["cases"]), path),
         )
 
     # ---------------- 导入 / 导出 ----------------

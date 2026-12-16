@@ -32,6 +32,7 @@ models/scratch/
 
 # ---- 运行产物 ----
 runs/
+exports/
 *.log
 
 # ---- 本地凭据与第三方包（绝不入库） ----

@@ -6,9 +6,17 @@ from .fitness import (
     extract_six_metrics,
     metric_value_from_result,
 )
+from .ga import (
+    Individual,
+    GeneticSolver,
+    check_layout,
+)
 
 __all__ = [
     "calculate_fitness",
     "extract_six_metrics",
     "metric_value_from_result",
+    "Individual",
+    "GeneticSolver",
+    "check_layout",
 ]
