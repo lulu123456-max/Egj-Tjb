@@ -9,6 +9,7 @@
 | 路径 | 内容 |
 | --- | --- |
 | `models/tjb/` | TJB 基准模型：`TJB.mcb`（权威源）+ `TJB.mct`（文本导出），说明见 `models/tjb/MODEL.md` |
+| `models/tjb_simplify/` | TJB 优化用简化模型（35 阶段、事件前后版），`MODEL.md` 记录简化规则与指纹 |
 | `src/midas_opt/optimizer.py` | 优化主程序原型（遗传算法 + 地面约束），当前为单文件 |
 | `src/midas_opt/contracts.py` | **契约常量**：六项应力指标表、错误码、内部对象与状态翻译 |
 | `src/midas_opt/mock.py` | Mock 评价器：不连 MIDAS 也能跑通全流程 |
@@ -18,6 +19,8 @@
 | `src/midas_opt/simplify.py` | 复杂模型简化规则 + 保真校验 |
 | `src/midas_opt/stage_plan.py` | 施工阶段筛选（事件阶段全留 + 推进阶段抽样） |
 | `src/midas_opt/support_mapper.py` | 墩位 → 节点/支承组的映射与可行性判定 |
+| `src/midas_opt/mct_doc.py` | MCT 模板只读解析：节点/单元/组/约束/边界组/施工阶段 |
+| `src/midas_opt/launch_geometry.py` | 顶推坐标约定、尾部跨中与导梁/系梁纵向支承线识别 |
 | `src/midas_opt/fea.py` | 评价编排：求解、导表、聚合成六项应力指标、缓存 |
 | `src/midas_opt/exchange.py` | JSON 收发层：`AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写 |
 | `src/CoordinateGeneration/` | 坐标生成子系统（合作开发版），包含以下模块 |
@@ -32,6 +35,7 @@
 | `scripts/run_grid_tool.py` | 启动场地栅格建模工具 |
 | `scripts/generate_samples.py` | 生成请求/响应/配置样例 JSON（输出到 `examples/`） |
 | `docs/MIDAS_JSON_API_Spec_v1.0.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
+| `docs/拱桥顶推模型规范_v1.0.md` | 自动重构引擎所需模型组名、参考阶段、坐标与支承梁约定 |
 | `docs/技术路线.md` | 六阶段实施路线 |
 | `docs/分工计划.md` | 两人分工与功能点 |
 | `docs/算法说明.md` | 算法组成、编码、适应度与当前实现状态 |
@@ -93,6 +97,7 @@ python scripts/run_grid_tool.py
 - 对外接口以 `docs/MIDAS_JSON_API_Spec_v1.0.md` 为准：B→A 发 `AnalysisRequest`，A→B 回 `AnalysisResponse`，只传六项应力指标（导梁、主拱、系梁的组合/剪应力，MPa，全过程最大绝对值），按 `case_id` 匹配，不含经济指标。
 - 旧原型 `src/midas_opt/optimizer.py` 里的 8 项指标仍由随机函数生成（尚未接入 MIDAS），仅作历史参考；新链路 `src/midas_opt/fea.py` 已按六项应力口径取数。
 - 场地栅格建模工具（`src/CoordinateGeneration/`，PR #5 合入）与 A 侧评价链路并存；依赖 PyQt5。
+- 自动重建引擎按模块推进：当前已加入模型规范、MCT 只读解析和支承梁几何基础；阶段规划、插点重建、MAPI 批量评价与历史接口在后续模块补入。
 - 钢材型号的选择在现有实现下会被造价项主导（Q345 单价更高，而强度优势未进入真实响应），实际会收敛到 Q235。
 - 无随机种子、无结果落盘、交互式输入，尚不支持批量运行。
 
