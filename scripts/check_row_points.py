@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""验证“X 等间距点 × Y 两个随机值”组合生成规则。
+"""验证“X 等间距点 × Y 两个相反数”组合生成规则。
 
 规则：
 - X 方向生成若干点，相邻 X 间距完全相同；
-- Y 方向生成两个值；
+- Y 方向生成两个互为相反数的值 ±a（关于 y=0 对称）；
 - 两者笛卡尔积得到临时墩坐标；
 - X 间距与 Y 间距均 >= 最小间距，且避开禁布栅格。
 """
@@ -23,7 +23,8 @@ MIN_SPACING = 4.0
 
 
 def build_grid():
-    grid = GridModel(0.0, 0.0, 60.0, 60.0, grid_size=1.0)
+    # 场地横跨 y=0（y ∈ [-30, 30]），才能生成互为相反数的两排 y。
+    grid = GridModel(0.0, -30.0, 60.0, 60.0, grid_size=1.0)
     # 人为设置少量禁区，验证生成点仍避开禁布栅格。
     for j in range(10, 30):
         grid.set_cell(20, j, True)
@@ -40,12 +41,13 @@ def verify(points, grid):
     assert len(xs) >= 2, "X 取值应至少为 2 个: {}".format(xs)
     assert len(points) == len(xs) * len(ys), "点数应为 X×Y 笛卡尔积"
 
-    # X 等间距
-    steps = [round(b - a, 6) for a, b in zip(xs, xs[1:])]
-    assert len(set(steps)) == 1, "X 间距不完全相同: {}".format(steps)
+    # X 等间距（浮点乘法会有 ~1e-6 微差，用容差判断）
+    steps = [b - a for a, b in zip(xs, xs[1:])]
+    assert max(steps) - min(steps) < 1e-5, "X 间距不完全相同: {}".format(steps)
     assert steps[0] >= MIN_SPACING - 1e-9, "X 间距小于最小间距"
 
-    # Y 两值间距
+    # Y 两值互为相反数，且间距不小于最小间距
+    assert abs(ys[0] + ys[1]) < 1e-9, "Y 两值不互为相反数: {}".format(ys)
     assert ys[1] - ys[0] >= MIN_SPACING - 1e-9, "Y 间距小于最小间距"
 
     # 全部点避开禁区，且任意两点距离满足最小间距
@@ -66,7 +68,7 @@ def main():
     print("combination points ok")
     print("  X (等间距): {}".format([round(v, 2) for v in xs]))
     print("  X 间距: {:.2f} m".format(xs[1] - xs[0]))
-    print("  Y (2 个): {}".format([round(v, 2) for v in ys]))
+    print("  Y (相反数 ±a): {}".format([round(v, 2) for v in ys]))
     print("  组合点数: {}".format(len(points)))
 
     # 极小场地 + 过大间距 -> 无法生成

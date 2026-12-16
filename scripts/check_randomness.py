@@ -13,7 +13,8 @@ from src.CoordinateGeneration.grid_modeling.grid_model import GridModel  # noqa:
 
 
 def main():
-    grid = GridModel(0.0, 0.0, 60.0, 60.0, grid_size=1.0)
+    # 场地横跨 y=0，支持生成互为相反数的两排 y。
+    grid = GridModel(0.0, -30.0, 60.0, 60.0, grid_size=1.0)
     x_count_counter = Counter()
     y_samples = []
     for _ in range(100):
