@@ -9,7 +9,7 @@
 | 路径 | 内容 |
 | --- | --- |
 | `models/tjb/` | TJB 基准模型：`TJB.mcb`（权威源）+ `TJB.mct`（文本导出），说明见 `models/tjb/MODEL.md` |
-| `src/midas_opt/optimizer.py` | 优化主程序（遗传算法 + 地面约束），当前为单文件原型 |
+| `src/midas_opt/optimizer.py` | 优化主程序原型（遗传算法 + 地面约束），当前为单文件 |
 | `src/midas_opt/contracts.py` | **契约常量**：六项应力指标表、错误码、内部对象与状态翻译 |
 | `src/midas_opt/mock.py` | Mock 评价器：不连 MIDAS 也能跑通全流程 |
 | `src/midas_opt/config.py` | MAPI Key 与 base_url 的唯一来源 |
@@ -20,33 +20,59 @@
 | `src/midas_opt/support_mapper.py` | 墩位 → 节点/支承组的映射与可行性判定 |
 | `src/midas_opt/fea.py` | 评价编排：求解、导表、聚合成六项应力指标、缓存 |
 | `src/midas_opt/exchange.py` | JSON 收发层：`AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写 |
+| `src/CoordinateGeneration/` | 坐标生成子系统（合作开发版），包含以下模块 |
+| `src/CoordinateGeneration/grid_modeling/` | 场地栅格建模：图纸导入、框选、2 控制点仿射标定、禁区标记、坐标导出（PyQt5） |
+| `src/CoordinateGeneration/contracts/` | A/B 双方 JSON 数据契约：AnalysisRequest 构造与 AnalysisResponse 解析 |
+| `src/CoordinateGeneration/optimization/` | 适应度函数（六个力学指标）与限值/权重配置 |
+| `src/CoordinateGeneration/main.py` | 栅格建模工具入口；`qt_runtime.py` 负责 Qt 插件环境初始化 |
 | `scripts/probe_mapi.py` | MAPI 能力探针（连不上时先跑它） |
 | `scripts/exchange_demo.py` | JSON 联调演示（B 提交 → A 回填 → B 按 case_id 取回） |
 | `scripts/mct_outline.py` | 打印 `.mct` 骨架与基线指纹（纯文本解析，不需要 MIDAS） |
 | `scripts/demo_pipeline.py` | 用 Mock 跑通端到端演示 |
+| `scripts/run_grid_tool.py` | 启动场地栅格建模工具 |
+| `scripts/generate_samples.py` | 生成请求/响应/配置样例 JSON（输出到 `examples/`） |
 | `docs/MIDAS_JSON_API_Spec_v1.0.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
 | `docs/技术路线.md` | 六阶段实施路线 |
 | `docs/分工计划.md` | 两人分工与功能点 |
 | `docs/算法说明.md` | 算法组成、编码、适应度与当前实现状态 |
 | `docs/reference/` | 参考资料（`辅助墩优化思路.docx`，内容为拱桥施工控制摘录） |
-| `runs/` | 运行产物：缓存、简化模型、日志（不入库） |
+| `examples/` | JSON 接口样例（AnalysisRequest / AnalysisResponse / fitness_config） |
+| `runs/` | 运行产物：缓存、简化模型、日志、栅格工具中间产物（不入库） |
 
 ## 运行
 
 ```bash
 pip install -r requirements.txt
+```
 
-# 契约测试（两侧改动后都要跑）
+契约测试（两侧改动后都要跑）：
+
+```bash
 python -m unittest discover -s tests -t .
+```
 
-# 不连 MIDAS 的端到端演示
+不连 MIDAS 的端到端演示：
+
+```bash
 python scripts/demo_pipeline.py
+```
 
-# 按 Spec v1.0 走一遍 JSON 联调（产物写到 runs/exchange/）
+按 Spec v1.0 走一遍 JSON 联调（产物写到 `runs/exchange/`）：
+
+```bash
 python scripts/exchange_demo.py
+```
 
-# 连 MIDAS 前先做能力探针
+连 MIDAS 前先做能力探针：
+
+```bash
 python scripts/probe_mapi.py --model models/tjb/TJB.mcb
+```
+
+启动场地栅格建模工具（需 PyQt5，建议使用虚拟环境解释器）：
+
+```bash
+python scripts/run_grid_tool.py
 ```
 
 原型算法仍是交互式输入：`python src/midas_opt/optimizer.py`。
@@ -66,6 +92,7 @@ python scripts/probe_mapi.py --model models/tjb/TJB.mcb
 
 - 对外接口以 `docs/MIDAS_JSON_API_Spec_v1.0.md` 为准：B→A 发 `AnalysisRequest`，A→B 回 `AnalysisResponse`，只传六项应力指标（导梁、主拱、系梁的组合/剪应力，MPa，全过程最大绝对值），按 `case_id` 匹配，不含经济指标。
 - 旧原型 `src/midas_opt/optimizer.py` 里的 8 项指标仍由随机函数生成（尚未接入 MIDAS），仅作历史参考；新链路 `src/midas_opt/fea.py` 已按六项应力口径取数。
+- 场地栅格建模工具（`src/CoordinateGeneration/`，PR #5 合入）与 A 侧评价链路并存；依赖 PyQt5。
 - 钢材型号的选择在现有实现下会被造价项主导（Q345 单价更高，而强度优势未进入真实响应），实际会收敛到 Q235。
 - 无随机种子、无结果落盘、交互式输入，尚不支持批量运行。
 
