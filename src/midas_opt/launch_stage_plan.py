@@ -1,0 +1,398 @@
+# -*- coding: utf-8 -*-
+"""Geometry-driven launch stage planning (M2).
+
+This module does not learn push rules from the model's old construction
+stages.  It derives the launch window from bridge geometry and B-side pier
+coordinates, then creates the support events and event-before/after stages.
+
+B coordinates are relative to the initial tail midspan: x is positive along
+the launch direction and y is transverse.  A shifts all support x values by
+the first support group so that the initial bridge tail is at x=0.
+
+No MCT is written and no MIDAS API is called here.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Iterable, Sequence
+
+from .contracts import Pier
+from .launch_geometry import (
+    LaunchFrame,
+    LaunchModelError,
+    ModelLaunchProfile,
+    SupportBeamIndex,
+    SupportLocation,
+    build_support_index,
+    launch_frame,
+    locate_supports,
+)
+from .mct_doc import MctDocument
+
+
+FIXED_DOF = "111000"
+SLIDING_DOF = "011000"
+EVENT_GROUP_TOL_M = 1e-4
+EVENT_EPS_M = 1e-4
+
+
+@dataclass(frozen=True)
+class BridgeExtents:
+    tail: float
+    head: float
+    guide_front: float
+    head_source: str
+
+
+@dataclass(frozen=True)
+class StationGroup:
+    index: int
+    raw_min: float
+    raw_max: float
+    normalized_min: float
+    normalized_max: float
+    pier_indices: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class SupportEvent:
+    distance: float
+    kind: str
+    support_index: int
+
+
+@dataclass(frozen=True)
+class EventGroup:
+    distance: float
+    kind: str
+    events: tuple[SupportEvent, ...]
+
+
+@dataclass(frozen=True)
+class PlannedStage:
+    index: int
+    name: str
+    kind: str
+    d: float
+    active_supports: tuple[int, ...]
+    fixed_support: int | None
+    event_group_index: int | None = None
+
+
+@dataclass(frozen=True)
+class LaunchPlanningResult:
+    frame: LaunchFrame
+    support_index: SupportBeamIndex
+    raw_piers: tuple[Pier, ...]
+    station_groups: tuple[StationGroup, ...]
+    station_shift: float
+    bridge: BridgeExtents
+    supports: tuple[SupportLocation, ...]
+    events: tuple[EventGroup, ...]
+    stages: tuple[PlannedStage, ...]
+    launch_end: float
+    event_count: int
+    model_stage_count: int
+    warnings: tuple[str, ...] = ()
+
+
+def _group_stations(piers: Sequence[Pier], tolerance: float) -> list[StationGroup]:
+    order = sorted(range(len(piers)), key=lambda index: (piers[index].x, piers[index].y, index))
+    groups: list[dict[str, object]] = []
+    for pier_index in order:
+        x = float(piers[pier_index].x)
+        if groups and x - float(groups[-1]["raw_max"]) <= tolerance:
+            group = groups[-1]
+            group["raw_max"] = x
+            group["pier_indices"].append(pier_index)
+        else:
+            groups.append({
+                "raw_min": x,
+                "raw_max": x,
+                "pier_indices": [pier_index],
+            })
+    return [
+        StationGroup(
+            index=index,
+            raw_min=float(group["raw_min"]),
+            raw_max=float(group["raw_max"]),
+            normalized_min=0.0,
+            normalized_max=0.0,
+            pier_indices=tuple(int(i) for i in group["pier_indices"]),
+        )
+        for index, group in enumerate(groups)
+    ]
+
+
+def _group_node_stations(model: MctDocument, group_name: str,
+                         frame: LaunchFrame) -> list[float]:
+    group = model.groups.get(group_name)
+    if group is None:
+        return []
+    node_ids: set[int] = set(group.nodes)
+    for element_id in group.elems:
+        element = model.elements.get(element_id)
+        if element is not None:
+            node_ids.update(element.nodes or (element.ni, element.nj))
+    stations: list[float] = []
+    for node_id in node_ids:
+        node = model.nodes.get(node_id)
+        if node is not None:
+            stations.append(frame.project((node.x, node.y))[0])
+    return stations
+
+
+def bridge_extents(model: MctDocument, profile: ModelLaunchProfile,
+                   frame: LaunchFrame) -> BridgeExtents:
+    """Get the main-bridge tail/head and guide front in the launch frame."""
+    guide_stations = _group_node_stations(model, profile.guide_group, frame)
+    if guide_stations:
+        head = min(guide_stations)
+        guide_front = max(guide_stations)
+        head_source = "guide_root"
+    else:
+        main_stations: list[float] = []
+        for group_name in (profile.tie_group, "主拱"):
+            main_stations.extend(_group_node_stations(model, group_name, frame))
+        if not main_stations:
+            raise LaunchModelError(
+                f"无法从 {profile.guide_group!r}/{profile.tie_group!r}/主拱 组确定主桥头部",
+                code="MODEL_REBUILD_FAILED",
+            )
+        head = max(main_stations)
+        guide_front = head
+        head_source = "main_front"
+    if head <= 0.0:
+        raise LaunchModelError(
+            "主桥头部位置必须大于桥尾（0）",
+            code="MODEL_REBUILD_FAILED",
+        )
+    if guide_front < head:
+        guide_front = head
+    return BridgeExtents(tail=0.0, head=head, guide_front=guide_front,
+                         head_source=head_source)
+
+
+def _resolve_launch_frame(model: MctDocument, profile: ModelLaunchProfile,
+                          launch_direction: Sequence[float]
+                          ) -> tuple[LaunchFrame, BridgeExtents]:
+    """Resolve B's positive-x launch direction against the bridge geometry.
+
+    B coordinates always use +x as the launch direction.  Some MCTs are drawn
+    with their guide beam at the opposite end of the project x axis; if the
+    requested direction points away from the guide, use the opposite project
+    direction and still keep the B x signs unchanged.
+    """
+    frame = launch_frame(model, profile, launch_direction)
+    try:
+        return frame, bridge_extents(model, profile, frame)
+    except LaunchModelError as original_error:
+        opposite = (-frame.u[0], -frame.u[1])
+        try:
+            opposite_frame = launch_frame(model, profile, opposite)
+            return opposite_frame, bridge_extents(model, profile, opposite_frame)
+        except LaunchModelError:
+            raise original_error
+
+
+def _set_support_intervals(supports: Sequence[SupportLocation],
+                           profile: ModelLaunchProfile) -> None:
+    tolerance = profile.support_tolerance_m
+    for support in supports:
+        line = support.line
+        support.d_on = support.s1 - line.s_max
+        support.d_off = support.s1 - line.s_min
+        support.initially_active = (
+            line.s_min - tolerance <= support.s1 <= line.s_max + tolerance
+        )
+        if support.s1 < line.s_min - tolerance:
+            side = "导梁" if support.kind == "guide" else "系梁"
+            raise LaunchModelError(
+                f"支墩 P{support.index + 1:02d} 位于{side}尾端之后，无法参与顶推",
+                code="INVALID_COORDINATE",
+            )
+        if support.kind == "tie" and support.d_off <= tolerance:
+            raise LaunchModelError(
+                f"系梁支墩 P{support.index + 1:02d} 距系梁尾端过近",
+                code="INVALID_COORDINATE",
+            )
+
+
+def _active_at(support: SupportLocation, distance: float, eps: float = 0.0) -> bool:
+    relative = support.s1 - (distance + eps)
+    return support.line.s_min <= relative <= support.line.s_max
+
+
+def _event_groups(events: Iterable[SupportEvent]) -> list[EventGroup]:
+    ordered = sorted(events, key=lambda event: (event.distance, event.kind, event.support_index))
+    groups: list[list[SupportEvent]] = []
+    for event in ordered:
+        if groups and abs(event.distance - groups[-1][0].distance) <= EVENT_GROUP_TOL_M:
+            groups[-1].append(event)
+        else:
+            groups.append([event])
+    result: list[EventGroup] = []
+    for group in groups:
+        kinds = {event.kind for event in group}
+        if kinds == {"up"}:
+            kind = "up"
+        elif kinds == {"release"}:
+            kind = "release"
+        else:
+            kind = "mixed"
+        result.append(EventGroup(
+            distance=group[0].distance,
+            kind=kind,
+            events=tuple(group),
+        ))
+    return result
+
+
+def _format_distance(value: float) -> str:
+    text = f"{float(value):.3f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def _fixed_support_for(stage_name: str, distance: float,
+                       active: Sequence[int], supports: Sequence[SupportLocation],
+                       bridge: BridgeExtents) -> int:
+    midpoint = bridge.head / 2.0
+    candidates = [support for support in supports
+                  if support.index in active and support.kind == "tie"]
+    if not candidates:
+        raise LaunchModelError(
+            f"阶段 {stage_name!r} 没有活动系梁支墩，无法自动设置固定支座",
+            code="INVALID_COORDINATE",
+        )
+    best = min(candidates, key=lambda support: (
+        abs((support.s1 - distance) - midpoint),
+        support.t,
+        support.index,
+    ))
+    return best.index
+
+
+def _build_stages(supports: Sequence[SupportLocation],
+                  event_groups: Sequence[EventGroup],
+                  bridge: BridgeExtents,
+                  launch_end: float) -> list[PlannedStage]:
+    stages: list[PlannedStage] = []
+
+    def add_stage(name: str, kind: str, distance: float, eps: float,
+                  event_group_index: int | None = None) -> None:
+        active = tuple(
+            support.index for support in supports
+            if _active_at(support, distance, eps)
+        )
+        fixed = _fixed_support_for(name, distance, active, supports, bridge)
+        stages.append(PlannedStage(
+            index=len(stages) + 1,
+            name=name,
+            kind=kind,
+            d=distance,
+            active_supports=active,
+            fixed_support=fixed,
+            event_group_index=event_group_index,
+        ))
+
+    add_stage("初始状态", "initial", 0.0, 0.0)
+    for group_index, group in enumerate(event_groups):
+        label = _format_distance(group.distance)
+        if group.kind == "up":
+            after_kind = "after_up"
+            suffix = "上墩"
+        elif group.kind == "release":
+            after_kind = "after_release"
+            suffix = "脱离"
+        else:
+            after_kind = "after_mixed"
+            suffix = "上墩+脱离"
+        add_stage(f"顶推{label}", "before", group.distance, -EVENT_EPS_M)
+        add_stage(f"顶推{label}-{suffix}", after_kind, group.distance,
+                  EVENT_EPS_M, event_group_index=group_index)
+    add_stage("最终状态", "final", launch_end, 0.0)
+    return stages
+
+
+def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
+                       profile: ModelLaunchProfile | None = None,
+                       launch_direction: Sequence[float] = (1.0, 0.0)
+                       ) -> LaunchPlanningResult:
+    """Plan the full launch window and event stages from geometry only.
+
+    ``launch_direction`` follows B's convention: +x is the launch direction.
+    The bridge's project-axis orientation is resolved automatically from the
+    guide beam, so a model drawn in the opposite direction needs no B-side
+    coordinate flip.
+    """
+    profile = profile or ModelLaunchProfile()
+    if not piers:
+        raise LaunchModelError("支墩数组为空", code="EMPTY_PIERS")
+
+    frame, bridge = _resolve_launch_frame(model, profile, launch_direction)
+    support_index = build_support_index(model, profile, frame)
+
+    raw_piers = tuple(piers)
+    groups = _group_stations(raw_piers, profile.station_tolerance_m)
+    shift = groups[0].raw_min
+    raw_last = max(float(pier.x) for pier in raw_piers)
+    normalized_last = raw_last - shift
+
+    normalized_piers = tuple(
+        Pier(
+            x=float(pier.x) - shift,
+            y=float(pier.y),
+            section_id=pier.section_id,
+        )
+        for pier in raw_piers
+    )
+    supports = locate_supports(normalized_piers, model, profile, frame, support_index)
+    _set_support_intervals(supports, profile)
+
+    launch_end = normalized_last - bridge.head
+    if launch_end <= 0.0:
+        raise LaunchModelError(
+            f"最后一组支墩（平移后 x={normalized_last:.3f}）未超过主桥头部"
+            f"（x={bridge.head:.3f}），无法形成有效顶推过程",
+            code="INVALID_COORDINATE",
+        )
+
+    events: list[SupportEvent] = []
+    event_tol = profile.support_tolerance_m
+    for support in supports:
+        if support.kind == "guide":
+            if event_tol < support.d_on < launch_end - EVENT_EPS_M:
+                events.append(SupportEvent(support.d_on, "up", support.index))
+        else:
+            if event_tol < support.d_off < launch_end - EVENT_EPS_M:
+                events.append(SupportEvent(support.d_off, "release", support.index))
+
+    event_groups = _event_groups(events)
+    stages = _build_stages(supports, event_groups, bridge, launch_end)
+
+    normalized_groups = [
+        StationGroup(
+            index=group.index,
+            raw_min=group.raw_min,
+            raw_max=group.raw_max,
+            normalized_min=group.raw_min - shift,
+            normalized_max=group.raw_max - shift,
+            pier_indices=group.pier_indices,
+        )
+        for group in groups
+    ]
+
+    return LaunchPlanningResult(
+        frame=frame,
+        support_index=support_index,
+        raw_piers=raw_piers,
+        station_groups=tuple(normalized_groups),
+        station_shift=shift,
+        bridge=bridge,
+        supports=tuple(supports),
+        events=tuple(event_groups),
+        stages=tuple(stages),
+        launch_end=launch_end,
+        event_count=len(event_groups),
+        model_stage_count=len(model.stages),
+    )

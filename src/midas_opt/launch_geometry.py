@@ -6,8 +6,9 @@ positive along the launch direction and ``y`` is transverse.  This module
 keeps that contract free of any HTTP/API code and locates the longitudinal
 support beams in the base MCT.
 
-Stage time intervals, event planning and mesh writing are intentionally
-left to later modules.
+The generated launch window and stages are derived from geometry and B pier
+positions only; old construction-stage history is not used as a rule source.
+Stage planning itself lives in ``launch_stage_plan``.
 """
 from __future__ import annotations
 
@@ -50,9 +51,6 @@ class ModelLaunchProfile:
     """Optional per-model overrides; defaults cover TJB-like models."""
 
     model_version: str | None = None
-    initial_stage_count: int = 2
-    final_stage_name: str | None = None
-    launch_end: float | None = None
     temp_support_prefix: str = DEFAULT_TEMP_PREFIX
     allow_legacy_support_groups: bool = True
     permanent_support_keywords: tuple[str, ...] = ("落梁",)
@@ -62,8 +60,8 @@ class ModelLaunchProfile:
     transverse_sign: float = 1.0
     tail_origin: tuple[float, float] | None = None
     support_tolerance_m: float = 0.05
+    station_tolerance_m: float = 0.05
     tail_capture_tolerance_m: float = 0.5
-    guide_initial_stage: int = 2  # 1-based initial stage where the guide is assembled
 
     @classmethod
     def load(cls, model_path: str | Path,
@@ -295,6 +293,9 @@ class SupportLocation:
     y_snap: float
     kind: str
     line: SupportLine
+    initially_active: bool = False
+    d_on: float = 0.0
+    d_off: float = 0.0
 
 
 def locate_supports(piers: Sequence[Pier], model: MctDocument,
