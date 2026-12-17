@@ -174,8 +174,7 @@
     }
     .legend-item { display: inline-flex; align-items: center; gap: 5px; }
     .legend-dot { width: 11px; height: 11px; border-radius: 50%; display: inline-block; border: 2px solid transparent; }
-    .dot-tie { background: var(--amber); }
-    .dot-guide { background: var(--teal); }
+    .dot-active { background: var(--amber); }
     .dot-fixed { background: var(--red); }
     .dot-inactive { background: #fff; border-color: #94a3b8; }
     .dot-main { background: var(--blue); border-radius: 2px; }
@@ -205,8 +204,6 @@
       font-size: 12px;
       border: 1px solid #dae5f3;
     }
-    .chip.tie { background: #fff7e8; border-color: #f3d5a4; color: #8a5100; }
-    .chip.guide { background: #ecfdf9; border-color: #a7eadf; color: #0a665d; }
     .chip.fixed { background: #fff1f2; border-color: #fecdd3; color: #b42318; font-weight: 700; }
     .fixed-box {
       border-left: 4px solid #ef4444;
@@ -290,12 +287,11 @@
       <div class="legend">
         <span class="legend-item"><span class="legend-dot dot-main"></span>主桥</span>
         <span class="legend-item"><span class="legend-dot dot-guide-bar"></span>导梁</span>
-        <span class="legend-item"><span class="legend-dot dot-tie"></span>活动系梁支墩</span>
-        <span class="legend-item"><span class="legend-dot dot-guide"></span>活动导梁支墩</span>
+        <span class="legend-item"><span class="legend-dot dot-active"></span>活动支墩</span>
         <span class="legend-item"><span class="legend-dot dot-inactive"></span>非活动支墩</span>
         <span class="legend-item"><span class="legend-dot dot-fixed"></span>固定支座</span>
       </div>
-      <p class="footnote">纵轴剖面示意：支墩按“平移后 x”固定，桥体随当前阶段位移 d 沿顶推方向移动。横向支承线及 y 坐标见下方输入表。模型按已拼装完成状态处理，初始状态已包含当时位于导梁/系梁下方的支墩。</p>
+      <p class="footnote">纵轴剖面示意：支墩按“平移后 x”固定，桥体随当前阶段位移 d 沿顶推方向移动。横向支承线及 y 坐标见下方输入表。模型按已拼装完成状态处理；不再生成初始状态阶段，第一个阶段为第一次事件前的状态。</p>
       <div class="stage-detail" id="stageDetail"></div>
     </section>
 
@@ -330,8 +326,8 @@
         <table id="supportTable">
           <thead>
             <tr>
-              <th>支墩</th><th>原始 x (m)</th><th>原始 y (m)</th><th>平移后 x (m)</th>
-              <th>类型</th><th class="num">支承线 t (m)</th><th>初始活动</th>
+              <th>支墩</th><th>原始 x (m)</th><th>输入 y (m)</th><th>平移后 x (m)</th>
+              <th class="num">导梁 y (m)</th><th class="num">系梁 y (m)</th><th>起点活动</th>
               <th class="num">d_on (m)</th><th class="num">d_off (m)</th><th>事件</th>
             </tr>
           </thead>
@@ -361,16 +357,24 @@
       };
 
       const stageKind = {
-        initial: "初始", before: "事件前", after_up: "上墩后",
+        before: "事件前", after_up: "上墩后",
         after_release: "脱离后", after_mixed: "上墩+脱离后", final: "最终"
       };
-      const supportKind = { tie: "系梁", guide: "导梁" };
       const eventKind = { up: "上墩", release: "脱离", mixed: "上墩+脱离" };
       const headSource = { guide_root: "导梁根部", main_front: "主桥前端" };
 
       const supportsByIndex = new Map(DATA.supports.map((s) => [s.index, s]));
-      const supportById = new Map(DATA.supports.map((s) => [s.id, s]));
       const eventKindClass = (kind) => kind === "up" ? "event-up" : "event-release";
+      const effectiveSupportY = (support, distance) => {
+        if (support.guide_t !== null && support.guide_t !== undefined &&
+            support.x - distance > DATA.bridge.head) {
+          return support.guide_t;
+        }
+        if (support.tie_t !== null && support.tie_t !== undefined) {
+          return support.tie_t;
+        }
+        return support.raw_y;
+      };
 
       function metaLine() {
         const bits = [];
@@ -391,7 +395,7 @@
           ["主桥头 L", fmt(b.head) + " m", "从桥尾 0 到" + (headSource[DATA.meta.head_source] || DATA.meta.head_source)],
           ["最后一组平移后", fmt(n.normalized_last_support_x) + " m", "原始最后一组 " + fmt(n.last_group_raw_max) + " m"],
           ["顶推总距离 D", fmt(s.launch_end) + " m", "D = 末组 x − L"],
-          ["事件 / 阶段", s.event_count + " / " + s.stage_count, "每个事件前后各一阶段"],
+          ["事件 / 阶段", s.event_count + " / " + s.stage_count, "不含初始状态；事件前后 + 最终状态"],
           ["支墩 / 组", s.support_count + " / " + n.group_count, "首组平移 " + fmt(n.station_shift) + " m 后落 0"]
         ];
         $("summaryCards").innerHTML = cards.map((card) => (
@@ -406,6 +410,8 @@
         const b = DATA.bridge;
         const s = DATA.summary;
         const source = headSource[DATA.meta.head_source] || DATA.meta.head_source;
+        const guideY = DATA.y_mapping.guide.map((v) => shortNum(v, 3)).join(" / ");
+        const tieY = DATA.y_mapping.tie.map((v) => shortNum(v, 3)).join(" / ");
         const rows = [
           ["坐标约定", "B 原点 = 初始桥尾横向中点；x 沿顶推方向，y 横桥向。A 将全部支墩 x 减去首组 x，使首组落在桥尾。"],
           ["第一组", "原始 x 最小 " + fmt(n.first_group_raw_min) + " m；全部 x 减去 " +
@@ -417,7 +423,13 @@
             fmt(n.normalized_last_support_x) + " m"],
           ["顶推距离", "<span class='formula'>D = " + fmt(n.normalized_last_support_x) +
             " − " + fmt(b.head) + " = " + fmt(s.launch_end) + " m</span>"],
-          ["固定支座", "每个阶段从活动系梁支墩中选离主桥中点 L/2 = " + fmt(b.head / 2) +
+          ["统一支承线", "所有有效纵向支承线合并为一条连续线：后端 " +
+            fmt(DATA.support_system.rear) + " m，前端 " + fmt(DATA.support_system.front) +
+            " m；导梁只取最外侧一对，内部纵向梁不计作支承线"],
+          ["y 自动映射", "B 输入系梁 y：" + tieY + " m；导梁段自动改用导梁外侧 y：" +
+            guideY + " m（同号）；主桥头压到该墩后切回输入系梁 y。阶段划分不变"],
+          ["事件", "任一活动支墩进入统一支承线前端算上墩，离开后端算脱离；只保留 0 到 D 之间的事件"],
+          ["固定支座", "每个阶段从所有活动支墩中选离主桥中点 L/2 = " + fmt(b.head / 2) +
             " m 最近的一个；同桩号并列时取横向负侧"],
           ["兼容性", "输入模型有 " + esc(DATA.meta.model_stage_count) +
             " 个旧施工阶段；M2 不读取它们，单阶段和多阶段按同一套几何规则生成"]
@@ -437,17 +449,17 @@
 
       function renderSupportTable() {
         const rows = DATA.supports.map((s) => {
-          const lineTitle = "线 s=[" + fmt(s.line_s_min) + ", " + fmt(s.line_s_max) + "]";
-          const kind = "chip " + (s.kind === "tie" ? "tie" : "guide");
+          const guideY = s.guide_t === null || s.guide_t === undefined
+            ? '<span class="muted">—</span>' : fmt(s.guide_t);
+          const tieY = s.tie_t === null || s.tie_t === undefined
+            ? '<span class="muted">—</span>' : fmt(s.tie_t);
           return "<tr>" +
             "<td><b>" + esc(s.id) + "</b></td>" +
             "<td class='num mono'>" + fmt(s.raw_x) + "</td>" +
             "<td class='num mono'>" + fmt(s.raw_y) + "</td>" +
             "<td class='num mono'>" + fmt(s.x) + "</td>" +
-            "<td><span class='" + kind + "'>" + esc(supportKind[s.kind] || s.kind) +
-              "</span><div class='sub' title='" + esc(lineTitle) + "'>" +
-              esc(lineTitle) + "</div></td>" +
-            "<td class='num mono'>" + fmt(s.line_t) + "</td>" +
+            "<td class='num mono'>" + guideY + "</td>" +
+            "<td class='num mono'>" + tieY + "</td>" +
             "<td>" + (s.initially_active ? "是" : "否") + "</td>" +
             "<td class='num mono'>" + fmt(s.d_on) + "</td>" +
             "<td class='num mono'>" + fmt(s.d_off) + "</td>" +
@@ -464,8 +476,7 @@
           "<td class='" + eventKindClass(event.kind) + "'>" +
             esc(eventKind[event.kind] || event.kind) + "</td>" +
           "<td>" + event.support_ids.map((id) => (
-            "<span class='chip " + (supportById.get(id).kind === "tie" ? "tie" : "guide") +
-            "'>" + esc(id) + "</span>"
+            "<span class='chip'>" + esc(id) + "</span>"
           )).join(" ") + "</td></tr>"
         )).join("");
         $("eventTable").querySelector("tbody").innerHTML =
@@ -475,9 +486,7 @@
       function renderStageTable() {
         const rows = DATA.stages.map((stage, index) => {
           const chips = stage.active_support_ids.map((id) => {
-            const support = supportById.get(id);
-            return "<span class='chip " + (support.kind === "tie" ? "tie" : "guide") +
-              "'>" + esc(id) + "</span>";
+            return "<span class='chip'>" + esc(id) + "</span>";
           }).join("");
           const fixed = stage.fixed_support_id
             ? "<span class='chip fixed'>" + esc(stage.fixed_support_id) + "</span>"
@@ -496,9 +505,9 @@
         });
       }
 
-      function supportLabel(support) {
-        return support.id + "（" + supportKind[support.kind] + "，y=" +
-          shortNum(support.raw_y, 3) + "）";
+      function supportLabel(support, distance) {
+        return support.id + "（y=" +
+          shortNum(effectiveSupportY(support, distance), 3) + "）";
       }
 
       function selectStage(index) {
@@ -525,23 +534,21 @@
           "<span class='muted'>d = " + fmt(stage.d) + " m</span>";
 
         const activeChips = stage.active_support_ids.map((id) => {
-          const support = supportById.get(id);
-          return "<span class='chip " + (support.kind === "tie" ? "tie" : "guide") +
-            "'>" + esc(id) + "</span>";
+          return "<span class='chip'>" + esc(id) + "</span>";
         }).join("");
-        const activeTies = stage.active_supports
+        const activeCandidates = stage.active_supports
           .map((supportIndex) => supportsByIndex.get(supportIndex))
-          .filter((support) => support && support.kind === "tie")
           .sort((a, b) =>
             Math.abs((a.x - stage.d) - midpoint) - Math.abs((b.x - stage.d) - midpoint) ||
-            a.line_t - b.line_t || a.index - b.index);
+            effectiveSupportY(a, stage.d) - effectiveSupportY(b, stage.d) ||
+            a.index - b.index);
         const fixed = stage.fixed_support === null
           ? null : supportsByIndex.get(stage.fixed_support);
-        const candidateRows = activeTies.map((support) => {
+        const candidateRows = activeCandidates.map((support) => {
           const distance = Math.abs((support.x - stage.d) - midpoint);
           const chosen = stage.fixed_support === support.index;
           return "<li class='" + (chosen ? "chosen" : "") + "'>" +
-            esc(supportLabel(support)) + " · 距中点 " + fmt(distance) +
+            esc(supportLabel(support, stage.d)) + " · 距中点 " + fmt(distance) +
             " m" + (chosen ? " ← 选中" : "") + "</li>";
         }).join("");
         const eventHtml = event
@@ -567,11 +574,11 @@
           "<h3>活动支墩</h3><div class='chips'>" + (activeChips || '<span class="muted">无</span>') + "</div>" +
           "<div class='fixed-box'>" +
             "<p><b>固定支座：</b>" +
-              (fixed ? esc(supportLabel(fixed)) + "；平移后 x = " + fmt(fixed.x) +
+              (fixed ? esc(supportLabel(fixed, stage.d)) + "；平移后 x = " + fmt(fixed.x) +
                 " m；距当前主桥中点 " +
                 fmt(Math.abs((fixed.x - stage.d) - midpoint)) + " m" : "无") + "</p>" +
-            "<p class='muted'>固定支座按“活动系梁支墩中离主桥中点最近”选择；同桩号并列时取横向负侧。其余支墩纵向滑动。</p>" +
-            "<details><summary>查看本阶段 " + activeTies.length + " 个活动系梁支墩的候选距离</summary>" +
+            "<p class='muted'>固定支座按“所有活动支墩中离主桥中点最近”选择；同桩号并列时取横向负侧。其余支墩纵向滑动。</p>" +
+            "<details><summary>查看本阶段 " + activeCandidates.length + " 个活动支墩的候选距离</summary>" +
               "<ul class='candidate-list'>" + (candidateRows || "<li>无</li>") + "</ul>" +
             "</details>" +
             eventHtml +
@@ -697,7 +704,7 @@
           const fixed = stage.fixed_support === support.index;
           if (!active) continue;
           const px = sx(support.x) + offsets.get(support.index);
-          const color = support.kind === "tie" ? "#c2760a" : "#0f766e";
+          const color = fixed ? "#dc2626" : "#c2760a";
           parts.push("<line x1='" + px + "' y1='" + (bridgeBottom + 4) + "' x2='" + px +
             "' y2='" + (supportY - 7) + "' stroke='" + color + "' stroke-opacity='.42' stroke-dasharray='2 4'/>");
         }
@@ -705,12 +712,15 @@
           const active = activeSet.has(support.index);
           const fixed = stage.fixed_support === support.index;
           const px = sx(support.x) + offsets.get(support.index);
-          const color = support.kind === "tie" ? "#c2760a" : "#0f766e";
-          const fill = active ? color : "#ffffff";
-          const stroke = fixed ? "#dc2626" : (active ? color : "#94a3b8");
+          const color = "#c2760a";
+          const fill = fixed ? "#dc2626" : (active ? color : "#ffffff");
+          const stroke = fixed ? "#b91c1c" : (active ? color : "#94a3b8");
           const radius = fixed ? 7 : (active ? 6 : 4.5);
-          const tip = support.id + " · " + supportKind[support.kind] + " · 原始 x=" +
-            fmt(support.raw_x) + ", y=" + fmt(support.raw_y) + " · 平移后 x=" +
+          const phase = support.guide_t !== null && support.guide_t !== undefined &&
+            support.x - stage.d > DATA.bridge.head ? "导梁段" : "系梁段";
+          const tip = support.id + " · " + phase + " y=" +
+            fmt(effectiveSupportY(support, stage.d)) + "（输入 y=" + fmt(support.raw_y) +
+            "）· 原始 x=" + fmt(support.raw_x) + " · 平移后 x=" +
             fmt(support.x) + " · " + (active ? "活动" : "非活动") + (fixed ? " · 固定" : "");
           parts.push("<g><title>" + esc(tip) + "</title><circle cx='" + px + "' cy='" +
             supportY + "' r='" + radius + "' fill='" + fill + "' stroke='" + stroke +

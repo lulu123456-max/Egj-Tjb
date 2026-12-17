@@ -63,10 +63,8 @@ def build_viewer_payload(result: LaunchPlanningResult, *,
             "raw_y": support.y_b,
             "x": support.x_b,
             "y": support.y_b,
-            "kind": support.kind,
-            "line_t": support.t,
-            "line_s_min": support.line.s_min,
-            "line_s_max": support.line.s_max,
+            "guide_t": support.guide_t,
+            "tie_t": support.tie_t,
             "d_on": support.d_on,
             "d_off": support.d_off,
             "initially_active": support.initially_active,
@@ -105,6 +103,20 @@ def build_viewer_payload(result: LaunchPlanningResult, *,
             "tail": result.bridge.tail,
             "head": result.bridge.head,
             "guide_front": result.bridge.guide_front,
+        },
+        "support_system": {
+            "rear": result.support_rear,
+            "front": result.support_front,
+        },
+        "y_mapping": {
+            "guide": sorted(
+                {support.guide_t for support in result.supports
+                 if support.guide_t is not None}
+            ),
+            "tie": sorted(
+                {support.tie_t for support in result.supports
+                 if support.tie_t is not None}
+            ),
         },
         "normalization": {
             "station_shift": result.station_shift,

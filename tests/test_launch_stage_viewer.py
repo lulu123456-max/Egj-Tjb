@@ -29,7 +29,7 @@ def demo_piers() -> tuple[Pier, ...]:
         for y in (-15.8, 15.8):
             piers.append(Pier(x=x, y=y))
     for x in (200, 240):
-        for y in (-14.764, 14.764):
+        for y in (-15.8, 15.8):
             piers.append(Pier(x=x, y=y))
     return tuple(piers)
 
@@ -51,8 +51,18 @@ class TestLaunchStageViewer(unittest.TestCase):
     def test_payload_mapping(self):
         payload = self.payload
         self.assertEqual(payload["meta"]["model_stage_count"], 35)
-        self.assertEqual(payload["summary"]["stage_count"], 14)
-        self.assertEqual(payload["summary"]["event_count"], 6)
+        self.assertEqual(payload["summary"]["stage_count"], 19)
+        self.assertEqual(payload["summary"]["event_count"], 9)
+        self.assertAlmostEqual(payload["support_system"]["front"], 188.05)
+        self.assertAlmostEqual(payload["support_system"]["rear"], -0.15)
+        self.assertEqual(
+            [round(value, 3) for value in payload["y_mapping"]["guide"]],
+            [-14.764, 14.764],
+        )
+        self.assertEqual(
+            [round(value, 3) for value in payload["y_mapping"]["tie"]],
+            [-15.8, 15.8],
+        )
         self.assertAlmostEqual(payload["summary"]["launch_end"], 172.15)
         self.assertAlmostEqual(payload["normalization"]["first_group_raw_min"], 20.0)
         self.assertAlmostEqual(payload["normalization"]["station_shift"], 20.0)
@@ -65,9 +75,11 @@ class TestLaunchStageViewer(unittest.TestCase):
         self.assertEqual(first["raw_y"], -15.8)
         self.assertEqual(first["x"], 0.0)
         self.assertTrue(first["initially_active"])
+        self.assertAlmostEqual(first["guide_t"], -14.764)
+        self.assertAlmostEqual(first["tie_t"], -15.8)
         self.assertEqual(first["event"]["kind"], "release")
         stage = self.payload["stages"][0]
-        self.assertEqual(stage["name"], "初始状态")
+        self.assertEqual(stage["name"], "顶推0.15")
         self.assertEqual(stage["fixed_support_id"], "P05")
         self.assertIn("P17", stage["active_support_ids"])
         self.assertEqual(self.payload["events"][1]["kind"], "up")
@@ -76,7 +88,9 @@ class TestLaunchStageViewer(unittest.TestCase):
     def test_html_is_self_contained_and_embeds_payload(self):
         html = render_viewer_html(self.payload)
         self.assertIn("<title>M2 顶推阶段规划看板</title>", html)
-        self.assertIn("初始状态", html)
+        self.assertIn("不含初始状态", html)
+        self.assertIn("统一支承线", html)
+        self.assertNotIn("活动系梁支墩", html)
         match = re.search(
             r'<script id="m2-data" type="application/json">(.*?)</script>',
             html, re.S,
