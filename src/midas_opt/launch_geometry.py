@@ -16,7 +16,7 @@ import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Mapping, Protocol, Sequence
 
 from .contracts import Pier
 from .mct_doc import MctDocument
@@ -216,20 +216,78 @@ class SupportBeamIndex:
     lines: dict[str, list[SupportLine]]
     all_segments: list[BeamSegment]
 
+    @property
+    def s_min(self) -> float:
+        """Rear end of the combined longitudinal support system."""
+        values = [line.s_min for lines in self.lines.values() for line in lines]
+        if not values:
+            raise LaunchModelError("模型没有可用的纵向支承线")
+        return min(values)
+
+    @property
+    def s_max(self) -> float:
+        """Front end of the combined longitudinal support system."""
+        values = [line.s_max for lines in self.lines.values() for line in lines]
+        if not values:
+            raise LaunchModelError("模型没有可用的纵向支承线")
+        return max(values)
+
     def classify(self, t: float, tolerance: float) -> SupportLine | None:
-        found: dict[str, SupportLine] = {}
-        for kind, lines in self.lines.items():
-            candidates = [line for line in lines if abs(t - line.t) <= tolerance]
-            if candidates:
-                found[kind] = min(candidates, key=lambda line: abs(t - line.t))
-        if len(found) > 1:
-            raise LaunchModelError(
-                f"支墩横向位置 y={t:.3f} 同时落在 {'/'.join(sorted(found))} 支承梁上，无法确定类型",
-                code="INVALID_COORDINATE",
-            )
-        if not found:
+        candidates = [
+            line
+            for lines in self.lines.values()
+            for line in lines
+            if abs(t - line.t) <= tolerance
+        ]
+        if not candidates:
             return None
-        return next(iter(found.values()))
+        return min(candidates, key=lambda line: (abs(t - line.t), line.kind, line.t))
+
+
+def _nearest_same_side_t(lines: Sequence[SupportLine], target_t: float) -> float | None:
+    """Return the nearest support-line y on the same transverse side."""
+    same_side = [
+        line for line in lines
+        if (line.t >= 0.0) == (target_t >= 0.0)
+    ]
+    if not same_side:
+        return None
+    return min(same_side, key=lambda line: abs(line.t - target_t)).t
+
+
+class SupportYResolver(Protocol):
+    """Reserved interface for mapping input support y to model support lines.
+
+    A future MIDAS/MAPI reader can implement these methods from the opened
+    MIDAS model and pass the instance to ``plan_launch_stages``.
+    """
+
+    def guide_y(self, input_y: float, input_kind: str) -> float | None:
+        ...
+
+    def tie_y(self, input_y: float, input_kind: str) -> float | None:
+        ...
+
+
+@dataclass(frozen=True)
+class ModelSupportYResolver:
+    """Default resolver: read support-line y values from the loaded model."""
+
+    support_index: SupportBeamIndex
+
+    def guide_y(self, input_y: float, input_kind: str) -> float | None:
+        if input_kind == "guide":
+            return input_y
+        return _nearest_same_side_t(
+            self.support_index.lines.get("guide", []), input_y
+        )
+
+    def tie_y(self, input_y: float, input_kind: str) -> float | None:
+        if input_kind == "tie":
+            return input_y
+        return _nearest_same_side_t(
+            self.support_index.lines.get("tie", []), input_y
+        )
 
 
 def build_support_index(model: MctDocument, profile: ModelLaunchProfile,
@@ -279,6 +337,19 @@ def build_support_index(model: MctDocument, profile: ModelLaunchProfile,
         for cluster in clusters:
             t_center = sum(seg.t for seg in cluster) / len(cluster)
             by_kind[kind].append(SupportLine(kind, t_center, cluster))
+
+    # Only the outermost pair of guide-beam longitudinal lines is used as
+    # guide-support lines.  Inner longitudinal guide beams (for example the
+    # currently detected +/-9.48 and +/-3.16 lines) are not temporary-support
+    # locations.
+    guide_lines = by_kind.get("guide", [])
+    if guide_lines:
+        outer = max(abs(line.t) for line in guide_lines)
+        by_kind["guide"] = [
+            line for line in guide_lines
+            if abs(abs(line.t) - outer) <= profile.support_tolerance_m
+        ]
+
     return SupportBeamIndex(by_kind, segments)
 
 
@@ -293,6 +364,8 @@ class SupportLocation:
     y_snap: float
     kind: str
     line: SupportLine
+    guide_t: float | None = None
+    tie_t: float | None = None
     initially_active: bool = False
     d_on: float = 0.0
     d_off: float = 0.0
@@ -300,9 +373,12 @@ class SupportLocation:
 
 def locate_supports(piers: Sequence[Pier], model: MctDocument,
                     profile: ModelLaunchProfile, frame: LaunchFrame,
-                    support_index: SupportBeamIndex) -> list[SupportLocation]:
+                    support_index: SupportBeamIndex,
+                    support_y_resolver: SupportYResolver | None = None
+                    ) -> list[SupportLocation]:
     """Validate B pier coordinates and snap them onto support lines."""
     supports: list[SupportLocation] = []
+    resolver = support_y_resolver or ModelSupportYResolver(support_index)
     seen: set[tuple[float, float, str]] = set()
     tolerance = profile.support_tolerance_m
     for index, pier in enumerate(piers):
@@ -312,7 +388,7 @@ def locate_supports(piers: Sequence[Pier], model: MctDocument,
         if line is None:
             raise LaunchModelError(
                 f"第 {index + 1} 根支墩 (x={pier.x:.3f}, y={pier.y:.3f}) "
-                "没有落在导梁/系梁的纵向支承梁线上",
+                "没有落在纵向支承线上",
                 code="INVALID_COORDINATE",
                 detail="支墩 y 应等于某条临时墩支承梁的横向坐标",
             )
@@ -333,5 +409,7 @@ def locate_supports(piers: Sequence[Pier], model: MctDocument,
             y_snap=abs(line.t - t_ground),
             kind=line.kind,
             line=line,
+            guide_t=resolver.guide_y(line.t, line.kind),
+            tie_t=resolver.tie_y(line.t, line.kind),
         ))
     return supports

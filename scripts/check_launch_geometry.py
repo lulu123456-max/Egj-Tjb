@@ -39,7 +39,7 @@ def main() -> int:
     frame = launch_frame(model, profile, (-1.0, 0.0))
     support_index = build_support_index(model, profile, frame)
     assert len(support_index.lines["tie"]) == 2
-    assert len(support_index.lines["guide"]) == 6
+    assert len(support_index.lines["guide"]) == 2
     assert abs(frame.origin[0] - 156.85) < 1e-6
     assert abs(frame.origin[1] - 15.8) < 1e-6
 
@@ -48,12 +48,14 @@ def main() -> int:
         for y in (-15.8, 15.8):
             piers.append(Pier(x=x, y=y))
     for x in (200, 240):
-        for y in (-14.764, 14.764):
+        for y in (-15.8, 15.8):
             piers.append(Pier(x=x, y=y))
     supports = locate_supports(piers, model, profile, frame, support_index)
     assert len(supports) == 20
     assert supports[0].kind == "tie"
-    assert supports[-1].kind == "guide"
+    assert supports[-1].kind == "tie"
+    assert abs(supports[-1].guide_t - 14.764) < 1e-6
+    assert abs(supports[-1].tie_t - 15.8) < 1e-6
     try:
         locate_supports((Pier(x=20.0, y=0.0),), model, profile, frame, support_index)
     except LaunchModelError as exc:

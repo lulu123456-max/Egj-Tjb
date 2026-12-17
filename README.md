@@ -23,6 +23,7 @@
 | `src/midas_opt/launch_geometry.py` | 顶推坐标约定、尾部跨中与导梁/系梁纵向支承线识别 |
 | `src/midas_opt/launch_stage_plan.py` | M2 几何驱动阶段规划：平移、顶推窗口、事件、阶段表和固定支座 |
 | `src/midas_opt/launch_stage_viewer.py` / `launch_stage_viewer.html` | M2 本地网页看板的数据与模板 |
+| `src/midas_opt/launch_population_viewer.py` / `launch_population_viewer.html` | 初始种群批量看板：50 条方案逐条生成/标记不合理，并在同一页面切换查看 |
 | `src/midas_opt/fea.py` | 评价编排：求解、导表、聚合成六项应力指标、缓存 |
 | `src/midas_opt/exchange.py` | JSON 收发层：`AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写 |
 | `src/CoordinateGeneration/` | 坐标生成子系统（合作开发版），包含以下模块 |
@@ -37,6 +38,7 @@
 | `scripts/run_grid_tool.py` | 启动场地栅格建模工具 |
 | `scripts/generate_samples.py` | 生成请求/响应/配置样例 JSON（输出到 `examples/`） |
 | `scripts/show_m2_viewer.py` | 生成 M2 顶推阶段规划本地看板（浏览器打开） |
+| `scripts/show_m2_population_viewer.py` | 批量模拟 AnalysisRequest 中的全部方案，生成可切换编号的种群看板 |
 | `scripts/check_launch_geometry.py` | M1 自检：模型读取、支承线和支墩落点 |
 | `scripts/check_launch_stage_plan.py` | M2 自检：演示布局的阶段、事件和固定支座 |
 | `docs/MIDAS_JSON_API_Spec_v1.0.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
@@ -123,7 +125,7 @@ python scripts/run_grid_tool.py
 - 对外接口以 `docs/MIDAS_JSON_API_Spec_v1.0.md` 为准：B→A 发 `AnalysisRequest`，A→B 回 `AnalysisResponse`，只传六项应力指标（导梁、主拱、系梁的组合/剪应力，MPa，全过程最大绝对值），按 `case_id` 匹配，不含经济指标。
 - 旧原型 `src/midas_opt/optimizer.py` 里的 8 项指标仍由随机函数生成（尚未接入 MIDAS），仅作历史参考；新链路 `src/midas_opt/fea.py` 已按六项应力口径取数。
 - 场地栅格建模工具（`src/CoordinateGeneration/`，PR #5 合入）与 A 侧评价链路并存；依赖 PyQt5。
-- 自动重建引擎按模块推进：M1（模型规范、MCT 只读解析、支承梁几何）和 M2（几何驱动顶推阶段规划及本地看板）已加入；阶段规划不读取旧模型顶推阶段，兼容单阶段和多阶段输入模型。插点重建、MAPI 批量评价与历史接口在后续模块补入。
+- 自动重建引擎按模块推进：M1（模型规范、MCT 只读解析、支承梁几何）和 M2（几何驱动顶推阶段规划及本地看板）已加入；阶段规划不读取旧模型顶推阶段，将纵向支承线合并为一条统一支承线、不区分系梁/导梁支墩，不生成初始状态阶段；导梁只取最外侧一对支承线，B 输入的系梁 y 在导梁段会自动映射为导梁外侧 y，主桥压上后切回系梁 y；`SupportYResolver` 预留了后续从 MIDAS 模型读取支承 y 的接口；兼容单阶段和多阶段输入模型。另提供批量种群看板，可逐号查看各方案的顶推过程并将无法生成的个体标记为不合理。插点重建、MAPI 批量评价与历史接口在后续模块补入。
 - 钢材型号的选择在现有实现下会被造价项主导（Q345 单价更高，而强度优势未进入真实响应），实际会收敛到 Q235。
 - 无随机种子、无结果落盘、交互式输入，尚不支持批量运行。
 

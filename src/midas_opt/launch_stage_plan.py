@@ -3,7 +3,9 @@
 
 This module does not learn push rules from the model's old construction
 stages.  It derives the launch window from bridge geometry and B-side pier
-coordinates, then creates the support events and event-before/after stages.
+coordinates, then creates generic support events and event-before/after
+stages.  All longitudinal support lines are treated as one continuous line;
+support beam types are not distinguished, and no initial stage is emitted.
 
 B coordinates are relative to the initial tail midspan: x is positive along
 the launch direction and y is transverse.  A shifts all support x values by
@@ -23,6 +25,7 @@ from .launch_geometry import (
     ModelLaunchProfile,
     SupportBeamIndex,
     SupportLocation,
+    SupportYResolver,
     build_support_index,
     launch_frame,
     locate_supports,
@@ -83,6 +86,8 @@ class PlannedStage:
 class LaunchPlanningResult:
     frame: LaunchFrame
     support_index: SupportBeamIndex
+    support_front: float
+    support_rear: float
     raw_piers: tuple[Pier, ...]
     station_groups: tuple[StationGroup, ...]
     station_shift: float
@@ -195,32 +200,29 @@ def _resolve_launch_frame(model: MctDocument, profile: ModelLaunchProfile,
             raise original_error
 
 
-def _set_support_intervals(supports: Sequence[SupportLocation],
+def _set_support_intervals(support_index: SupportBeamIndex,
+                           supports: Sequence[SupportLocation],
                            profile: ModelLaunchProfile) -> None:
+    """Use one continuous support line for every support, without beam-type
+    distinction.  The front/rear of the combined support system come from the
+    model's longitudinal support lines."""
     tolerance = profile.support_tolerance_m
+    front = support_index.s_max
+    rear = support_index.s_min
     for support in supports:
-        line = support.line
-        support.d_on = support.s1 - line.s_max
-        support.d_off = support.s1 - line.s_min
-        support.initially_active = (
-            line.s_min - tolerance <= support.s1 <= line.s_max + tolerance
-        )
-        if support.s1 < line.s_min - tolerance:
-            side = "导梁" if support.kind == "guide" else "系梁"
+        support.d_on = support.s1 - front
+        support.d_off = support.s1 - rear
+        support.initially_active = rear - tolerance <= support.s1 <= front + tolerance
+        if support.s1 < rear - tolerance:
             raise LaunchModelError(
-                f"支墩 P{support.index + 1:02d} 位于{side}尾端之后，无法参与顶推",
-                code="INVALID_COORDINATE",
-            )
-        if support.kind == "tie" and support.d_off <= tolerance:
-            raise LaunchModelError(
-                f"系梁支墩 P{support.index + 1:02d} 距系梁尾端过近",
+                f"支墩 P{support.index + 1:02d} 位于统一支承线尾端之后，无法参与顶推",
                 code="INVALID_COORDINATE",
             )
 
 
 def _active_at(support: SupportLocation, distance: float, eps: float = 0.0) -> bool:
-    relative = support.s1 - (distance + eps)
-    return support.line.s_min <= relative <= support.line.s_max
+    current = distance + eps
+    return support.d_on <= current <= support.d_off
 
 
 def _event_groups(events: Iterable[SupportEvent]) -> list[EventGroup]:
@@ -253,20 +255,36 @@ def _format_distance(value: float) -> str:
     return "0" if text in ("", "-0") else text
 
 
+def support_y_at_stage(support: SupportLocation, distance: float,
+                       bridge: BridgeExtents) -> float:
+    """Effective transverse coordinate of a support at a launch position.
+
+    B supplies the tie/main-girder support-line y.  While the pier is under
+    the launching nose, the same support automatically uses the outer guide
+    support-line y; once the main bridge head reaches the pier, it switches
+    back to the input tie support-line y.
+    """
+    relative = support.s1 - distance
+    if support.guide_t is not None and relative > bridge.head:
+        return support.guide_t
+    if support.tie_t is not None:
+        return support.tie_t
+    return support.t
+
+
 def _fixed_support_for(stage_name: str, distance: float,
                        active: Sequence[int], supports: Sequence[SupportLocation],
                        bridge: BridgeExtents) -> int:
     midpoint = bridge.head / 2.0
-    candidates = [support for support in supports
-                  if support.index in active and support.kind == "tie"]
+    candidates = [support for support in supports if support.index in active]
     if not candidates:
         raise LaunchModelError(
-            f"阶段 {stage_name!r} 没有活动系梁支墩，无法自动设置固定支座",
+            f"阶段 {stage_name!r} 没有活动支墩，无法自动设置固定支座",
             code="INVALID_COORDINATE",
         )
     best = min(candidates, key=lambda support: (
         abs((support.s1 - distance) - midpoint),
-        support.t,
+        support_y_at_stage(support, distance, bridge),
         support.index,
     ))
     return best.index
@@ -295,7 +313,6 @@ def _build_stages(supports: Sequence[SupportLocation],
             event_group_index=event_group_index,
         ))
 
-    add_stage("初始状态", "initial", 0.0, 0.0)
     for group_index, group in enumerate(event_groups):
         label = _format_distance(group.distance)
         if group.kind == "up":
@@ -316,7 +333,8 @@ def _build_stages(supports: Sequence[SupportLocation],
 
 def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
                        profile: ModelLaunchProfile | None = None,
-                       launch_direction: Sequence[float] = (1.0, 0.0)
+                       launch_direction: Sequence[float] = (1.0, 0.0),
+                       support_y_resolver: SupportYResolver | None = None,
                        ) -> LaunchPlanningResult:
     """Plan the full launch window and event stages from geometry only.
 
@@ -324,6 +342,11 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
     The bridge's project-axis orientation is resolved automatically from the
     guide beam, so a model drawn in the opposite direction needs no B-side
     coordinate flip.
+
+    ``support_y_resolver`` is the optional extension point for support-line y
+    lookup.  Its default implementation reads the current model's support
+    lines; a later MIDAS/MAPI integration can supply its own resolver without
+    changing the stage rules.
     """
     profile = profile or ModelLaunchProfile()
     if not piers:
@@ -346,8 +369,13 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
         )
         for pier in raw_piers
     )
-    supports = locate_supports(normalized_piers, model, profile, frame, support_index)
-    _set_support_intervals(supports, profile)
+    supports = locate_supports(
+        normalized_piers, model, profile, frame, support_index,
+        support_y_resolver=support_y_resolver,
+    )
+    _set_support_intervals(support_index, supports, profile)
+    support_front = support_index.s_max
+    support_rear = support_index.s_min
 
     launch_end = normalized_last - bridge.head
     if launch_end <= 0.0:
@@ -360,12 +388,10 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
     events: list[SupportEvent] = []
     event_tol = profile.support_tolerance_m
     for support in supports:
-        if support.kind == "guide":
-            if event_tol < support.d_on < launch_end - EVENT_EPS_M:
-                events.append(SupportEvent(support.d_on, "up", support.index))
-        else:
-            if event_tol < support.d_off < launch_end - EVENT_EPS_M:
-                events.append(SupportEvent(support.d_off, "release", support.index))
+        if event_tol < support.d_on < launch_end - EVENT_EPS_M:
+            events.append(SupportEvent(support.d_on, "up", support.index))
+        if event_tol < support.d_off < launch_end - EVENT_EPS_M:
+            events.append(SupportEvent(support.d_off, "release", support.index))
 
     event_groups = _event_groups(events)
     stages = _build_stages(supports, event_groups, bridge, launch_end)
@@ -385,6 +411,8 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
     return LaunchPlanningResult(
         frame=frame,
         support_index=support_index,
+        support_front=support_front,
+        support_rear=support_rear,
         raw_piers=raw_piers,
         station_groups=tuple(normalized_groups),
         station_shift=shift,
