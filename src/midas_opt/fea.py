@@ -11,11 +11,9 @@
 - 剪应力取 Shear-y、Shear-z 的最大绝对值；
 - value 均为全过程最大绝对值（MPa），并记录 critical_stage / critical_section。
 
-已知假设（P0 待实测确认）：
-- `/POST/TABLE` 的响应里直接带 `DATA`，同时可用 `EXPORT_PATH` 落盘；
-- 行是 dict，键名与 COMPONENTS 一致；
-- 支承写入走 `/db/CONS` 的 Assign 结构。
-只要其中一条不成立，改动集中在 `_rows_from_table` / `_apply_supports`。
+M4 的批量重建/求解入口在 ``launch_eval.py``；本模块保留旧的通用
+``MapiEvaluator`` 和纯计算导出。BeamStress 的 HEAD/DATA 解析与 MPa
+换算集中在 ``stress_metrics.py``。
 """
 from __future__ import annotations
 
@@ -24,7 +22,7 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Sequence
 
 from .contracts import (
     METRIC_SPEC,
@@ -38,72 +36,18 @@ from .contracts import (
 from .mapi_client import ClientAbsent, MapiClient, MapiError
 from .model_intake import Inventory, build_capabilities, intake
 from .stage_plan import select_stages
+from .stress_metrics import (
+    COMBINED_STRESS_COMPONENTS,
+    SHEAR_STRESS_COMPONENTS,
+    STRESS_TO_MPA,
+    aggregate_max_abs,
+    beam_stress_rows,
+)
 from .support_mapper import map_layout
 
 logger = logging.getLogger(__name__)
 
 TABLE_STRESS = "BeamStress"
-
-#: 组合应力候选列；实际取所有出现列中的最大绝对值（Cb(min/max) 或 Cb1~Cb4 优先）。
-COMBINED_STRESS_COMPONENTS = (
-    "Cb(min/max)", "Cb(max/min)", "Cb(max)", "Cb(min)", "Combined(max)",
-    "Cb1(-y+z)", "Cb2(+y+z)", "Cb3(+y-z)", "Cb4(-y-z)",
-    "Bend(+z)", "Bend(-z)", "Bend(+y)", "Bend(-y)", "Axial",
-)
-SHEAR_STRESS_COMPONENTS = ("Shear-y", "Shear-z")
-
-
-# --------------------------------------------------------------------------
-# 纯函数：聚合
-# --------------------------------------------------------------------------
-def _to_float(value: Any) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if number == number else None  # 过滤 NaN
-
-
-def _stage_of(row: Mapping[str, Any]) -> str | None:
-    for key in ("Stage", "Stage Name", "STAGE"):
-        if key in row and row[key] not in (None, ""):
-            return str(row[key])
-    return None
-
-
-def aggregate_max_abs(
-    rows: Iterable[Mapping[str, Any]],
-    components: Sequence[str],
-    *,
-    entity_key: str = "Elem",
-    stage_index: Mapping[str, int] | None = None,
-) -> MetricValue | None:
-    """在行集里取指定应力分量的全过程最大绝对值。
-
-    - components 里出现过的列都会参与比较（如组合应力同时看 Cb(min/max) 与 Cb1~Cb4）；
-    - value 为最大绝对值（MPa）；能对上阶段编号时写 critical_stage，单元号写 critical_section。
-    """
-    rows = list(rows)
-    present = [name for name in components if any(name in row for row in rows)]
-    if not present:
-        return None
-    best: tuple[float, str | None, str | None] | None = None
-    for row in rows:
-        stage = _stage_of(row)
-        element = row.get(entity_key)
-        for component in present:
-            raw = _to_float(row.get(component))
-            if raw is None:
-                continue
-            score = abs(raw)
-            if best is None or score > best[0]:
-                best = (score, stage, str(element) if element is not None else None)
-    if best is None:
-        return None
-    stage_no = None
-    if stage_index and best[1] in stage_index:
-        stage_no = int(stage_index[best[1]])
-    return MetricValue(value=round(best[0], 3), critical_stage=stage_no, critical_section=best[2])
 
 
 # --------------------------------------------------------------------------
@@ -343,11 +287,7 @@ class MapiEvaluator:
 
     @staticmethod
     def _rows_from_table(payload: Any, table_name: str) -> list[dict]:
-        if isinstance(payload, dict):
-            block = payload.get(table_name)
-            if isinstance(block, dict) and isinstance(block.get("DATA"), list):
-                return [row for row in block["DATA"] if isinstance(row, dict)]
-        return []
+        return beam_stress_rows(payload, table_name)
 
     def _collect_metrics(self, inventory: Inventory, capabilities: ModelCapabilities,
                          timeout_s: float) -> tuple[dict[str, MetricValue], dict[str, Any]]:
@@ -372,8 +312,14 @@ class MapiEvaluator:
                     ),
                     TABLE_STRESS,
                 )
-            combined = aggregate_max_abs(rows, COMBINED_STRESS_COMPONENTS, stage_index=stage_index)
-            shear = aggregate_max_abs(rows, SHEAR_STRESS_COMPONENTS, stage_index=stage_index)
+            combined = aggregate_max_abs(
+                rows, COMBINED_STRESS_COMPONENTS,
+                stage_index=stage_index, scale=STRESS_TO_MPA,
+            )
+            shear = aggregate_max_abs(
+                rows, SHEAR_STRESS_COMPONENTS,
+                stage_index=stage_index, scale=STRESS_TO_MPA,
+            )
             if combined is not None:
                 metrics[f"{branch}.combined_stress_max_abs_mpa"] = combined
             if shear is not None:
