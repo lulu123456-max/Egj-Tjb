@@ -139,5 +139,7 @@ class MapiClient:
     def get_db(self, code: str) -> dict:
         return self.call("Get", ENDPOINTS["db"].format(code=code), {})
 
-    def post_table(self, argument: dict) -> Any:
-        return self.call("Post", ENDPOINTS["table"], {"Argument": argument})
+    def post_table(self, argument: dict, *, timeout: float | None = None) -> Any:
+        return self.call(
+            "Post", ENDPOINTS["table"], {"Argument": argument}, timeout=timeout
+        )

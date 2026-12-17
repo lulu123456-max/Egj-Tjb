@@ -61,6 +61,8 @@ Key 不写进仓库：优先环境变量 `MAPI_KEY`，其次注册表
 - 组合应力：取 `Cb(min/max)` 或 `Cb1~Cb4` 的最大绝对值。
 - 剪应力：取 `Shear-y`、`Shear-z` 的最大绝对值。
 - 范围：在对应结构组内遍历**所有单元、所有施工阶段**，取最大绝对值；记录出现时的阶段与单元。
+- 实际 `/POST/TABLE` 响应是 `"BeamStress": {"HEAD": [...], "DATA": [[...], ...]}`，不是逐行对象；`DATA` 里还混有 `Stage=最小/最大` 的汇总行，必须先按当前 `STAG` 名称过滤。M4 的 `src/midas_opt/stress_metrics.py` 负责解析和聚合。
+- `Axial`、`Bend(*y/*z)` 不得混入组合应力；`Cb` 列和剪应力列从 `kN/m²` 除以 1000 得到 MPa。`critical_stage` 写 `STAG.NO`，`critical_section` 写 `Elem`。
 - 不做经济指标；A 不判断场地合法性（禁布、最小间距由 B 负责）。
 
 ## 5. 与 B 的对接约定（当前进展）
@@ -70,6 +72,7 @@ Key 不写进仓库：优先环境变量 `MAPI_KEY`，其次注册表
 - 节点吸附容差 0.5 m，超过判失败（`INVALID_COORDINATE`）。
 - B 发来的规范文件 `MIDAS_JSON_API_Spec_v1.0.md` 定义了 `AnalysisRequest` / `AnalysisResponse`、按 `case_id` 匹配、失败方案要回填错误。六个指标是：导梁组合/剪应力、主拱组合/剪应力、系梁组合/剪应力；每个值带 `critical_stage`、`critical_section`。
 - 项目里的 JSON 收发层已统一到该 Spec：`src/midas_opt/exchange.py` 负责 `AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写；原 8 项指标版契约（`docs/接口契约.md`、`docs/json交互方案.md`）已删除。
+- M4 入口是 `scripts/run_launch_request.py`：逐案 M3 重建并运行 `/doc/Anal`，默认在 `runs/exchange/` 写 `AnalysisResponse_<task_id>.json` 和 `AnalysisResponse_<task_id>.progress.json`。完整格式和失败码按 `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md`；最终响应已存在时不能覆盖。
 
 ## 6. 模型简化思路（自动简化）
 
@@ -85,6 +88,7 @@ Key 不写进仓库：优先环境变量 `MAPI_KEY`，其次注册表
 - 单位必须显式；材料/截面优先用 `Material.USER` / `Section.VALUE`，别依赖国别规范代号。
 - 多模型用 `MIDAS_Model(key)`，否则全局状态串。
 - 求解失败/发散/超时要判废并写状态，不能返回假值；单个失败不影响其他方案。
+- 响应 JSON 必须用原子写；A 侧不修改或重命名 B 的请求文件，也不覆盖已有最终响应；需要重算时换用新的 `task_id`。进度边车使用 `queued/running/success/failed` 四种 case 状态。
 - 旧脚本里的 Key 是明文写死的，后续统一从环境变量或注册表读，不进仓库。
 - 进程残留会导致重复计算，批量运行要清理。
 - 施工阶段模式下，`GET /db/NODE`、`GET /db/ELEM` 可能只反映当前显示施工阶段已激活的构件（例如停在“拆导梁”时看不到导梁），但 `.mcb` 文件本身仍完整。要读取完整基础模型，先切到基础/Base Stage；M3 会在读取时检查结构组引用是否齐全。

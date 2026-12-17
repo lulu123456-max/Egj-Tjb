@@ -1,0 +1,507 @@
+# -*- coding: utf-8 -*-
+"""M4 批量评价与 B 侧回填格式测试。"""
+from __future__ import annotations
+
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.midas_opt.contracts import (  # noqa: E402
+    REQUIRED_METRICS,
+    EvalResult,
+    MetricValue,
+    Status,
+)
+from src.midas_opt.exchange import (  # noqa: E402
+    ExchangeError,
+    build_analysis_request,
+    parse_analysis_request,
+    parse_analysis_response,
+    progress_filename,
+    response_filename,
+)
+from src.midas_opt.launch_eval import (  # noqa: E402
+    LaunchEvalError,
+    LaunchEvaluator,
+    run_analysis_request,
+)
+from src.midas_opt.launch_geometry import LaunchModelError  # noqa: E402
+from src.midas_opt.mapi_client import ClientAbsent, MapiError  # noqa: E402
+from src.midas_opt.mapi_model import MapiRawModel  # noqa: E402
+
+
+STAGES = {
+    "1": {"NAME": "拼主拱", "NO": 1},
+    "2": {"NAME": "顶推1", "NO": 5},
+    "3": {"NAME": "拆导梁", "NO": 9},
+}
+STAGE_NAMES = ("拼主拱", "顶推1", "拆导梁")
+GROUPS = {
+    "1": {"NAME": "导梁", "E_LIST": [11]},
+    "2": {"NAME": "主拱", "E_LIST": [21]},
+    "3": {"NAME": "系梁", "E_LIST": [31]},
+}
+
+HEAD = [
+    "Index", "Elem", "Load", "Stage", "Step", "Part",
+    "Axial", "Shear-y", "Shear-z",
+    "Bend(+y)", "Bend(-y)", "Bend(+z)", "Bend(-z)",
+    "Cb(min/max)", "Cb1(-y+z)", "Cb2(+y+z)", "Cb3(+y-z)", "Cb4(-y-z)",
+]
+
+
+def _beam_table(element: int, values: dict[str, tuple[float, float, float]]) -> dict:
+    rows = []
+    for index, (stage, (cb, shear_y, shear_z)) in enumerate(values.items(), 1):
+        rows.append([
+            str(index), str(element), "合计", stage, "001(最后)", "I",
+            "900000", str(shear_y), str(shear_z),
+            "800000", "800000", "800000", "800000",
+            str(cb), "0", "0", "0", "0",
+        ])
+    rows.append([
+        "99", str(element), "合计", "最小/最大", "001(最后)", "I",
+        "999999", "999999", "999999",
+        "999999", "999999", "999999", "999999",
+        "999999", "999999", "999999", "999999", "999999",
+    ])
+    return {"BeamStress": {"HEAD": HEAD, "DATA": rows}}
+
+
+TABLES = {
+    (11,): _beam_table(11, {
+        "拼主拱": (1000, 50, 0),
+        "顶推1": (-2000, 0, -60),
+        "拆导梁": (100, 10, 0),
+    }),
+    (21,): _beam_table(21, {
+        "拼主拱": (1500, 0, 0),
+        "顶推1": (200, 20, 0),
+        "拆导梁": (1200, 0, 0),
+    }),
+    (31,): _beam_table(31, {
+        "拼主拱": (1000, 0, 0),
+        "顶推1": (500, 0, 70),
+        "拆导梁": (3000, 0, 0),
+    }),
+}
+
+
+class FakeAnalysisGateway:
+    """Enough MAPI surface for M4 evaluator tests (M3 is patched)."""
+
+    def __init__(
+        self,
+        *,
+        tables: dict | None = None,
+        analysis_payload=None,
+        analyse_error: BaseException | None = None,
+        table_error: BaseException | None = None,
+    ) -> None:
+        self.tables = copy.deepcopy(TABLES if tables is None else tables)
+        self.analysis_payload = (
+            {"message": "MIDAS CIVIL NX command complete"}
+            if analysis_payload is None else analysis_payload
+        )
+        self.analyse_error = analyse_error
+        self.table_error = table_error
+        self.analyse_calls = 0
+        self.table_calls: list[dict] = []
+        self.current = {
+            "NODE": {}, "ELEM": {}, "GRUP": copy.deepcopy(GROUPS),
+            "CONS": {}, "BNGR": {}, "STAG": copy.deepcopy(STAGES),
+            "BMLD": {},
+        }
+
+    def get_db(self, code: str) -> dict:
+        return {code: copy.deepcopy(self.current.get(code, {}))}
+
+    def analyse(self, timeout=None):
+        self.analyse_calls += 1
+        if self.analyse_error is not None:
+            raise self.analyse_error
+        return self.analysis_payload
+
+    def post_table(self, argument: dict, *, timeout=None):
+        self.table_calls.append(copy.deepcopy(argument))
+        if self.table_error is not None:
+            raise self.table_error
+        keys = tuple(argument.get("NODE_ELEMS", {}).get("KEYS", []))
+        return self.tables.get(keys, {})
+
+
+def _request(case_ids: tuple[str, ...] = ("C1", "C2")):
+    return parse_analysis_request(build_analysis_request(
+        "TASK-M4",
+        "PROJECT-M4",
+        [
+            {
+                "case_id": case_id,
+                "piers": [
+                    {"x": 0.0, "y": -15.8},
+                    {"x": 20.0, "y": 15.8},
+                ],
+            }
+            for case_id in case_ids
+        ],
+    ))
+
+
+def _ok_result(request, case):
+    return EvalResult(
+        layout_id=request.layout_of(case).layout_id(),
+        status=Status.OK,
+        metrics={
+            key: MetricValue(
+                value=10.0, critical_stage=1, critical_section="E1"
+            )
+            for key in REQUIRED_METRICS
+        },
+        elapsed_s=1.25,
+        stage_count=3,
+        model_rebuild_success=True,
+        solver="MIDAS Civil NX",
+    )
+
+
+def _failed_result(request, case):
+    return EvalResult.failed(
+        request.layout_of(case).layout_id(),
+        Status.INVALID_GEOMETRY,
+        elapsed_s=0.5,
+        error_code="INVALID_COORDINATE",
+        reason="模拟支墩越界",
+    )
+
+
+class StubEvaluator:
+    def __init__(self, outcomes: dict, *, preflight_error: BaseException | None = None):
+        self.outcomes = outcomes
+        self.preflight_error = preflight_error
+
+    def preflight(self) -> None:
+        if self.preflight_error is not None:
+            raise self.preflight_error
+
+    def evaluate_case(self, request, case):
+        outcome = self.outcomes[case.case_id]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if callable(outcome):
+            return outcome(request, case)
+        return outcome
+
+
+class TestLaunchEvaluator(unittest.TestCase):
+    def _evaluator(self, gateway: FakeAnalysisGateway) -> LaunchEvaluator:
+        return LaunchEvaluator(
+            gateway,
+            "does-not-need-to-exist.mcb",
+            save_models=False,
+        )
+
+    def test_success_extracts_all_stages_and_converts_to_mpa(self) -> None:
+        gateway = FakeAnalysisGateway()
+        evaluator = self._evaluator(gateway)
+        request = _request(("C1",))
+        with patch(
+            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+            return_value=SimpleNamespace(stage_names=STAGE_NAMES),
+        ):
+            result = evaluator.evaluate_case(request, request.cases[0])
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.stage_count, 3)
+        self.assertTrue(result.model_rebuild_success)
+        self.assertEqual(result.solver, "MIDAS Civil NX")
+        self.assertEqual(set(result.metrics), set(REQUIRED_METRICS))
+        self.assertEqual(
+            result.metrics["guide_beam.combined_stress_max_abs_mpa"].value, 2.0
+        )
+        self.assertEqual(
+            result.metrics["guide_beam.combined_stress_max_abs_mpa"].critical_stage, 5
+        )
+        self.assertEqual(
+            result.metrics["guide_beam.combined_stress_max_abs_mpa"].critical_section,
+            "11",
+        )
+        self.assertEqual(
+            result.metrics["guide_beam.shear_stress_max_abs_mpa"].value, 0.06
+        )
+        self.assertEqual(
+            result.metrics["main_girder.main_arch.combined_stress_max_abs_mpa"].value,
+            1.5,
+        )
+        self.assertEqual(
+            result.metrics["main_girder.main_arch.combined_stress_max_abs_mpa"].critical_stage,
+            1,
+        )
+        self.assertEqual(
+            result.metrics["main_girder.tie_beam.combined_stress_max_abs_mpa"].value,
+            3.0,
+        )
+        self.assertEqual(
+            result.metrics["main_girder.tie_beam.combined_stress_max_abs_mpa"].critical_stage,
+            9,
+        )
+        self.assertEqual(
+            result.metrics["main_girder.tie_beam.shear_stress_max_abs_mpa"].value,
+            0.07,
+        )
+        self.assertEqual(gateway.analyse_calls, 1)
+        self.assertEqual(len(gateway.table_calls), 3)
+        for argument in gateway.table_calls:
+            self.assertEqual(argument["LOAD_CASE_NAMES"], ["合计(CS)"])
+            self.assertTrue(argument["OPT_CS"])
+
+    def test_invalid_geometry_becomes_failed_result(self) -> None:
+        gateway = FakeAnalysisGateway()
+        evaluator = self._evaluator(gateway)
+        request = _request(("C1",))
+        with patch(
+            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+            side_effect=LaunchModelError("支墩超出范围", code="INVALID_COORDINATE"),
+        ):
+            result = evaluator.evaluate_case(request, request.cases[0])
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_code, "INVALID_COORDINATE")
+        self.assertFalse(result.model_rebuild_success)
+        self.assertEqual(result.metrics, {})
+        self.assertEqual(gateway.analyse_calls, 0)
+
+    def test_analysis_timeout_is_solver_failed(self) -> None:
+        gateway = FakeAnalysisGateway(
+            analyse_error=MapiError("ReadTimeout: request timed out")
+        )
+        evaluator = self._evaluator(gateway)
+        request = _request(("C1",))
+        with patch(
+            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+            return_value=SimpleNamespace(stage_names=STAGE_NAMES),
+        ):
+            result = evaluator.evaluate_case(request, request.cases[0])
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_code, "SOLVER_FAILED")
+        self.assertEqual(result.status, Status.TIMEOUT)
+        self.assertTrue(result.model_rebuild_success)
+        self.assertEqual(result.stage_count, 3)
+
+    def test_missing_group_result_marks_extract_failure(self) -> None:
+        tables = dict(TABLES)
+        tables.pop((31,))
+        gateway = FakeAnalysisGateway(tables=tables)
+        evaluator = self._evaluator(gateway)
+        request = _request(("C1",))
+        with patch(
+            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+            return_value=SimpleNamespace(stage_names=STAGE_NAMES),
+        ):
+            result = evaluator.evaluate_case(request, request.cases[0])
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_code, "RESULT_EXTRACT_FAILED")
+        self.assertTrue(result.model_rebuild_success)
+        self.assertEqual(result.metrics, {})
+
+    def test_client_absent_is_not_swallowed(self) -> None:
+        gateway = FakeAnalysisGateway()
+        evaluator = self._evaluator(gateway)
+        request = _request(("C1",))
+        with patch(
+            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+            side_effect=ClientAbsent("no client"),
+        ):
+            with self.assertRaises(ClientAbsent):
+                evaluator.evaluate_case(request, request.cases[0])
+
+
+class TestPreflight(unittest.TestCase):
+    def test_rejects_missing_base_file(self) -> None:
+        evaluator = LaunchEvaluator(
+            FakeAnalysisGateway(), "missing.mcb", save_models=False
+        )
+        with self.assertRaises(LaunchEvalError) as ctx:
+            evaluator.preflight()
+        self.assertEqual(ctx.exception.code, "MODEL_REBUILD_FAILED")
+
+    def test_rejects_missing_monitoring_group(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base.mcb"
+            base.write_bytes(b"")
+            raw = MapiRawModel(groups={
+                "1": {"NAME": "导梁", "E_LIST": [11]},
+                "2": {"NAME": "系梁", "E_LIST": [31]},
+            })
+            evaluator = LaunchEvaluator(
+                FakeAnalysisGateway(), base, save_models=False
+            )
+            with patch(
+                "src.midas_opt.launch_eval.read_api_model",
+                return_value=(raw, None),
+            ):
+                with self.assertRaises(LaunchEvalError) as ctx:
+                    evaluator.preflight()
+        self.assertIn("主拱", str(ctx.exception))
+        self.assertEqual(ctx.exception.code, "MODEL_REBUILD_FAILED")
+
+
+class TestBatchFiles(unittest.TestCase):
+    def test_all_success_writes_b_side_format(self) -> None:
+        request = _request(("C1", "C2"))
+        evaluator = StubEvaluator({"C1": _ok_result, "C2": _ok_result})
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = run_analysis_request(
+                request, evaluator, exchange_dir=tmp
+            )
+            response_path = Path(tmp) / response_filename("TASK-M4")
+            progress_path = Path(tmp) / progress_filename("TASK-M4")
+            self.assertEqual(outcome.response_path, response_path)
+            self.assertEqual(outcome.progress_path, progress_path)
+            self.assertTrue(response_path.is_file())
+            self.assertTrue(progress_path.is_file())
+
+            raw = json.loads(response_path.read_text(encoding="utf-8"))
+            progress = json.loads(progress_path.read_text(encoding="utf-8"))
+            text = response_path.read_text(encoding="utf-8")
+
+        self.assertEqual(raw["schema_version"], "1.0")
+        self.assertEqual(raw["message_type"], "AnalysisResponse")
+        self.assertEqual(raw["sender"], "A")
+        self.assertEqual(raw["receiver"], "B")
+        self.assertEqual(raw["task_id"], "TASK-M4")
+        self.assertEqual(raw["project_id"], "PROJECT-M4")
+        self.assertEqual(raw["status"], "completed")
+        self.assertEqual(raw["units"]["stress"], "MPa")
+        self.assertIsNone(raw["error"])
+        self.assertEqual(raw["failed_case_ids"], [])
+        self.assertEqual([item["case_id"] for item in raw["results"]], ["C1", "C2"])
+        for item in raw["results"]:
+            self.assertEqual(item["status"], "success")
+            self.assertIsNone(item["error"])
+            self.assertIsNotNone(item["mechanics"])
+            self.assertEqual(
+                set(parse_analysis_response(raw).by_case_id()),
+                {"C1", "C2"},
+            )
+            info = item["analysis_info"]
+            self.assertEqual(info["runtime_seconds"], 1.25)
+            self.assertEqual(info["stage_count"], 3)
+            self.assertTrue(info["model_rebuild_success"])
+            self.assertEqual(info["solver"], "MIDAS Civil NX")
+        for economic_key in ("cost", "price", "steel_weight"):
+            self.assertNotIn(economic_key, text)
+
+        self.assertEqual(progress["task_id"], "TASK-M4")
+        self.assertIn("updated_at", progress)
+        self.assertEqual(
+            [(item["case_id"], item["status"]) for item in progress["cases"]],
+            [("C1", "success"), ("C2", "success")],
+        )
+        for item in progress["cases"]:
+            self.assertIsInstance(item["elapsed_s"], (int, float))
+
+    def test_partial_failure_keeps_all_cases(self) -> None:
+        request = _request(("C1", "C2"))
+        evaluator = StubEvaluator({"C1": _ok_result, "C2": _failed_result})
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = run_analysis_request(request, evaluator, exchange_dir=tmp)
+            raw = outcome.response
+            progress = json.loads(
+                outcome.progress_path.read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(raw["status"], "partial_completed")
+        self.assertEqual(raw["failed_case_ids"], ["C2"])
+        by_id = {item["case_id"]: item for item in raw["results"]}
+        self.assertEqual(set(by_id), {"C1", "C2"})
+        failure = by_id["C2"]
+        self.assertEqual(failure["status"], "failed")
+        self.assertIsNone(failure["mechanics"])
+        self.assertEqual(failure["error"]["code"], "INVALID_COORDINATE")
+        self.assertEqual(progress["cases"][1]["status"], "failed")
+
+    def test_preflight_client_absent_writes_task_error(self) -> None:
+        request = _request(("C1", "C2"))
+        evaluator = StubEvaluator({}, preflight_error=ClientAbsent("no client"))
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = run_analysis_request(request, evaluator, exchange_dir=tmp)
+            raw = outcome.response
+            progress = json.loads(
+                outcome.progress_path.read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(raw["status"], "failed")
+        self.assertEqual(raw["error"]["code"], "MODEL_REBUILD_FAILED")
+        self.assertEqual(raw["failed_case_ids"], ["C1", "C2"])
+        self.assertEqual(len(raw["results"]), 2)
+        for item in raw["results"]:
+            self.assertEqual(item["status"], "failed")
+            self.assertIsNone(item["mechanics"])
+            self.assertEqual(item["error"]["code"], "MODEL_REBUILD_FAILED")
+        self.assertEqual([item["status"] for item in progress["cases"]],
+                         ["failed", "failed"])
+
+    def test_mid_run_client_absent_stops_and_reports_remaining(self) -> None:
+        request = _request(("C1", "C2", "C3"))
+        evaluator = StubEvaluator({
+            "C1": _ok_result,
+            "C2": ClientAbsent("connection lost"),
+            "C3": _ok_result,
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = run_analysis_request(request, evaluator, exchange_dir=tmp)
+            raw = outcome.response
+            progress = json.loads(
+                outcome.progress_path.read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(raw["status"], "failed")
+        self.assertEqual(raw["error"]["code"], "MODEL_REBUILD_FAILED")
+        self.assertEqual(raw["failed_case_ids"], ["C2", "C3"])
+        by_id = {item["case_id"]: item for item in raw["results"]}
+        self.assertEqual(by_id["C1"]["status"], "success")
+        self.assertEqual(by_id["C2"]["status"], "failed")
+        self.assertEqual(by_id["C3"]["status"], "failed")
+        self.assertEqual([item["status"] for item in progress["cases"]],
+                         ["success", "failed", "failed"])
+
+    def test_final_response_is_never_overwritten(self) -> None:
+        request = _request(("C1",))
+        evaluator = StubEvaluator({"C1": _ok_result})
+        with tempfile.TemporaryDirectory() as tmp:
+            final = Path(tmp) / response_filename("TASK-M4")
+            final.write_text("sentinel", encoding="utf-8")
+            with self.assertRaises(LaunchEvalError) as ctx:
+                run_analysis_request(request, evaluator, exchange_dir=tmp)
+            self.assertEqual(ctx.exception.code, "FINAL_RESPONSE_EXISTS")
+            self.assertEqual(final.read_text(encoding="utf-8"), "sentinel")
+            self.assertFalse(
+                (Path(tmp) / progress_filename("TASK-M4")).exists()
+            )
+
+    def test_invalid_request_is_not_written(self) -> None:
+        request = _request(("C1",))
+        evaluator = StubEvaluator({"C1": _ok_result})
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ExchangeError):
+                run_analysis_request(
+                    {"schema_version": "1.0", "message_type": "AnalysisRequest"},
+                    evaluator,
+                    exchange_dir=tmp,
+                )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

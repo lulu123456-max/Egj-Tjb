@@ -17,7 +17,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .contracts import (
     ERROR_CODES,
@@ -40,6 +40,7 @@ from .contracts import (
 MESSAGE_REQUEST = "AnalysisRequest"
 MESSAGE_RESPONSE = "AnalysisResponse"
 CASE_STATUSES = ("success", "failed")
+PROGRESS_CASE_STATUSES = ("queued", "running", "success", "failed")
 
 
 class ExchangeError(ValueError):
@@ -200,6 +201,58 @@ def request_filename(task_id: str) -> str:
 
 def response_filename(task_id: str) -> str:
     return f"AnalysisResponse_{task_id}.json"
+
+
+def progress_filename(task_id: str) -> str:
+    """B 侧监控扫描的可选进度边车文件名。"""
+    return f"AnalysisResponse_{task_id}.progress.json"
+
+
+def build_progress_payload(
+    task_id: str,
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """按 A_SIDE_DATA_WRITE_REQUIREMENTS 构造进度边车载荷。"""
+    task_id = _non_empty_str(task_id, "task_id", "INVALID_TASK_ID")
+    if not isinstance(cases, Sequence) or isinstance(cases, (str, bytes)):
+        raise ExchangeError("INVALID_JSON", "progress cases 必须是数组")
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(cases, start=1):
+        if not isinstance(raw, Mapping):
+            raise ExchangeError("INVALID_JSON", f"progress cases[{index}] 必须是对象")
+        case_id = _non_empty_str(
+            raw.get("case_id"), f"progress cases[{index}].case_id"
+        )
+        if case_id in seen:
+            raise ExchangeError("DUPLICATE_CASE_ID", f"进度中重复的 case_id：{case_id}")
+        seen.add(case_id)
+        status = raw.get("status")
+        if status not in PROGRESS_CASE_STATUSES:
+            raise ExchangeError(
+                "INVALID_JSON",
+                f"progress status 只能是 {'/'.join(PROGRESS_CASE_STATUSES)}，收到 {status!r}",
+            )
+        elapsed = raw.get("elapsed_s", 0.0)
+        if not _is_number(elapsed) or float(elapsed) < 0:
+            raise ExchangeError(
+                "INVALID_JSON",
+                f"progress cases[{index}].elapsed_s 必须是非负有限数字",
+            )
+        items.append({
+            "case_id": case_id,
+            "status": status,
+            "elapsed_s": round(float(elapsed), 3),
+        })
+
+    return {
+        "task_id": task_id,
+        "updated_at": updated_at or now_iso(),
+        "cases": items,
+    }
 
 
 # --------------------------------------------------------------------------
