@@ -37,8 +37,31 @@ def _candidate_plugin_dirs():
             yield os.path.join(prefix, relative_dir)
 
 
+def _configure_fonts():
+    """offscreen/minimal 下指定系统字体目录，避免 Qt 刷屏打印找不到字体。"""
+    if os.environ.get("QT_QPA_PLATFORM", "").lower() not in {"offscreen", "minimal"}:
+        return
+    current = os.environ.get("QT_QPA_FONTDIR")
+    if current and os.path.isdir(current):
+        return
+    windir = os.environ.get("WINDIR") or os.path.join(
+        os.environ.get("SystemRoot", "C:\\"), "Windows",
+    )
+    candidates = [os.path.join(windir, "Fonts")]
+    for prefix in _prefixes():
+        candidates.extend((
+            os.path.join(prefix, "Lib", "site-packages", "PyQt5", "Qt5", "lib", "fonts"),
+            os.path.join(prefix, "Lib", "site-packages", "PyQt5", "Qt", "lib", "fonts"),
+        ))
+    for directory in candidates:
+        if os.path.isdir(directory):
+            os.environ["QT_QPA_FONTDIR"] = directory
+            return
+
+
 def configure_qt_environment():
     """配置当前解释器对应的 Qt 插件路径，返回 plugins 目录；未找到返回 None。"""
+    _configure_fonts()
     plugin_root = None
     platforms_dir = None
 
