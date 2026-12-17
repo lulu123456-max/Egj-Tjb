@@ -119,7 +119,9 @@ class GridTab(QWidget):
         self.img_pts = []
         self.world_pts = []
         self.affine = None
-        self.region_img = None
+        self.region_img = None       # 已提交的框选区域（图像坐标）
+        self.region_item = None      # 已提交区域的常驻显示图元
+        self._rubber_origin = None   # 正在拖拽的临时原点
         self.grid = None
         self.press_cell = None
         self.candidate_points = []
@@ -181,6 +183,16 @@ class GridTab(QWidget):
         self.sp_min_spacing.setToolTip("任意两个临时墩之间的最小距离")
         self.sp_min_spacing.valueChanged.connect(self._on_min_spacing_changed)
         form.addRow("最小墩间距", self.sp_min_spacing)
+
+        self.sp_y_amp = QDoubleSpinBox()
+        self.sp_y_amp.setRange(0.5, 100.0)
+        self.sp_y_amp.setSingleStep(0.1)
+        self.sp_y_amp.setDecimals(2)
+        self.sp_y_amp.setValue(15.8)
+        self.sp_y_amp.setSuffix(" m")
+        self.sp_y_amp.setToolTip(
+            "两排临时墩的 y 坐标为 ±该值，关于 y=0 对称；默认 15.8 m")
+        form.addRow("支墩 Y 幅值 (±)", self.sp_y_amp)
 
         self.sp_dir = QDoubleSpinBox()
         self.sp_dir.setRange(-360, 360)
@@ -262,8 +274,11 @@ class GridTab(QWidget):
         self.sp_sigma_y.setSingleStep(0.5)
         self.sp_sigma_y.setValue(3.0)
         self.sp_sigma_y.setSuffix(" m")
-        self.sp_sigma_y.setToolTip("y 变异的高斯步长（改变 |a|）")
-        ga_form.addRow("y 变异步长", self.sp_sigma_y)
+        # Y 幅值已固定为上方输入框的值，y 变异不再生效
+        self.sp_sigma_y.setEnabled(False)
+        self.sp_sigma_y.setToolTip(
+            "Y 幅值固定为上方“支墩 Y 幅值 (±)”输入值时，Y 变异不生效")
+        ga_form.addRow("y 变异步长（已停用）", self.sp_sigma_y)
 
         self.sp_sigma_x = QDoubleSpinBox()
         self.sp_sigma_x.setRange(0.0, 100.0)
@@ -304,8 +319,17 @@ class GridTab(QWidget):
 
         self.rect_item = QGraphicsRectItem()
         self.rect_item.setPen(QPen(QColor(0, 120, 215), 2, Qt.DashLine))
+        self.rect_item.setZValue(20)
         self.rect_item.hide()
         self.scene.addItem(self.rect_item)
+
+        # 已提交区域用独立图元常驻显示，不再与拖拽橡皮筋共用 rect_item
+        self.region_item = QGraphicsRectItem()
+        self.region_item.setPen(QPen(QColor(0, 160, 90), 2, Qt.SolidLine))
+        self.region_item.setBrush(QBrush(QColor(0, 160, 90, 30)))
+        self.region_item.setZValue(19)
+        self.region_item.hide()
+        self.scene.addItem(self.region_item)
 
         self.grid_path_item = None
         self.forbid_path_item = None
@@ -318,6 +342,10 @@ class GridTab(QWidget):
 
         if mode == MODE_SELECT:
             self.b_region.setChecked(True)
+            # 再次点击“框选”表示重新框选，先清掉旧的提交区域
+            self.region_img = None
+            self._hide_region_item()
+            self.status("按住左键拖拽矩形区域，松开完成框选")
         elif mode == MODE_CALIB:
             self.img_pts, self.world_pts = [], []
             self.b_calib.setChecked(True)
@@ -329,6 +357,21 @@ class GridTab(QWidget):
 
     def status(self, message):
         self.lbl_info.setText(message)
+
+    # ---------------- 框选区域显示 ----------------
+    def _show_region(self):
+        """把已提交区域画成常驻绿框；已提交数据仍只保存在 region_img。"""
+        if self.region_item is None:
+            return
+        if self.region_img is None:
+            self.region_item.hide()
+            return
+        self.region_item.setRect(self.region_img)
+        self.region_item.show()
+
+    def _hide_region_item(self):
+        if self.region_item is not None:
+            self.region_item.hide()
 
     # ---------------- 图纸 ----------------
     def load_image(self):
@@ -354,8 +397,16 @@ class GridTab(QWidget):
 
         self.rect_item = QGraphicsRectItem()
         self.rect_item.setPen(QPen(QColor(0, 120, 215), 2, Qt.DashLine))
+        self.rect_item.setZValue(20)
         self.rect_item.hide()
         self.scene.addItem(self.rect_item)
+
+        self.region_item = QGraphicsRectItem()
+        self.region_item.setPen(QPen(QColor(0, 160, 90), 2, Qt.SolidLine))
+        self.region_item.setBrush(QBrush(QColor(0, 160, 90, 30)))
+        self.region_item.setZValue(19)
+        self.region_item.hide()
+        self.scene.addItem(self.region_item)
 
         self.hover_item = QGraphicsRectItem()
         self.hover_item.setPen(QPen(QColor(255, 140, 0), 1.5))
@@ -366,6 +417,7 @@ class GridTab(QWidget):
         self.grid = None
         self.affine = None
         self.region_img = None
+        self._rubber_origin = None
         self.candidate_points = []
         self.candidate_items = []
         self.grid_path_item = None
@@ -412,7 +464,7 @@ class GridTab(QWidget):
         pos = self._scene_pos(event)
 
         if (self.mode == MODE_SELECT and event.buttons() & Qt.LeftButton
-                and hasattr(self, "_rubber_origin")):
+                and self._rubber_origin is not None):
             self.rect_item.setRect(QRectF(self._rubber_origin, pos))
             return
 
@@ -433,14 +485,24 @@ class GridTab(QWidget):
             self._mark_at(pos, self.mode == MODE_MARK)
 
     def on_view_release(self, event):
+        # 无论是否提交成功，本次拖拽的原点都要清掉；
+        # 否则后续任意一次左键按下都会重置橡皮筋，把已框选的框抹掉。
+        origin = self._rubber_origin
+        self._rubber_origin = None
         if (self.mode == MODE_SELECT and event.button() == Qt.LeftButton
-                and hasattr(self, "_rubber_origin")):
-            rect = self.rect_item.rect()
+                and origin is not None):
+            rect = self.rect_item.rect().normalized()
+            self.rect_item.hide()
             if rect.width() > 10 and rect.height() > 10:
-                self.region_img = rect.normalized()
-                self.status("已框选区域，请进行 2 点标定或直接生成栅格")
+                self.region_img = rect
+                self._show_region()
+                # 框选是一次性动作：完成后退出 SELECT，避免下一次点击重新框选
+                self.set_mode(MODE_NONE)
+                self.status("已框选区域（绿色边框），请进行控制点标定或直接生成栅格")
+            elif self.region_img is not None:
+                self._show_region()
+                self.status("框选区域过小，已保留上一次的框选区域")
             else:
-                self.rect_item.hide()
                 self.status("框选区域过小，请按住左键拖拽出足够大的矩形")
         self.press_cell = None
 
@@ -495,7 +557,7 @@ class GridTab(QWidget):
         if not self.affine:
             QMessageBox.warning(self, "提示", "请先完成 2 个控制点的仿射标定")
             return
-        if not self.region_img:
+        if self.region_img is None:
             QMessageBox.warning(self, "提示", "请先框选研究区域")
             return
 
@@ -641,8 +703,9 @@ class GridTab(QWidget):
 
     # ---------------- 候选点位 ----------------
     def _generate_combination_points(self):
-        """按“X 等间距 × Y 两个随机值”组合规则生成候选点位。"""
+        """按“X 等间距 × Y 两排固定对称值”规则生成候选点位。"""
         points = self.grid.combination_candidate_points(
+            y_amp=self.sp_y_amp.value(),
             min_spacing=self.sp_min_spacing.value(),
         )
         return points or None
@@ -706,6 +769,8 @@ class GridTab(QWidget):
             "n_min": self.sp_nmin.value(),
             "n_max": self.sp_nmax.value(),
             "min_spacing": self.sp_min_spacing.value(),
+            # 与“生成候选点位”共用同一个 Y 幅值输入
+            "y_amp": self.sp_y_amp.value(),
             "sigma_y": self.sp_sigma_y.value(),
             "sigma_x": self.sp_sigma_x.value(),
             "seed": (None if self.sp_seed.value() < 0 else self.sp_seed.value()),
@@ -771,7 +836,7 @@ class GridTab(QWidget):
 
         self.status(
             "初始种群已生成：{} 个方案（每方案 {} 个墩，{} 列 × 2 排，"
-            "{} x {}），已导出 {}。该种群可发给 MIDAS 分析，"
+            "Y 固定 {}, x {}），已导出 {}。该种群可发给 MIDAS 分析，"
             "回传结果后按六指标计算适应度。".format(
                 len(request["cases"]),
                 solver.pop[0].n_x * 2,
@@ -834,9 +899,10 @@ class GridTab(QWidget):
         if self.candidate_points:
             point_sets = [self.candidate_points for _ in range(case_count)]
         else:
-            # 未手动生成候选点时，按 2 排规则为每套方案独立随机生成。
+            # 未手动生成候选点时，按 2 排规则为每套方案独立生成（X 随机）。
             point_sets = [
                 self.grid.combination_candidate_points(
+                    y_amp=self.sp_y_amp.value(),
                     min_spacing=self.sp_min_spacing.value(),
                 )
                 for _ in range(case_count)

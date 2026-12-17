@@ -155,6 +155,47 @@ def main():
     assert solver.best_history, "最优历史为空"
     print("[6] 完成第 1 代进化，新种群 {} 个个体全部满足约束".format(len(solver.pop)))
 
+    # ---- 7. 固定 Y 幅值：与“生成候选点位”同一输入框逻辑 ----
+    for y_amp in (15.8, 12.5):
+        fixed_params = dict(GA_PARAMS, y_amp=y_amp)
+        fixed = GeneticSolver(grid, ga=fixed_params)
+        for i, ind in enumerate(fixed.pop):
+            assert abs(ind.a - y_amp) < 1e-9, \
+                "初始个体#{} 幅值 {} != {}".format(i + 1, ind.a, y_amp)
+            ys = sorted({round(y, 6) for _, y in ind.genes})
+            assert ys == [round(-y_amp, 6), round(y_amp, 6)], \
+                "初始个体#{} y 取值错误: {}".format(i + 1, ys)
+            assert_individual_valid(ind, grid, GA_PARAMS["min_spacing"],
+                                    "固定幅值初始个体#{}".format(i + 1))
+        # 交叉 / 变异 200 次后仍保持固定幅值
+        for _ in range(200):
+            p1, p2 = fixed.pop[0], fixed.pop[1]
+            c1, c2 = fixed._crossover(p1, p2)
+            for child in (c1, c2):
+                fixed._mutate(child)
+                fixed._repair(child)
+                assert abs(child.a - y_amp) < 1e-9, \
+                    "交叉/变异后幅值漂移: {}".format(child.a)
+        # 导出 JSON 的 y 也必须是输入值
+        req_fixed = fixed.export_population()
+        for case in req_fixed["cases"]:
+            for pier in case["piers"]:
+                assert abs(abs(pier["y"]) - y_amp) < 1e-6, \
+                    "导出 JSON 中 y 不是 ±{}: {}".format(y_amp, pier["y"])
+        # 回填适应度后进化一代，子代仍固定
+        results_fixed = [{
+            "case_id": case["case_id"], "status": "success",
+            "mechanics": json.loads(json.dumps(template)),
+            "analysis_info": {}, "error": None,
+        } for case in req_fixed["cases"]]
+        resp_fixed = dict(response, results=results_fixed)
+        assert fixed.apply_response(resp_fixed)["applied"] == fixed.pop_size
+        fixed.step()
+        assert all(abs(ind.a - y_amp) < 1e-9 for ind in fixed.pop), \
+            "进化后幅值漂移"
+        print("[7] 固定 Y 幅值 {:.1f} m：初始/交叉变异/导出/进化后 y 恒为 ±{:.1f}".format(
+            y_amp, y_amp))
+
     print("\n全部检查通过。")
 
 

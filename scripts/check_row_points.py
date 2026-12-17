@@ -20,6 +20,7 @@ from src.CoordinateGeneration.grid_modeling.grid_model import GridModel  # noqa:
 
 
 MIN_SPACING = 4.0
+Y_AMP = 15.8
 
 
 def build_grid():
@@ -46,8 +47,10 @@ def verify(points, grid):
     assert max(steps) - min(steps) < 1e-5, "X 间距不完全相同: {}".format(steps)
     assert steps[0] >= MIN_SPACING - 1e-9, "X 间距小于最小间距"
 
-    # Y 两值互为相反数，且间距不小于最小间距
+    # Y 两值为用户输入的 ±Y_AMP，互为相反数且等于输入幅值
     assert abs(ys[0] + ys[1]) < 1e-9, "Y 两值不互为相反数: {}".format(ys)
+    assert abs(ys[0] + Y_AMP) < 1e-9 and abs(ys[1] - Y_AMP) < 1e-9, \
+        "Y 两值不等于输入的 ±{}: {}".format(Y_AMP, ys)
     assert ys[1] - ys[0] >= MIN_SPACING - 1e-9, "Y 间距小于最小间距"
 
     # 全部点避开禁区，且任意两点距离满足最小间距
@@ -63,12 +66,13 @@ def verify(points, grid):
 
 def main():
     grid = build_grid()
-    points = grid.combination_candidate_points(min_spacing=MIN_SPACING)
+    points = grid.combination_candidate_points(
+        y_amp=Y_AMP, min_spacing=MIN_SPACING)
     xs, ys = verify(points, grid)
     print("combination points ok")
     print("  X (等间距): {}".format([round(v, 2) for v in xs]))
     print("  X 间距: {:.2f} m".format(xs[1] - xs[0]))
-    print("  Y (相反数 ±a): {}".format([round(v, 2) for v in ys]))
+    print("  Y (输入幅值 ±{}): {}".format(Y_AMP, [round(v, 2) for v in ys]))
     print("  组合点数: {}".format(len(points)))
 
     # 极小场地 + 过大间距 -> 无法生成

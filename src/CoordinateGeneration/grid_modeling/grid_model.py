@@ -142,26 +142,32 @@ class GridModel:
 
     # ---------------- 组合候选点位 ----------------
     def combination_candidate_points(
-            self, min_spacing=None, min_x_count=3, max_x_count=8,
-            max_try=500):
+            self, y_amp=15.8, min_spacing=None, min_x_count=3,
+            max_x_count=8, max_try=500):
         """按“X 等间距点 × Y 两个相反数”组合生成临时墩坐标。
 
         生成步骤：
         1. x 方向随机生成若干个点，相邻点的 x 间距完全相同；
-        2. y 方向生成一对互为相反数的值 ±a（关于 y=0 对称，桥轴居中），
-           两排临时墩分列桥梁两侧；
+        2. y 方向取输入幅值 a，生成一对互为相反数的值 ±a
+           （关于 y=0 对称，桥轴居中），两排临时墩分列桥梁两侧；
         3. x、y 做笛卡尔积，得到临时墩坐标。
+
+        参数：
+        - y_amp：用户输入的输出 y 幅值（m），默认 15.8，生成 ±y_amp；
+          不再随机生成，由界面输入框传入。
 
         约束：
         - x 等间距不小于 min_spacing（通过限制点数保证）；
         - y 两值为 -a 与 +a，间距为 2a，须不小于 min_spacing，
           即 a >= min_spacing / 2；
-        - ±a 必须都落在场地的 y 取值范围内，因此场地须横跨 y=0；
+        - ±a 必须都落在场地的 y 取值范围内，因此场地须横跨 y=0，
+          且可用半宽不小于 y_amp；
         - 所有组合点均避开禁布栅格，否则整体重试。
 
         返回点列表 [(x, y), ...]，先按 x、再按 y 排序；
-        场地不横跨 y=0 或可用半宽不足时返回 []。
+        y_amp 不满足约束、场地不横跨 y=0 或可用半宽不足时返回 []。
         """
+        y_amp = abs(float(y_amp))
         min_spacing = float(
             min_spacing if min_spacing is not None else self.grid_size * 4)
         min_x_count = max(2, int(min_x_count))
@@ -181,6 +187,9 @@ class GridModel:
         a_min = min_spacing / 2.0  # 保证两值间距 2a >= min_spacing
         if x_max <= x_min or a_limit < a_min - 1e-9:
             return []
+        # 用户输入的幅值须同时满足：2a >= min_spacing 且 ±a 落在场地内。
+        if y_amp < a_min - 1e-9 or y_amp > a_limit + 1e-9:
+            return []
 
         # 等间距覆盖 [x_min, x_max]；间距须不小于 min_spacing。
         feasible_counts = [
@@ -195,9 +204,8 @@ class GridModel:
             step = (x_max - x_min) / (x_count - 1)
             xs = [x_min + k * step for k in range(x_count)]
 
-            # 在 [a_min, a_limit] 内取幅值 a，得到对称的两个 y 值。
-            a = random.uniform(a_min, a_limit)
-            ys = [-a, a]
+            # 直接使用用户输入的幅值 y_amp，得到对称的两个 y 值 ±a。
+            ys = [-y_amp, y_amp]
 
             points = [(x, y) for x in xs for y in ys]
             if all(not self.is_world_forbidden(px, py) for px, py in points):
