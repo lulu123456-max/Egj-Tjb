@@ -24,7 +24,7 @@ def demo_piers() -> tuple[Pier, ...]:
         for y in (-15.8, 15.8):
             piers.append(Pier(x=x, y=y))
     for x in (200, 240):
-        for y in (-14.764, 14.764):
+        for y in (-15.8, 15.8):
             piers.append(Pier(x=x, y=y))
     return tuple(piers)
 
@@ -38,17 +38,24 @@ def main() -> int:
     assert abs(plan.station_shift - 20.0) < 1e-6
     assert abs(plan.bridge.head - 157.85) < 1e-6
     assert abs(plan.launch_end - 172.15) < 1e-6
-    assert plan.event_count == 6
-    assert len(plan.stages) == 14
-    assert plan.stages[0].name == "初始状态"
+    assert abs(plan.support_front - 188.05) < 1e-6
+    assert abs(plan.support_rear + 0.15) < 1e-6
+    assert plan.event_count == 9
+    assert len(plan.stages) == 19
+    assert plan.stages[0].name == "顶推0.15"
     assert plan.stages[-1].name == "最终状态"
+    assert all(stage.kind != "initial" for stage in plan.stages)
     assert plan.stages[0].fixed_support == 4
     assert plan.frame.u == (-1.0, 0.0)
+    guide_support = plan.supports[16]
+    assert abs(guide_support.guide_t + 14.764) < 1e-6
+    assert abs(guide_support.tie_t + 15.8) < 1e-6
 
     print(f"model_stage_count={plan.model_stage_count} (ignored by M2)")
     print(f"shift={plan.station_shift:.3f} head={plan.bridge.head:.3f} "
           f"D={plan.launch_end:.3f} events={plan.event_count} "
-          f"stages={len(plan.stages)}")
+          f"stages={len(plan.stages)} support=[{plan.support_rear:.3f}, "
+          f"{plan.support_front:.3f}]")
     for event in plan.events:
         print(f"  event d={event.distance:.3f} {event.kind} "
               f"supports={[e.support_index + 1 for e in event.events]}")

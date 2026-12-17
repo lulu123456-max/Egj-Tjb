@@ -53,7 +53,7 @@ class TestLaunchGeometry(unittest.TestCase):
 
     def test_support_lines(self):
         self.assertEqual(len(self.index.lines["tie"]), 2)
-        self.assertEqual(len(self.index.lines["guide"]), 6)
+        self.assertEqual(len(self.index.lines["guide"]), 2)
         self.assertEqual(
             sorted(round(line.t, 3) for line in self.index.lines["tie"]),
             [-15.8, 15.8],
@@ -78,6 +78,8 @@ class TestLaunchGeometry(unittest.TestCase):
         self.assertAlmostEqual(supports[0].ground[1], 0.0)
         self.assertEqual(supports[-1].kind, "guide")
         self.assertAlmostEqual(supports[-1].t, 14.764)
+        self.assertAlmostEqual(supports[-1].guide_t, 14.764)
+        self.assertAlmostEqual(supports[-1].tie_t, 15.8)
         self.assertTrue(all(support.y_snap <= self.profile.support_tolerance_m
                             for support in supports))
 
@@ -88,7 +90,27 @@ class TestLaunchGeometry(unittest.TestCase):
         )[0]
         self.assertEqual(support.kind, "tie")
         self.assertAlmostEqual(support.t, 15.8)
+        self.assertAlmostEqual(support.tie_t, 15.8)
+        self.assertAlmostEqual(support.guide_t, 14.764)
         self.assertAlmostEqual(support.y_snap, 0.01)
+
+    def test_tie_input_maps_to_guide_line(self):
+        supports = locate_supports(
+            (Pier(x=200.0, y=-15.8),), self.model, self.profile,
+            self.frame, self.index,
+        )
+        support = supports[0]
+        self.assertEqual(support.kind, "tie")
+        self.assertAlmostEqual(support.tie_t, -15.8)
+        self.assertAlmostEqual(support.guide_t, -14.764)
+
+    def test_inner_guide_lines_are_ignored(self):
+        with self.assertRaises(LaunchModelError) as ctx:
+            locate_supports(
+                (Pier(x=200.0, y=9.48),), self.model, self.profile,
+                self.frame, self.index,
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_COORDINATE")
 
     def test_invalid_transverse_coordinate(self):
         with self.assertRaises(LaunchModelError) as ctx:

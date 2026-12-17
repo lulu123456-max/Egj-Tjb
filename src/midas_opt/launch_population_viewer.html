@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GA 初始种群 · 顶推阶段规划</title>
+  <style>
+    :root {
+      --ink: #172033;
+      --muted: #60708a;
+      --line: #dbe5f2;
+      --blue: #1d4ed8;
+      --green: #15803d;
+      --red: #b91c1c;
+      --bg: #eef3fa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    }
+    .hero {
+      background: linear-gradient(135deg, #102a56, #1d4ed8);
+      color: #fff;
+      padding: 22px 28px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 20px;
+    }
+    .eyebrow {
+      margin: 0 0 4px;
+      font-size: 12px;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+      opacity: .78;
+    }
+    .hero h1 {
+      margin: 0;
+      font-size: 23px;
+      font-weight: 700;
+    }
+    .hero .meta {
+      margin: 8px 0 0;
+      color: #dbeafe;
+      font-size: 12px;
+      line-height: 1.55;
+    }
+    .stats {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .stat {
+      min-width: 88px;
+      padding: 9px 12px;
+      border: 1px solid rgba(255,255,255,.24);
+      border-radius: 9px;
+      background: rgba(255,255,255,.10);
+    }
+    .stat-label { font-size: 11px; opacity: .78; }
+    .stat-value { margin-top: 2px; font-size: 21px; font-weight: 700; }
+    .stat.bad { border-color: rgba(254,202,202,.55); background: rgba(127,29,29,.30); }
+    main {
+      width: min(1380px, 100%);
+      margin: 0 auto;
+      padding: 16px 20px 28px;
+    }
+    .panel {
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+      box-shadow: 0 2px 8px rgba(15, 35, 80, .035);
+    }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .toolbar label {
+      font-size: 13px;
+      font-weight: 650;
+    }
+    select {
+      min-width: 245px;
+      max-width: 100%;
+      padding: 8px 10px;
+      border: 1px solid #b9c9df;
+      border-radius: 7px;
+      background: #fff;
+      color: var(--ink);
+      font: inherit;
+      font-size: 13px;
+    }
+    button {
+      font: inherit;
+      cursor: pointer;
+    }
+    .nav-btn {
+      padding: 7px 11px;
+      border: 1px solid #c5d3e6;
+      border-radius: 7px;
+      background: #f8fbff;
+      color: #284468;
+      font-size: 12px;
+    }
+    .nav-btn:disabled { color: #a7b5c7; cursor: default; }
+    .legend {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 6px 14px;
+      flex-wrap: wrap;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .swatch {
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      display: inline-block;
+    }
+    .swatch.valid { background: #bbf7d0; border: 1px solid #4ade80; }
+    .swatch.invalid { background: #fecdd3; border: 1px solid #fb7185; }
+    .case-grid {
+      margin-top: 12px;
+      display: grid;
+      grid-template-columns: repeat(10, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .case-btn {
+      min-height: 35px;
+      padding: 5px 4px;
+      border: 1px solid #cbd8e9;
+      border-radius: 6px;
+      background: #f7faff;
+      color: #203a60;
+      font-size: 12px;
+      font-weight: 650;
+    }
+    .case-btn.valid {
+      background: #effdf4;
+      border-color: #86efac;
+      color: #166534;
+    }
+    .case-btn.invalid {
+      background: #fff1f2;
+      border-color: #fda4af;
+      color: var(--red);
+    }
+    .case-btn:hover { filter: brightness(.97); }
+    .case-btn.selected {
+      outline: 2px solid var(--blue);
+      outline-offset: 1px;
+      box-shadow: 0 0 0 1px rgba(29, 78, 216, .12);
+    }
+    .invalid-line {
+      margin: 10px 2px 0;
+      color: var(--red);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .case-summary {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+      min-height: 60px;
+    }
+    .case-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .case-sub {
+      margin-top: 4px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .case-reason {
+      margin-top: 4px;
+      color: var(--red);
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .pill.valid { color: #166534; background: #dcfce7; }
+    .pill.invalid { color: var(--red); background: #ffe4e6; }
+    .viewer-panel { padding: 0; overflow: hidden; }
+    .viewer-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 11px 15px;
+      border-bottom: 1px solid var(--line);
+      background: #f8fbff;
+    }
+    .viewer-title { font-size: 14px; font-weight: 700; }
+    .viewer-title small { color: var(--muted); font-weight: 400; }
+    #caseFrame {
+      display: block;
+      width: 100%;
+      height: 1180px;
+      border: 0;
+      background: #fff;
+    }
+    @media (max-width: 860px) {
+      .hero { flex-direction: column; align-items: flex-start; }
+      .stats { justify-content: flex-start; }
+      .case-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+      #caseFrame { height: 900px; }
+      .legend { margin-left: 0; }
+    }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <div>
+      <p class="eyebrow">M2 · 顶推阶段规划</p>
+      <h1>GA 初始种群 · 顶推过程查看</h1>
+      <p class="meta" id="metaLine"></p>
+    </div>
+    <div class="stats" id="summary"></div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="toolbar">
+        <label for="caseSelect">选择数据编号</label>
+        <select id="caseSelect"></select>
+        <button class="nav-btn" id="prevCase" type="button">上一号</button>
+        <button class="nav-btn" id="nextCase" type="button">下一号</button>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch valid"></span>可生成</span>
+          <span class="legend-item"><span class="swatch invalid"></span>不合理</span>
+        </div>
+      </div>
+      <div class="case-grid" id="caseGrid"></div>
+      <div class="invalid-line" id="invalidLine"></div>
+    </section>
+
+    <section class="panel case-summary" id="caseSummary"></section>
+
+    <section class="panel viewer-panel">
+      <div class="viewer-head">
+        <div class="viewer-title" id="viewerTitle"></div>
+        <span class="pill" id="viewerBadge"></span>
+      </div>
+      <iframe id="caseFrame" title="单方案顶推过程"></iframe>
+    </section>
+  </main>
+
+  <script id="population-data" type="application/json">__POPULATION_VIEWER_DATA__</script>
+  <script>
+    (function () {
+      "use strict";
+
+      const DATA = JSON.parse(document.getElementById("population-data").textContent);
+      const $ = (id) => document.getElementById(id);
+      const cases = DATA.cases || [];
+      const byNumber = new Map(cases.map((item) => [item.number, item]));
+      const fmt = (value, digits = 3) => Number(value).toFixed(digits);
+      const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[ch]));
+      const pad = (value) => String(value).padStart(2, "0");
+
+      let selectedNumber = null;
+
+      function drawMeta() {
+        const meta = DATA.meta;
+        const bits = [];
+        if (meta.task_id) bits.push("任务 <b>" + esc(meta.task_id) + "</b>");
+        if (meta.project_id) bits.push("项目 <b>" + esc(meta.project_id) + "</b>");
+        if (meta.model_name) bits.push("模型 <b>" + esc(meta.model_name) + "</b>");
+        if (meta.source_name) bits.push("来源 <b>" + esc(meta.source_name) + "</b>");
+        bits.push("顶推方向 <b>[" + meta.launch_direction.map((v) => fmt(v, 0)).join(", ") + "]</b>");
+        bits.push("共 <b>" + meta.total + "</b> 条");
+        $("metaLine").innerHTML = bits.join(" · ");
+      }
+
+      function drawSummary() {
+        const meta = DATA.meta;
+        $("summary").innerHTML = [
+          ["总数", meta.total, ""],
+          ["可生成", meta.valid, ""],
+          ["不合理", meta.invalid, "bad"],
+        ].map((item) => (
+          '<div class="stat ' + item[2] + '"><div class="stat-label">' + esc(item[0]) +
+          '</div><div class="stat-value">' + item[1] + "</div></div>"
+        )).join("");
+      }
+
+      function drawSelect() {
+        const options = cases.map((item) => (
+          '<option value="' + item.number + '">第 ' + item.number + " 号 · " +
+          esc(item.case_id) + (item.valid ? "" : " · 不合理") + "</option>"
+        )).join("");
+        $("caseSelect").innerHTML = options;
+      }
+
+      function drawGrid() {
+        $("caseGrid").innerHTML = cases.map((item) => (
+          '<button type="button" class="case-btn ' +
+          (item.valid ? "valid" : "invalid") + '" data-case="' + item.number +
+          '" title="第 ' + item.number + " 号 · " + esc(item.case_id) +
+          (item.valid ? " · 可生成" : " · 不合理：" + esc(item.error_message || "")) +
+          '">' + pad(item.number) + "</button>"
+        )).join("");
+        const invalidNumbers = cases.filter((item) => !item.valid)
+          .map((item) => item.number);
+        $("invalidLine").textContent = invalidNumbers.length
+          ? "不合理个体编号：" + invalidNumbers.join("、")
+          : "全部数据均可生成。";
+      }
+
+      function ensureSelectionStyle(number) {
+        document.querySelectorAll("#caseGrid .case-btn").forEach((button) => {
+          button.classList.toggle("selected", Number(button.dataset.case) === number);
+        });
+      }
+
+      function decodeViewer(b64) {
+        const binary = atob(b64);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) {
+          bytes[index] = binary.charCodeAt(index);
+        }
+        return new TextDecoder("utf-8").decode(bytes);
+      }
+
+      function invalidDocument(item) {
+        return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+          '<style>body{margin:0;padding:70px 30px;background:#f8fafc;color:#172033;' +
+          'font-family:"Segoe UI","Microsoft YaHei",sans-serif;text-align:center}' +
+          'h1{font-size:22px;margin:0 0 10px}.reason{max-width:780px;margin:0 auto;' +
+          'color:#b91c1c;font-size:15px;line-height:1.8}.hint{color:#60708a;' +
+          'font-size:13px;margin-top:18px}</style></head><body>' +
+          '<div style="font-size:12px;color:#60708a;letter-spacing:.1em">不合理个体</div>' +
+          '<h1>第 ' + item.number + " 号 · " + esc(item.case_id) + "</h1>" +
+          '<p class="reason">' + esc(item.error_message || "该布局无法生成顶推阶段") + "</p>" +
+          '<p class="hint">无法生成顶推过程，不进入后续分析。</p>' +
+          "</body></html>";
+      }
+
+      function drawCaseSummary(item) {
+        const status = item.valid
+          ? '<span class="pill valid">可生成</span>'
+          : '<span class="pill invalid">不合理个体</span>';
+        const identity = "第 " + item.number + " 号 · " + esc(item.case_id) +
+          (item.generation === null || item.generation === undefined
+            ? "" : " · 第 " + esc(item.generation) + " 代") +
+          (item.individual_id === null || item.individual_id === undefined
+            ? "" : " · 个体 " + esc(item.individual_id));
+        const subtitle = item.valid
+          ? "事件 " + item.events + " 个 · 阶段 " + item.stages +
+            " 个 · 顶推距离 D = " + fmt(item.push_distance) + " m · 支墩 " +
+            item.support_count + " 根"
+          : "原因：" + esc(item.error_message || "无法生成");
+        $("caseSummary").innerHTML =
+          '<div><div class="case-title">' + identity + " " + status + "</div>" +
+          (item.valid
+            ? '<div class="case-sub">' + subtitle + "</div>"
+            : '<div class="case-reason">' + subtitle + "</div>") +
+          "</div>";
+      }
+
+      function choose(number) {
+        const item = byNumber.get(Number(number));
+        if (!item) return;
+        selectedNumber = item.number;
+        $("caseSelect").value = String(item.number);
+        ensureSelectionStyle(item.number);
+        $("prevCase").disabled = item.number <= 1;
+        $("nextCase").disabled = item.number >= cases.length;
+
+        drawCaseSummary(item);
+        $("viewerTitle").innerHTML = "第 " + item.number + " 号 · " +
+          esc(item.case_id) + (item.valid
+            ? " <small>· 顶推过程</small>" : " <small>· 无法生成</small>");
+        $("viewerBadge").className = "pill " + (item.valid ? "valid" : "invalid");
+        $("viewerBadge").textContent = item.valid ? "可生成" : "不合理";
+        $("caseFrame").title = "第 " + item.number + " 号 · " +
+          item.case_id + " 顶推过程";
+        $("caseFrame").srcdoc = item.valid
+          ? decodeViewer(item.viewer_b64)
+          : invalidDocument(item);
+        try {
+          if (window.history && window.history.replaceState) {
+            window.history.replaceState(null, "", "#case=" + item.number);
+          }
+        } catch (error) {
+          // file:// pages may reject history state changes; selection still works.
+        }
+      }
+
+      function initialSelection() {
+        const match = /case=(\d+)/.exec(window.location.hash || "");
+        if (match && byNumber.has(Number(match[1]))) return byNumber.get(Number(match[1]));
+        const firstValid = cases.find((item) => item.valid);
+        return firstValid || cases[0] || null;
+      }
+
+      function bindEvents() {
+        $("caseSelect").addEventListener("change", (event) => choose(event.target.value));
+        $("caseGrid").addEventListener("click", (event) => {
+          const button = event.target.closest("button[data-case]");
+          if (button) choose(button.dataset.case);
+        });
+        $("prevCase").addEventListener("click", () => choose(selectedNumber - 1));
+        $("nextCase").addEventListener("click", () => choose(selectedNumber + 1));
+      }
+
+      function init() {
+        drawMeta();
+        drawSummary();
+        drawSelect();
+        drawGrid();
+        bindEvents();
+        const selected = initialSelection();
+        if (selected) choose(selected.number);
+      }
+
+      window.addEventListener("DOMContentLoaded", init);
+    })();
+  </script>
+</body>
+</html>

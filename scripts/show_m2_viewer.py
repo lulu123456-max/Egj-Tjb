@@ -43,7 +43,7 @@ def demo_piers() -> tuple[Pier, ...]:
         for y in (-15.8, 15.8):
             piers.append(Pier(x=x, y=y))
     for x in (200, 240):
-        for y in (-14.764, 14.764):
+        for y in (-15.8, 15.8):
             piers.append(Pier(x=x, y=y))
     return tuple(piers)
 
