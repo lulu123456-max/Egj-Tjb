@@ -17,7 +17,7 @@ from ..qt_runtime import configure_qt_environment
 
 configure_qt_environment()
 
-from PyQt5.QtCore import Qt, QRectF, QPointF  # noqa: E402
+from PyQt5.QtCore import Qt, QRectF, QPointF, pyqtSignal  # noqa: E402
 from PyQt5.QtGui import (
     QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap,
 )
@@ -29,11 +29,13 @@ from PyQt5.QtWidgets import (
     QGraphicsEllipseItem, QSpinBox,
 )
 
-from ..contracts.analysis_json import (
+from ..optimization.exchange_bridge import (
     build_analysis_case,
     build_analysis_request,
     export_analysis_request,
+    request_filename,
 )
+from ..monitoring.progress_model import default_exchange_dir
 from ..optimization.config import default_fitness_config
 from ..optimization.ga import GeneticSolver
 from .affine import AffineTransformer
@@ -110,6 +112,9 @@ class GridGraphicsView(QGraphicsView):
 
 class GridTab(QWidget):
     """栅格建模主控件。"""
+
+    # 初始种群导出成功后发出：{task_id, exchange_dir}，主窗口据此切到监控页
+    population_exported = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -806,14 +811,25 @@ class GridTab(QWidget):
         if not path:
             return
 
+        # 任务号唯一化：避免多次生成互相覆盖，监控也能区分不同批次
+        task_id = "TASK-GA-INIT-" + datetime.now().strftime("%Y%m%d-%H%M%S")
         request = solver.export_population(
             generation=0,
-            task_id="TASK-GA-INIT",
+            task_id=task_id,
             project_id="TiedArchBridge_Push_01",
             launch_direction=(1.0, 0.0),
             path=path,
         )
         self.solver = solver
+
+        # 在交换目录留一份规范命名副本，供监控界面扫描与 A 侧回填
+        exchange_dir = default_exchange_dir()
+        try:
+            exchange_dir.mkdir(parents=True, exist_ok=True)
+            export_analysis_request(
+                exchange_dir / request_filename(task_id), request)
+        except Exception as error:
+            self.status("警告：交换目录副本写入失败：{}".format(error))
 
         # 在图上高亮第一个方案，便于用户核对坐标
         self._clear_candidate_items()
@@ -851,9 +867,11 @@ class GridTab(QWidget):
             "初始种群已导出",
             "已生成 {} 个方案，仅含坐标（无钢筋用料编码）：\n{}\n\n"
             "文件为 B → A 的 AnalysisRequest，可发送给 MIDAS 分析；\n"
-            "收到 AnalysisResponse 后按六项力学指标计算适应度。".format(
+            "已切换到「进度监控」页，收到 AnalysisResponse 后将自动显示进度。".format(
                 len(request["cases"]), path),
         )
+        # 通知主窗口切换到监控页并开始轮询该任务
+        self.population_exported.emit(task_id, str(exchange_dir))
 
     # ---------------- 导入 / 导出 ----------------
     def export_grid(self):
