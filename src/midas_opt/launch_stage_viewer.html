@@ -1,0 +1,751 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>M2 顶推阶段规划看板</title>
+  <style>
+    :root {
+      --bg: #f2f5fa;
+      --ink: #172033;
+      --muted: #60708a;
+      --line: #dce4f0;
+      --card: #ffffff;
+      --blue: #2563eb;
+      --blue-soft: #dbeafe;
+      --teal: #0f766e;
+      --amber: #c2760a;
+      --red: #dc2626;
+      --slate: #64748b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+      line-height: 1.55;
+    }
+    .topbar {
+      background: linear-gradient(120deg, #101d34, #1e3a67);
+      color: #fff;
+      padding: 24px 32px;
+      display: flex;
+      justify-content: space-between;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+    .eyebrow {
+      letter-spacing: .14em;
+      font-size: 12px;
+      text-transform: uppercase;
+      color: #9fc3ff;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .topbar h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      font-weight: 700;
+    }
+    .meta-line { color: #c8d8ef; font-size: 13px; }
+    .meta-line b { color: #fff; font-weight: 600; }
+    .header-note {
+      max-width: 310px;
+      border: 1px solid rgba(255,255,255,.22);
+      border-radius: 10px;
+      padding: 10px 13px;
+      color: #bed2f2;
+      font-size: 13px;
+      align-self: flex-end;
+    }
+    main { max-width: 1500px; margin: 0 auto; padding: 24px 28px 50px; }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 15px 17px;
+      box-shadow: 0 1px 2px rgba(20, 40, 75, .04);
+    }
+    .card-label { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+    .card-value { font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
+    .card-sub { color: var(--muted); font-size: 12px; margin-top: 3px; }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 18px 20px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 2px rgba(20, 40, 75, .04);
+    }
+    .panel h2 { font-size: 16px; margin: 0 0 12px; }
+    .panel h3 { font-size: 14px; margin: 16px 0 8px; }
+    .muted { color: var(--muted); }
+    .calc-row {
+      display: grid;
+      grid-template-columns: 80px 1fr;
+      gap: 10px;
+      padding: 7px 0;
+      border-bottom: 1px dashed #e7edf6;
+      font-size: 14px;
+    }
+    .calc-row:last-child { border-bottom: 0; }
+    .calc-row .label { color: var(--muted); }
+    .arrow { color: var(--blue); font-weight: 700; margin: 0 4px; }
+    .formula {
+      font-family: Consolas, "SFMono-Regular", monospace;
+      background: #f5f8fc;
+      border: 1px solid #e4ebf5;
+      border-radius: 7px;
+      padding: 2px 7px;
+      white-space: nowrap;
+    }
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .section-head h2 { margin: 0; }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex: 1;
+      min-width: 280px;
+      justify-content: flex-end;
+    }
+    .controls input[type=range] { flex: 1; min-width: 150px; max-width: 420px; accent-color: var(--blue); }
+    button {
+      border: 1px solid #cbd7e8;
+      background: #fff;
+      color: var(--ink);
+      border-radius: 7px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font: inherit;
+      font-size: 13px;
+    }
+    button:hover { background: #f2f7ff; border-color: #9fbce7; }
+    button:disabled { opacity: .42; cursor: default; background: #fff; }
+    .stage-head {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 16px 0 8px;
+    }
+    .stage-head .stage-title { font-size: 18px; font-weight: 700; }
+    .kind {
+      display: inline-block;
+      border-radius: 999px;
+      padding: 1px 9px;
+      font-size: 12px;
+      background: #eef3fb;
+      color: #425575;
+      margin-right: 4px;
+    }
+    .kind.after_up { background: #dcfce7; color: #166534; }
+    .kind.after_release { background: #ffedd5; color: #9a3412; }
+    .kind.after_mixed { background: #fce7f3; color: #9d174d; }
+    .kind.final { background: #e0e7ff; color: #3730a3; }
+    .diagram-wrap {
+      border: 1px solid var(--line);
+      background: #fbfdff;
+      border-radius: 10px;
+      padding: 6px 4px 2px;
+      overflow-x: auto;
+    }
+    #diagram { display: block; width: 100%; min-width: 880px; height: auto; }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      color: var(--muted);
+      font-size: 12px;
+      margin: 8px 2px 0;
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .legend-dot { width: 11px; height: 11px; border-radius: 50%; display: inline-block; border: 2px solid transparent; }
+    .dot-tie { background: var(--amber); }
+    .dot-guide { background: var(--teal); }
+    .dot-fixed { background: var(--red); }
+    .dot-inactive { background: #fff; border-color: #94a3b8; }
+    .dot-main { background: var(--blue); border-radius: 2px; }
+    .dot-guide-bar { background: #38bdf8; border-radius: 2px; }
+    .stage-detail { margin-top: 14px; }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .stat {
+      border: 1px solid #e1e9f4;
+      background: #f8fbff;
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+    .stat-label { color: var(--muted); font-size: 12px; }
+    .stat-value { font-weight: 650; font-size: 15px; margin-top: 2px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+    .chip {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: #eef3fa;
+      color: #3e5270;
+      font-size: 12px;
+      border: 1px solid #dae5f3;
+    }
+    .chip.tie { background: #fff7e8; border-color: #f3d5a4; color: #8a5100; }
+    .chip.guide { background: #ecfdf9; border-color: #a7eadf; color: #0a665d; }
+    .chip.fixed { background: #fff1f2; border-color: #fecdd3; color: #b42318; font-weight: 700; }
+    .fixed-box {
+      border-left: 4px solid #ef4444;
+      background: #fffafa;
+      padding: 10px 13px;
+      border-radius: 7px;
+      margin-top: 12px;
+    }
+    .fixed-box p { margin: 0 0 5px; }
+    details { margin-top: 8px; }
+    summary { cursor: pointer; color: #31537f; font-size: 13px; }
+    .candidate-list { margin: 7px 0 0; padding-left: 18px; color: #40536f; font-size: 13px; }
+    .candidate-list li { margin: 2px 0; }
+    .candidate-list .chosen { color: #b42318; font-weight: 700; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(300px, .65fr);
+      gap: 16px;
+    }
+    .table-scroll { overflow: auto; max-height: 420px; border: 1px solid #e4ebf5; border-radius: 8px; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    th, td { padding: 7px 9px; border-bottom: 1px solid #eaf0f7; text-align: left; vertical-align: top; }
+    th {
+      position: sticky; top: 0;
+      background: #f4f8fd;
+      color: #425575;
+      z-index: 1;
+      white-space: nowrap;
+      font-weight: 650;
+    }
+    tbody tr:last-child td { border-bottom: 0; }
+    #stageTable tbody tr { cursor: pointer; }
+    #stageTable tbody tr:hover { background: #f6faff; }
+    #stageTable tbody tr.selected { background: #eaf3ff; box-shadow: inset 3px 0 0 var(--blue); }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    td.mono { font-family: Consolas, "SFMono-Regular", monospace; white-space: nowrap; }
+    .sub { color: var(--muted); font-size: 11px; }
+    .event-up { color: #166534; font-weight: 650; }
+    .event-release { color: #9a3412; font-weight: 650; }
+    .footnote { color: var(--muted); font-size: 12px; margin: 10px 2px 0; }
+    .hidden { display: none !important; }
+    @media (max-width: 1050px) {
+      .grid-2 { grid-template-columns: 1fr; }
+      .controls { justify-content: flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <div class="eyebrow">M2 · Geometry-driven launch planning</div>
+      <h1>顶推阶段规划 · 输入 / 输出对照</h1>
+      <div class="meta-line" id="metaLine"></div>
+    </div>
+    <div class="header-note">
+      本看板只展示 M2 的几何计算，不连接 MIDAS。旧施工阶段不参与推演；模型可为单阶段或多阶段。
+    </div>
+  </header>
+
+  <main>
+    <section class="cards" id="summaryCards"></section>
+
+    <section class="panel">
+      <h2>顶推窗口是怎么算出来的</h2>
+      <div id="calculation"></div>
+    </section>
+
+    <section class="panel">
+      <div class="section-head">
+        <h2>阶段与桥体位置</h2>
+        <div class="controls">
+          <button id="prevBtn" type="button">上一个</button>
+          <input id="stageSlider" type="range" min="0" max="1" step="1" value="0" aria-label="选择阶段">
+          <button id="nextBtn" type="button">下一个</button>
+        </div>
+      </div>
+      <div class="stage-head" id="stageHead"></div>
+      <div class="diagram-wrap">
+        <svg id="diagram" viewBox="0 0 1200 320" role="img" aria-label="顶推阶段纵向示意图"></svg>
+      </div>
+      <div class="legend">
+        <span class="legend-item"><span class="legend-dot dot-main"></span>主桥</span>
+        <span class="legend-item"><span class="legend-dot dot-guide-bar"></span>导梁</span>
+        <span class="legend-item"><span class="legend-dot dot-tie"></span>活动系梁支墩</span>
+        <span class="legend-item"><span class="legend-dot dot-guide"></span>活动导梁支墩</span>
+        <span class="legend-item"><span class="legend-dot dot-inactive"></span>非活动支墩</span>
+        <span class="legend-item"><span class="legend-dot dot-fixed"></span>固定支座</span>
+      </div>
+      <p class="footnote">纵轴剖面示意：支墩按“平移后 x”固定，桥体随当前阶段位移 d 沿顶推方向移动。横向支承线及 y 坐标见下方输入表。模型按已拼装完成状态处理，初始状态已包含当时位于导梁/系梁下方的支墩。</p>
+      <div class="stage-detail" id="stageDetail"></div>
+    </section>
+
+    <section class="grid-2">
+      <div class="panel">
+        <h2>输出：阶段表</h2>
+        <div class="table-scroll">
+          <table id="stageTable">
+            <thead>
+              <tr><th>#</th><th>阶段名</th><th>类型</th><th class="num">d (m)</th><th>固定支座</th><th>活动支墩</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>输出：事件表</h2>
+        <div class="table-scroll">
+          <table id="eventTable">
+            <thead>
+              <tr><th>#</th><th class="num">d (m)</th><th>类型</th><th>涉及支墩</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>输入：B 支墩坐标</h2>
+      <div class="table-scroll">
+        <table id="supportTable">
+          <thead>
+            <tr>
+              <th>支墩</th><th>原始 x (m)</th><th>原始 y (m)</th><th>平移后 x (m)</th>
+              <th>类型</th><th class="num">支承线 t (m)</th><th>初始活动</th>
+              <th class="num">d_on (m)</th><th class="num">d_off (m)</th><th>事件</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="footnote">
+        计算规则：上墩距离 = 平移后 x − 导梁线前端 s_max；脱离距离 = 平移后 x − 系梁线后端 s_min。
+        只保留 0 到 D 之间的事件，按事件前后成对生成阶段。
+      </p>
+    </section>
+  </main>
+
+  <script id="m2-data" type="application/json">__M2_VIEWER_DATA__</script>
+  <script>
+    (function () {
+      "use strict";
+      const DATA = JSON.parse(document.getElementById("m2-data").textContent);
+      const $ = (id) => document.getElementById(id);
+      const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[ch]));
+      const fmt = (value, digits = 3) => Number(value).toFixed(digits);
+      const shortNum = (value, digits = 3) => {
+        let text = Number(value).toFixed(digits).replace(/0+$/, "").replace(/\.$/, "");
+        return text === "-0" ? "0" : text;
+      };
+
+      const stageKind = {
+        initial: "初始", before: "事件前", after_up: "上墩后",
+        after_release: "脱离后", after_mixed: "上墩+脱离后", final: "最终"
+      };
+      const supportKind = { tie: "系梁", guide: "导梁" };
+      const eventKind = { up: "上墩", release: "脱离", mixed: "上墩+脱离" };
+      const headSource = { guide_root: "导梁根部", main_front: "主桥前端" };
+
+      const supportsByIndex = new Map(DATA.supports.map((s) => [s.index, s]));
+      const supportById = new Map(DATA.supports.map((s) => [s.id, s]));
+      const eventKindClass = (kind) => kind === "up" ? "event-up" : "event-release";
+
+      function metaLine() {
+        const bits = [];
+        if (DATA.meta.task_id) bits.push("任务 <b>" + esc(DATA.meta.task_id) + "</b>");
+        if (DATA.meta.project_id) bits.push("项目 <b>" + esc(DATA.meta.project_id) + "</b>");
+        if (DATA.meta.case_id) bits.push("方案 <b>" + esc(DATA.meta.case_id) + "</b>");
+        bits.push("模型 <b>" + esc(DATA.meta.model_name) + "</b>");
+        bits.push("旧施工阶段 <b>" + esc(DATA.meta.model_stage_count) + "</b>（不参与）");
+        bits.push("顶推方向 <b>[" + DATA.meta.launch_direction.map((v) => shortNum(v)).join(", ") + "]</b>");
+        $("metaLine").innerHTML = bits.join(" · ");
+      }
+
+      function renderCards() {
+        const s = DATA.summary;
+        const b = DATA.bridge;
+        const n = DATA.normalization;
+        const cards = [
+          ["主桥头 L", fmt(b.head) + " m", "从桥尾 0 到" + (headSource[DATA.meta.head_source] || DATA.meta.head_source)],
+          ["最后一组平移后", fmt(n.normalized_last_support_x) + " m", "原始最后一组 " + fmt(n.last_group_raw_max) + " m"],
+          ["顶推总距离 D", fmt(s.launch_end) + " m", "D = 末组 x − L"],
+          ["事件 / 阶段", s.event_count + " / " + s.stage_count, "每个事件前后各一阶段"],
+          ["支墩 / 组", s.support_count + " / " + n.group_count, "首组平移 " + fmt(n.station_shift) + " m 后落 0"]
+        ];
+        $("summaryCards").innerHTML = cards.map((card) => (
+          '<div class="card"><div class="card-label">' + esc(card[0]) +
+          '</div><div class="card-value">' + esc(card[1]) +
+          '</div><div class="card-sub">' + esc(card[2]) + "</div></div>"
+        )).join("");
+      }
+
+      function renderCalculation() {
+        const n = DATA.normalization;
+        const b = DATA.bridge;
+        const s = DATA.summary;
+        const source = headSource[DATA.meta.head_source] || DATA.meta.head_source;
+        const rows = [
+          ["坐标约定", "B 原点 = 初始桥尾横向中点；x 沿顶推方向，y 横桥向。A 将全部支墩 x 减去首组 x，使首组落在桥尾。"],
+          ["第一组", "原始 x 最小 " + fmt(n.first_group_raw_min) + " m；全部 x 减去 " +
+            fmt(n.station_shift) + " m <span class='arrow'>→</span> 平移后第一组 x = " +
+            fmt(n.first_group_normalized_min) + " m"],
+          ["主桥头", "L = " + fmt(b.head) + " m（" + esc(source) + "；导梁前端到桥尾 " +
+            fmt(b.guide_front) + " m）"],
+          ["最后一组", "原始 x 最大 " + fmt(n.last_group_raw_max) + " m；平移后 x = " +
+            fmt(n.normalized_last_support_x) + " m"],
+          ["顶推距离", "<span class='formula'>D = " + fmt(n.normalized_last_support_x) +
+            " − " + fmt(b.head) + " = " + fmt(s.launch_end) + " m</span>"],
+          ["固定支座", "每个阶段从活动系梁支墩中选离主桥中点 L/2 = " + fmt(b.head / 2) +
+            " m 最近的一个；同桩号并列时取横向负侧"],
+          ["兼容性", "输入模型有 " + esc(DATA.meta.model_stage_count) +
+            " 个旧施工阶段；M2 不读取它们，单阶段和多阶段按同一套几何规则生成"]
+        ];
+        $("calculation").innerHTML = rows.map((row) => (
+          '<div class="calc-row"><div class="label">' + esc(row[0]) +
+          "</div><div>" + row[1] + "</div></div>"
+        )).join("");
+      }
+
+      function eventText(event) {
+        if (!event) return '<span class="muted">—</span>';
+        const cls = eventKindClass(event.kind);
+        return '<span class="' + cls + '">' + esc(eventKind[event.kind] || event.kind) +
+          " @ " + fmt(event.distance) + " m</span>";
+      }
+
+      function renderSupportTable() {
+        const rows = DATA.supports.map((s) => {
+          const lineTitle = "线 s=[" + fmt(s.line_s_min) + ", " + fmt(s.line_s_max) + "]";
+          const kind = "chip " + (s.kind === "tie" ? "tie" : "guide");
+          return "<tr>" +
+            "<td><b>" + esc(s.id) + "</b></td>" +
+            "<td class='num mono'>" + fmt(s.raw_x) + "</td>" +
+            "<td class='num mono'>" + fmt(s.raw_y) + "</td>" +
+            "<td class='num mono'>" + fmt(s.x) + "</td>" +
+            "<td><span class='" + kind + "'>" + esc(supportKind[s.kind] || s.kind) +
+              "</span><div class='sub' title='" + esc(lineTitle) + "'>" +
+              esc(lineTitle) + "</div></td>" +
+            "<td class='num mono'>" + fmt(s.line_t) + "</td>" +
+            "<td>" + (s.initially_active ? "是" : "否") + "</td>" +
+            "<td class='num mono'>" + fmt(s.d_on) + "</td>" +
+            "<td class='num mono'>" + fmt(s.d_off) + "</td>" +
+            "<td>" + eventText(s.event) + "</td>" +
+            "</tr>";
+        }).join("");
+        $("supportTable").querySelector("tbody").innerHTML = rows;
+      }
+
+      function renderEventTable() {
+        const rows = DATA.events.map((event, index) => (
+          "<tr><td>" + (index + 1) + "</td>" +
+          "<td class='num mono'>" + fmt(event.distance) + "</td>" +
+          "<td class='" + eventKindClass(event.kind) + "'>" +
+            esc(eventKind[event.kind] || event.kind) + "</td>" +
+          "<td>" + event.support_ids.map((id) => (
+            "<span class='chip " + (supportById.get(id).kind === "tie" ? "tie" : "guide") +
+            "'>" + esc(id) + "</span>"
+          )).join(" ") + "</td></tr>"
+        )).join("");
+        $("eventTable").querySelector("tbody").innerHTML =
+          rows || '<tr><td colspan="4" class="muted">没有事件</td></tr>';
+      }
+
+      function renderStageTable() {
+        const rows = DATA.stages.map((stage, index) => {
+          const chips = stage.active_support_ids.map((id) => {
+            const support = supportById.get(id);
+            return "<span class='chip " + (support.kind === "tie" ? "tie" : "guide") +
+              "'>" + esc(id) + "</span>";
+          }).join("");
+          const fixed = stage.fixed_support_id
+            ? "<span class='chip fixed'>" + esc(stage.fixed_support_id) + "</span>"
+            : '<span class="muted">—</span>';
+          return "<tr data-stage-index='" + index + "'>" +
+            "<td>" + stage.index + "</td>" +
+            "<td>" + esc(stage.name) + "</td>" +
+            "<td><span class='kind " + esc(stage.kind) + "'>" +
+              esc(stageKind[stage.kind] || stage.kind) + "</span></td>" +
+            "<td class='num mono'>" + fmt(stage.d) + "</td>" +
+            "<td>" + fixed + "</td><td><div class='chips'>" + chips + "</div></td></tr>";
+        }).join("");
+        $("stageTable").querySelector("tbody").innerHTML = rows;
+        $("stageTable").querySelectorAll("tbody tr").forEach((row) => {
+          row.addEventListener("click", () => selectStage(Number(row.dataset.stageIndex)));
+        });
+      }
+
+      function supportLabel(support) {
+        return support.id + "（" + supportKind[support.kind] + "，y=" +
+          shortNum(support.raw_y, 3) + "）";
+      }
+
+      function selectStage(index) {
+        const next = Math.max(0, Math.min(DATA.stages.length - 1, Number(index)));
+        window.__currentStage = next;
+        $("stageSlider").value = String(next);
+        renderSelectedStage();
+      }
+
+      function renderSelectedStage() {
+        const index = window.__currentStage || 0;
+        const stage = DATA.stages[index];
+        const bridge = DATA.bridge;
+        const summary = DATA.summary;
+        const midpoint = bridge.head / 2;
+        const event = stage.event_group_index === null
+          ? null : DATA.events[stage.event_group_index];
+
+        $("stageHead").innerHTML =
+          "<span class='stage-title'>第 " + stage.index + " / " + DATA.stages.length +
+          " 阶段 · " + esc(stage.name) + "</span>" +
+          "<span class='kind " + esc(stage.kind) + "'>" +
+          esc(stageKind[stage.kind] || stage.kind) + "</span>" +
+          "<span class='muted'>d = " + fmt(stage.d) + " m</span>";
+
+        const activeChips = stage.active_support_ids.map((id) => {
+          const support = supportById.get(id);
+          return "<span class='chip " + (support.kind === "tie" ? "tie" : "guide") +
+            "'>" + esc(id) + "</span>";
+        }).join("");
+        const activeTies = stage.active_supports
+          .map((supportIndex) => supportsByIndex.get(supportIndex))
+          .filter((support) => support && support.kind === "tie")
+          .sort((a, b) =>
+            Math.abs((a.x - stage.d) - midpoint) - Math.abs((b.x - stage.d) - midpoint) ||
+            a.line_t - b.line_t || a.index - b.index);
+        const fixed = stage.fixed_support === null
+          ? null : supportsByIndex.get(stage.fixed_support);
+        const candidateRows = activeTies.map((support) => {
+          const distance = Math.abs((support.x - stage.d) - midpoint);
+          const chosen = stage.fixed_support === support.index;
+          return "<li class='" + (chosen ? "chosen" : "") + "'>" +
+            esc(supportLabel(support)) + " · 距中点 " + fmt(distance) +
+            " m" + (chosen ? " ← 选中" : "") + "</li>";
+        }).join("");
+        const eventHtml = event
+          ? "<p><span class='muted'>本阶段事件：</span>" +
+            "<span class='" + eventKindClass(event.kind) + "'>" +
+            esc(eventKind[event.kind] || event.kind) + " @ " + fmt(event.distance) +
+            " m</span>；涉及 " + event.support_ids.map((id) => (
+              "<span class='chip'>" + esc(id) + "</span>"
+            )).join(" ") + "</p>"
+          : "";
+        $("stageDetail").innerHTML =
+          "<div class='stats'>" +
+            "<div class='stat'><div class='stat-label'>当前位移 d</div><div class='stat-value'>" +
+              fmt(stage.d) + " m</div></div>" +
+            "<div class='stat'><div class='stat-label'>桥尾 / 主桥头 / 导梁前端</div><div class='stat-value'>" +
+              fmt(stage.d) + " / " + fmt(stage.d + bridge.head) + " / " +
+              fmt(stage.d + bridge.guide_front) + " m</div></div>" +
+            "<div class='stat'><div class='stat-label'>活动支墩</div><div class='stat-value'>" +
+              stage.active_support_ids.length + " 个</div></div>" +
+            "<div class='stat'><div class='stat-label'>固定支座</div><div class='stat-value'>" +
+              (fixed ? esc(fixed.id) : "—") + "</div></div>" +
+          "</div>" +
+          "<h3>活动支墩</h3><div class='chips'>" + (activeChips || '<span class="muted">无</span>') + "</div>" +
+          "<div class='fixed-box'>" +
+            "<p><b>固定支座：</b>" +
+              (fixed ? esc(supportLabel(fixed)) + "；平移后 x = " + fmt(fixed.x) +
+                " m；距当前主桥中点 " +
+                fmt(Math.abs((fixed.x - stage.d) - midpoint)) + " m" : "无") + "</p>" +
+            "<p class='muted'>固定支座按“活动系梁支墩中离主桥中点最近”选择；同桩号并列时取横向负侧。其余支墩纵向滑动。</p>" +
+            "<details><summary>查看本阶段 " + activeTies.length + " 个活动系梁支墩的候选距离</summary>" +
+              "<ul class='candidate-list'>" + (candidateRows || "<li>无</li>") + "</ul>" +
+            "</details>" +
+            eventHtml +
+          "</div>";
+
+        $("stageTable").querySelectorAll("tbody tr").forEach((row) => {
+          row.classList.toggle("selected", Number(row.dataset.stageIndex) === index);
+        });
+        $("prevBtn").disabled = index === 0;
+        $("nextBtn").disabled = index === DATA.stages.length - 1;
+        renderDiagram(index);
+      }
+
+      function svgText(x, y, text, options) {
+        const o = options || {};
+        return "<text x='" + x + "' y='" + y + "' fill='" + (o.fill || "#425575") +
+          "' font-size='" + (o.size || 12) + "' text-anchor='" + (o.anchor || "middle") +
+          "' font-family='Segoe UI, Microsoft YaHei, sans-serif'>" + esc(text) + "</text>";
+      }
+
+      function niceStep(range) {
+        if (!(range > 0)) return 10;
+        const raw = range / 8;
+        const power = Math.pow(10, Math.floor(Math.log10(raw)));
+        const n = raw / power;
+        const step = n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10;
+        return step * power;
+      }
+
+      function renderDiagram(index) {
+        const stage = DATA.stages[index];
+        const bridge = DATA.bridge;
+        const normalization = DATA.normalization;
+        const W = 1200, H = 320;
+        const left = 48, right = 30;
+        const maxValue = Math.max(
+          bridge.guide_front + DATA.summary.launch_end,
+          ...DATA.supports.map((support) => support.x),
+          bridge.head, 1
+        );
+        const xmax = maxValue * 1.06 + 5;
+        const plotWidth = W - left - right;
+        const sx = (x) => left + (x / xmax) * plotWidth;
+        const parts = [];
+        const axisY = 258;
+        const bridgeTop = 70;
+        const bridgeBottom = 118;
+        const supportY = 185;
+
+        parts.push("<rect x='0' y='0' width='" + W + "' height='" + H + "' fill='#fbfdff'/>");
+        parts.push("<line x1='" + left + "' y1='" + axisY + "' x2='" + (W - right) +
+          "' y2='" + axisY + "' stroke='#b9c7da' stroke-width='1'/>");
+
+        const step = niceStep(xmax);
+        for (let x = 0; x <= xmax + 1e-9; x += step) {
+          const px = sx(x);
+          parts.push("<line x1='" + px + "' y1='" + axisY + "' x2='" + px +
+            "' y2='" + (axisY + 6) + "' stroke='#90a3bd'/>");
+          parts.push(svgText(px, axisY + 23, shortNum(x, 1), { size: 11 }));
+        }
+        parts.push(svgText(W - right, H - 12, "沿顶推方向，平移后里程 (m)",
+          { size: 11, anchor: "end" }));
+
+        const firstX = sx(normalization.first_group_normalized_min);
+        const lastX = sx(normalization.normalized_last_support_x);
+        parts.push("<line x1='" + firstX + "' y1='48' x2='" + firstX +
+          "' y2='" + axisY + "' stroke='#94a3b8' stroke-dasharray='4 5'/>");
+        parts.push(svgText(firstX, 40, "第一组", { size: 11, fill: "#64748b" }));
+        parts.push("<line x1='" + lastX + "' y1='48' x2='" + lastX +
+          "' y2='" + axisY + "' stroke='#94a3b8' stroke-dasharray='4 5'/>");
+        parts.push(svgText(lastX, 40, "最后一组", { size: 11, fill: "#64748b" }));
+
+        const mainLeft = sx(stage.d);
+        const mainRight = sx(stage.d + bridge.head);
+        const guideRight = sx(stage.d + bridge.guide_front);
+        parts.push("<rect x='" + mainLeft + "' y='" + bridgeTop + "' width='" +
+          Math.max(2, mainRight - mainLeft) + "' height='" + (bridgeBottom - bridgeTop) +
+          "' rx='4' fill='#2563eb' fill-opacity='.9'/>");
+        parts.push("<rect x='" + mainRight + "' y='" + (bridgeTop + 7) + "' width='" +
+          Math.max(2, guideRight - mainRight) + "' height='" + (bridgeBottom - bridgeTop - 14) +
+          "' rx='3' fill='#38bdf8' fill-opacity='.9'/>");
+        if (mainRight - mainLeft > 58) {
+          parts.push(svgText((mainLeft + mainRight) / 2, (bridgeTop + bridgeBottom) / 2 + 4,
+            "主桥", { size: 13, fill: "#ffffff" }));
+        }
+        if (guideRight - mainRight > 48) {
+          parts.push(svgText((mainRight + guideRight) / 2, (bridgeTop + bridgeBottom) / 2 + 4,
+            "导梁", { size: 12, fill: "#083344" }));
+        }
+        parts.push(svgText(mainLeft, bridgeTop - 10, "桥尾 " + shortNum(stage.d, 2),
+          { anchor: "start", size: 11, fill: "#1d4ed8" }));
+        parts.push(svgText(mainRight, bridgeTop - 10, "主桥头 " + shortNum(stage.d + bridge.head, 2),
+          { anchor: "middle", size: 11, fill: "#1d4ed8" }));
+        parts.push(svgText(guideRight, bridgeTop - 10, "导梁前端 " + shortNum(stage.d + bridge.guide_front, 2),
+          { anchor: "end", size: 11, fill: "#0369a1" }));
+
+        const midPx = sx(stage.d + bridge.head / 2);
+        parts.push("<line x1='" + midPx + "' y1='" + (bridgeTop - 4) + "' x2='" + midPx +
+          "' y2='" + (bridgeBottom + 30) + "' stroke='#a855f7' stroke-dasharray='3 4'/>");
+        parts.push("<polygon points='" + midPx + "," + (bridgeBottom + 31) + " " +
+          (midPx - 5) + "," + (bridgeBottom + 40) + " " + (midPx + 5) + "," +
+          (bridgeBottom + 40) + "' fill='#a855f7'/>");
+        parts.push(svgText(midPx, bridgeBottom + 55, "主桥中点 L/2", { size: 11, fill: "#7e22ce" }));
+
+        const xGroups = new Map();
+        for (const support of DATA.supports) {
+          const key = support.x.toFixed(3);
+          if (!xGroups.has(key)) xGroups.set(key, []);
+          xGroups.get(key).push(support);
+        }
+        const offsets = new Map();
+        for (const group of xGroups.values()) {
+          group.sort((a, b) => a.index - b.index);
+          group.forEach((support, position) => {
+            offsets.set(support.index,
+              group.length > 1 ? (position - (group.length - 1) / 2) * 11 : 0);
+          });
+        }
+
+        const activeSet = new Set(stage.active_supports);
+        for (const support of DATA.supports) {
+          const active = activeSet.has(support.index);
+          const fixed = stage.fixed_support === support.index;
+          if (!active) continue;
+          const px = sx(support.x) + offsets.get(support.index);
+          const color = support.kind === "tie" ? "#c2760a" : "#0f766e";
+          parts.push("<line x1='" + px + "' y1='" + (bridgeBottom + 4) + "' x2='" + px +
+            "' y2='" + (supportY - 7) + "' stroke='" + color + "' stroke-opacity='.42' stroke-dasharray='2 4'/>");
+        }
+        for (const support of DATA.supports) {
+          const active = activeSet.has(support.index);
+          const fixed = stage.fixed_support === support.index;
+          const px = sx(support.x) + offsets.get(support.index);
+          const color = support.kind === "tie" ? "#c2760a" : "#0f766e";
+          const fill = active ? color : "#ffffff";
+          const stroke = fixed ? "#dc2626" : (active ? color : "#94a3b8");
+          const radius = fixed ? 7 : (active ? 6 : 4.5);
+          const tip = support.id + " · " + supportKind[support.kind] + " · 原始 x=" +
+            fmt(support.raw_x) + ", y=" + fmt(support.raw_y) + " · 平移后 x=" +
+            fmt(support.x) + " · " + (active ? "活动" : "非活动") + (fixed ? " · 固定" : "");
+          parts.push("<g><title>" + esc(tip) + "</title><circle cx='" + px + "' cy='" +
+            supportY + "' r='" + radius + "' fill='" + fill + "' stroke='" + stroke +
+            "' stroke-width='" + (fixed ? 3 : 1.5) + "'/></g>");
+          if (active || fixed) {
+            parts.push(svgText(px, supportY + 22, support.id,
+              { size: 10, fill: fixed ? "#b42318" : "#4b5f7f" }));
+          }
+          if (fixed) {
+            parts.push(svgText(px, supportY - 15, "固定", { size: 10, fill: "#b42318" }));
+          }
+        }
+
+        parts.push(svgText(left, 21,
+          "当前阶段 " + stage.index + " / " + DATA.stages.length + " · " + stage.name +
+          "（d = " + fmt(stage.d) + " m）", { anchor: "start", size: 13, fill: "#172033" }));
+        $("diagram").innerHTML = parts.join("");
+      }
+
+      window.addEventListener("DOMContentLoaded", function () {
+        metaLine();
+        renderCards();
+        renderCalculation();
+        renderSupportTable();
+        renderEventTable();
+        renderStageTable();
+        $("stageSlider").max = String(Math.max(0, DATA.stages.length - 1));
+        $("stageSlider").addEventListener("input", (event) => {
+          selectStage(Number(event.target.value));
+        });
+        $("prevBtn").addEventListener("click", () => selectStage((window.__currentStage || 0) - 1));
+        $("nextBtn").addEventListener("click", () => selectStage((window.__currentStage || 0) + 1));
+        selectStage(0);
+      });
+    })();
+  </script>
+</body>
+</html>
