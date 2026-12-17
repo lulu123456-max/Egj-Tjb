@@ -24,6 +24,8 @@
 | `src/midas_opt/launch_stage_plan.py` | M2 几何驱动阶段规划：平移、顶推窗口、事件、阶段表和固定支座 |
 | `src/midas_opt/launch_stage_viewer.py` / `launch_stage_viewer.html` | M2 本地网页看板的数据与模板 |
 | `src/midas_opt/launch_population_viewer.py` / `launch_population_viewer.html` | 初始种群批量看板：50 条方案逐条生成/标记不合理，并在同一页面切换查看 |
+| `src/midas_opt/mapi_model.py` | MAPI DB 读写与 API 模型快照（节点/单元/组/约束/阶段/梁荷载） |
+| `src/midas_opt/launch_mapi_rebuild.py` | M3 API 模型重建：拼装/拆导梁阶段、临时支墩、插点拆梁、阶段写回 |
 | `src/midas_opt/fea.py` | 评价编排：求解、导表、聚合成六项应力指标、缓存 |
 | `src/midas_opt/exchange.py` | JSON 收发层：`AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写 |
 | `src/CoordinateGeneration/` | 坐标生成子系统（合作开发版），包含以下模块 |
@@ -41,6 +43,7 @@
 | `scripts/show_m2_population_viewer.py` | 批量模拟 AnalysisRequest 中的全部方案，生成可切换编号的种群看板 |
 | `scripts/check_launch_geometry.py` | M1 自检：模型读取、支承线和支墩落点 |
 | `scripts/check_launch_stage_plan.py` | M2 自检：演示布局的阶段、事件和固定支座 |
+| `scripts/check_launch_mapi_rebuild.py` | M3 自检/执行：通过 MIDAS API 重建模型（默认只读预检） |
 | `docs/MIDAS_JSON_API_Spec_v1.0.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
 | `docs/拱桥顶推模型规范_v1.0.md` | 自动重构引擎所需模型组名、坐标、事件和固定支座规则 |
 | `docs/技术路线.md` | 六阶段实施路线 |
@@ -68,6 +71,23 @@ M1/M2 自检：
 python scripts/check_launch_geometry.py
 python scripts/check_launch_stage_plan.py
 ```
+
+M3 通过 MIDAS API 自检（需先在 MIDAS 里打开一个模型文件，切到基础/Base Stage，再点 Apps > Connect；默认只读预检，加 `--apply` 才写模型）：
+
+```bash
+python scripts/check_launch_mapi_rebuild.py --model models/tjb_simplify/TJB_S35_beams.mcb --demo
+python scripts/check_launch_mapi_rebuild.py --model models/tjb_simplify/TJB_S35_beams.mcb --demo --apply --output runs/launch_api/demo.mcb
+```
+
+`--apply --output` 保存后会重新打开生成的 `.mcb`，核对阶段和边界组能读回。注意 MAPI 的节点/单元查询会按当前显示施工阶段过滤（显示拆导梁阶段时看不到导梁），所以不能用它判断文件是否完整；M3 已在读取基础模型时检查结构组引用是否齐全。
+
+换桥或换墩位时，用 B 的请求文件并指定方案（不再用演示墩位）：
+
+```bash
+python scripts/check_launch_mapi_rebuild.py --model path/to/other_bridge.mcb --request runs/exchange/AnalysisRequest_xxx.json --case-id G0012_I003 --apply --output runs/launch_api/other_bridge_G0012_I003.mcb
+```
+
+脚本不会默认使用演示墩位；`--request` 和 `--demo` 必须明确选一个。当前 M3 每个方案单独跑一次，批量求解是后续 M4。
 
 M2 演示看板（不连 MIDAS，默认打开浏览器）：
 
@@ -114,7 +134,7 @@ python scripts/run_grid_tool.py
 `models/tjb/` 是团队唯一基准模型，**保持只读**：
 
 - `TJB.mcb` 是权威源，只能由 MIDAS Civil 打开或 Civil API 驱动；
-- `TJB.mct` 是它的文本导出，脚本读写以它为准；
+- `TJB.mct` 是它的文本导出，供 M1/M2 离线几何与阶段规则读取；M3 模型重建只用 MAPI 操作 `.mcb`，不生成 MCT；
 - 修改模型只改 `.mcb`，改完重新导出 `.mct`，随同一个提交；
 - 方案变体不放进 `models/`，由脚本生成到 `runs/`。
 
@@ -125,7 +145,7 @@ python scripts/run_grid_tool.py
 - 对外接口以 `docs/MIDAS_JSON_API_Spec_v1.0.md` 为准：B→A 发 `AnalysisRequest`，A→B 回 `AnalysisResponse`，只传六项应力指标（导梁、主拱、系梁的组合/剪应力，MPa，全过程最大绝对值），按 `case_id` 匹配，不含经济指标。
 - 旧原型 `src/midas_opt/optimizer.py` 里的 8 项指标仍由随机函数生成（尚未接入 MIDAS），仅作历史参考；新链路 `src/midas_opt/fea.py` 已按六项应力口径取数。
 - 场地栅格建模工具（`src/CoordinateGeneration/`，PR #5 合入）与 A 侧评价链路并存；依赖 PyQt5。
-- 自动重建引擎按模块推进：M1（模型规范、MCT 只读解析、支承梁几何）和 M2（几何驱动顶推阶段规划及本地看板）已加入；阶段规划不读取旧模型顶推阶段，将纵向支承线合并为一条统一支承线、不区分系梁/导梁支墩，不生成初始状态阶段；导梁只取最外侧一对支承线，B 输入的系梁 y 在导梁段会自动映射为导梁外侧 y，主桥压上后切回系梁 y；`SupportYResolver` 预留了后续从 MIDAS 模型读取支承 y 的接口；兼容单阶段和多阶段输入模型。另提供批量种群看板，可逐号查看各方案的顶推过程并将无法生成的个体标记为不合理。插点重建、MAPI 批量评价与历史接口在后续模块补入。
+- 自动重建引擎按模块推进：M1（模型规范、MCT 只读解析、支承梁几何）、M2（几何驱动顶推阶段规划及本地看板）和 M3（通过 MIDAS API 重建模型）已加入。M2 阶段规划不读取旧模型顶推阶段、不区分系梁/导梁支墩、不生成初始阶段；M3 在 M2 阶段表前后补上 `拼主拱`、`拼导梁`、`拆导梁`（基础模型原阶段名 `拆除导梁`）阶段，阶段总数为 M2 实际阶段数 + 3，不写死数字。拼装阶段的临时支墩也按本次 B 坐标重算：拼主拱不含导梁支墩，拼导梁开始含导梁外侧 y 支墩。所有临时支墩边界组按阶段重建，非临时边界组（控制弹性/刚性连接、永久支座等）保留；节点/单元、支座约束和阶段均通过 MAPI 写入，输出模型也是通过 API 另存的 `.mcb`，不产出 MCT。批量种群看板仍可逐号查看各方案的顶推过程。MAPI 批量应力评价和历史接口在后续模块补入。
 - 钢材型号的选择在现有实现下会被造价项主导（Q345 单价更高，而强度优势未进入真实响应），实际会收敛到 Q235。
 - 无随机种子、无结果落盘、交互式输入，尚不支持批量运行。
 

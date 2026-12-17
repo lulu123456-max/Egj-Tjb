@@ -52,7 +52,7 @@ class MapiError(RuntimeError):
 
 
 class ClientAbsent(MapiError):
-    """云端没有连上的客户端：NX 没开，或没点 Apps > Connect，或 Key 不匹配。"""
+    """云端没有连上的客户端：没开模型、没点 Connect，或 Key 不匹配。"""
 
 
 class Transport(Protocol):
@@ -107,8 +107,8 @@ class MapiClient:
                 return payload
             if self._is_client_absent(status, payload):
                 raise ClientAbsent(
-                    "云端没有连上的 MIDAS 客户端：请打开 Civil NX 并在 Apps > Connect 里连接，"
-                    "确认 Key 与连接账号一致。",
+                    "云端没有连上的 MIDAS 客户端：请先打开一个模型文件（不能停在 MIDAS 开始页），"
+                    "再在 Apps > Connect 里连接，并确认 Key 与连接账号一致。",
                     status=status,
                 )
             if status >= 500 or status == 429:
