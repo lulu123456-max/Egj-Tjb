@@ -29,7 +29,7 @@ from PyQt5.QtWidgets import (
     QGraphicsEllipseItem, QSpinBox,
 )
 
-from ..contracts.analysis_json import (
+from ..optimization.exchange_bridge import (
     build_analysis_case,
     build_analysis_request,
     export_analysis_request,

@@ -45,14 +45,11 @@ import random
 from .config import default_fitness_config
 from .fitness import calculate_fitness
 
-# MIDAS JSON 契约（与 grid_widget 的导出保持一致）
+# MIDAS JSON 契约：统一走 exchange_bridge（底层复用 midas_opt.exchange 完整实现）
 try:
-    from ..contracts.analysis_json import (
-        build_analysis_request,
-        results_by_case_id,
-    )
+    from .exchange_bridge import build_analysis_request, results_by_case_id
 except ImportError:  # 允许单独以脚本方式导入本模块
-    from src.CoordinateGeneration.contracts.analysis_json import (
+    from src.CoordinateGeneration.optimization.exchange_bridge import (
         build_analysis_request,
         results_by_case_id,
     )

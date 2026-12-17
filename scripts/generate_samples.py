@@ -9,7 +9,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from src.CoordinateGeneration.contracts.analysis_json import (  # noqa: E402
+from src.CoordinateGeneration.optimization.exchange_bridge import (  # noqa: E402
     SCHEMA_VERSION,
     build_analysis_case,
     build_analysis_request,
