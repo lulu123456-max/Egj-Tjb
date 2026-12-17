@@ -9,6 +9,8 @@
 坐标由一组参数唯一确定，便于在保证约束的前提下做遗传操作：
 - ``xs``：沿顶推方向等间距的 x 坐标序列（长度 n_x）；
 - ``a``：横向幅值，两排临时墩的 y 恒为 ``-a`` 与 ``+a``（关于 y=0 对称）。
+  传入 ``ga['y_amp']`` 时 a 固定为该输入值（默认界面 15.8），与
+  ``GridModel.combination_candidate_points`` 的生成规则一致。
 
 因此一个个体共 ``2 * n_x`` 个墩：``[(x, -a), (x, a) for x in xs]``，
 与 ``GridModel.combination_candidate_points`` 的生成规则完全一致。
@@ -205,9 +207,12 @@ class GeneticSolver:
     - ``pop_size`` 种群规模；``max_gen`` 最大代数；``elite`` 精英数；
     - ``pc`` 交叉概率；``pm`` 变异概率（每类变异独立以此概率触发）；
     - ``n_min`` / ``n_max`` x 方向列数上下限；
-    - ``sigma_y`` y 变异步长（m）；``sigma_x`` x 变异步长（m）；
-    - ``seed`` 随机种子；``min_spacing`` 最小墩间距（m）。
-    """
+- ``sigma_y`` y 变异步长（m）；``sigma_x`` x 变异步长（m）；
+- ``seed`` 随机种子；``min_spacing`` 最小墩间距（m）；
+- ``y_amp`` 固定的横向幅值（m）。传入后初始种群、修复、交叉、变异
+  全程保持 y = ±y_amp（与 GridModel.combination_candidate_points 一致）；
+  不传时保持原行为：在场地允许范围内随机采样并变异 a。
+"""
 
     def __init__(self, grid, ga=None, fitness_config=None):
         self.grid = grid
@@ -244,6 +249,17 @@ class GeneticSolver:
                 "场地未横跨 y=0 或横向过窄，无法生成关于 y=0 对称的双排支墩："
                 "可用幅值上限 {:.3f} < 下限 {:.3f}".format(self.a_max, self.a_min))
 
+        # 固定 Y 幅值：与“生成候选点位”共用同一输入框的值
+        y_amp = self.ga.get("y_amp", None)
+        self.fixed_yamp = y_amp is not None
+        self.y_amp = abs(float(y_amp)) if self.fixed_yamp else None
+        if self.fixed_yamp:
+            if self.y_amp < self.a_min - EPS or self.y_amp > self.a_max + EPS:
+                raise ValueError(
+                    "输入支墩 Y 幅值 {:.2f} m 超出场地允许范围 "
+                    "[{:.2f}, {:.2f}] m，请调整输入值或框选区域".format(
+                        self.y_amp, self.a_min, self.a_max))
+
         # 可行的列数（保证 (n-1)*min_spacing 放得下）
         self._feasible_n = [
             n for n in range(self.n_min, self.n_max + 1)
@@ -272,7 +288,8 @@ class GeneticSolver:
         return [x_start + k * step for k in range(n)]
 
     def _raw_individual(self):
-        a = self.rng.uniform(self.a_min, self.a_max)
+        a = (self.y_amp if self.fixed_yamp
+             else self.rng.uniform(self.a_min, self.a_max))
         return Individual(self._sample_xs(), a)
 
     def _no_forbidden(self, genes):
@@ -281,7 +298,7 @@ class GeneticSolver:
     def _repair(self, ind, max_try=200):
         """把个体修复到满足全部硬约束：先钳位参数，再处理禁区冲突。"""
         # 1) 参数钳位：保证 a、x 起点/终点、间距都在合法域内
-        a = min(max(ind.a, self.a_min), self.a_max)
+        a = self.y_amp if self.fixed_yamp else min(max(ind.a, self.a_min), self.a_max)
         xs = list(ind.xs)
         n = len(xs)
         if n not in self._feasible_n:
@@ -299,11 +316,13 @@ class GeneticSolver:
         ind._set_xs(xs)
         ind._set_a(a)
 
-        # 2) 禁区冲突：优先调整纵向幅值 a（保持 x 列不动），必要时重采样 x
+        # 2) 禁区冲突：a 固定时只重采样 x；否则仍交替调整 a / x
         for attempt in range(max_try):
             if self._no_forbidden(ind.genes):
                 return True
-            if attempt % 2 == 0:
+            if self.fixed_yamp:
+                ind._set_xs(self._sample_xs(n))
+            elif attempt % 2 == 0:
                 ind._set_a(self.rng.uniform(self.a_min, self.a_max))
             else:
                 ind._set_xs(self._sample_xs(n))
@@ -440,20 +459,25 @@ class GeneticSolver:
         c1 = Individual(p1.xs, p1.a)
         c2 = Individual(p2.xs, p2.a)
         if self.rng.random() <= self.pc:
-            # 交换幅值（两排间距改变，x 列保持各自父本）
-            if self.rng.random() < 0.5:
+            # a 固定时只交换 x，避免改变 y 幅值
+            if self.fixed_yamp:
+                c1._set_xs(p2.xs)
+                c2._set_xs(p1.xs)
+            elif self.rng.random() < 0.5:
+                # 交换幅值（两排间距改变，x 列保持各自父本）
                 c1._set_a(p2.a)
                 c2._set_a(p1.a)
-            # 交换 x 序列（x 点位置改变，幅值保持各自父本）
             else:
+                # 交换 x 序列（x 点位置改变，幅值保持各自父本）
                 c1._set_xs(p2.xs)
                 c2._set_xs(p1.xs)
         return c1, c2
 
     def _mutate(self, ind):
         """按约定变异：y 只改 |a| 再取 ±a；x 改起点/终点/间距并保持等间距。"""
-        # y 变异：在取值范围内改变绝对值
-        if self.rng.random() <= self.pm and self.a_max > self.a_min:
+        # y 变异：a 固定时跳过；否则在取值范围内改变绝对值
+        if (not self.fixed_yamp and self.rng.random() <= self.pm
+                and self.a_max > self.a_min):
             a_new = ind.a + self.rng.gauss(0.0, self.sigma_y)
             a_new = min(max(a_new, self.a_min), self.a_max)
             ind._set_a(a_new)
