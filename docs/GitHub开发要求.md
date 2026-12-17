@@ -28,5 +28,4 @@
 ## 三、内容管理
 
 1. **自检脚本**：每个功能尽量配备相应的自检脚本，放在 `scripts/check_xxx.py`。
-2. **自检标准**：自检与测试使用 `unittest`（`python -m unittest discover -s tests`）；涉及 GUI 的测试设置 `QT_QPA_PLATFORM=offscreen`，避免无界面环境报错。自检脚本与测试结果须在 PR 中写明。
-3. **产物不入库**：`runs/`、`exports/`、`*.out`、`*.bak`、`*.CA1` 等运行产物和缓存统一写入 `.gitignore`，不执行 `git add`。
+2. **产物不入库**：`runs/`、`exports/`、`*.out`、`*.bak`、`*.CA1` 等运行产物和缓存统一写入 `.gitignore`，不执行 `git add`。
