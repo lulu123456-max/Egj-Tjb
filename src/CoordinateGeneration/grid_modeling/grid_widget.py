@@ -23,7 +23,7 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import (
     QButtonGroup, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPushButton,
+    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPushButton,
     QVBoxLayout, QWidget, QGraphicsScene, QGraphicsView,
     QGraphicsRectItem, QGraphicsPathItem, QGraphicsPixmapItem,
     QGraphicsEllipseItem, QSpinBox,
@@ -136,11 +136,20 @@ class GridTab(QWidget):
 
     # ---------------- UI ----------------
     def _setup_ui(self):
-        layout = QHBoxLayout(self)
+        root = QVBoxLayout(self)
+
+        # 上部：左侧操作流程 + 右侧图纸显示区
+        content = QHBoxLayout()
+        root.addLayout(content, 1)
 
         panel = QGroupBox("栅格建模工具")
-        panel.setFixedWidth(250)
+        panel.setFixedWidth(280)
         tool_layout = QVBoxLayout(panel)
+
+        # 下部：参数设置横排铺满窗口宽度，避免窄栏内文字挤压
+        params_panel = QWidget()
+        params_layout = QHBoxLayout(params_panel)
+        params_layout.setContentsMargins(0, 0, 0, 0)
 
         def add_button(text, slot, checkable=False):
             button = QPushButton(text)
@@ -232,7 +241,11 @@ class GridTab(QWidget):
 
         # ---- 遗传算法参数 ----
         ga_group = QGroupBox("遗传算法参数")
-        ga_form = QFormLayout(ga_group)
+        ga_cols = QHBoxLayout(ga_group)
+        ga_form = QFormLayout()
+        ga_form_right = QFormLayout()
+        ga_cols.addLayout(ga_form, 1)
+        ga_cols.addLayout(ga_form_right, 1)
 
         self.sp_pop = QSpinBox()
         self.sp_pop.setRange(4, 500)
@@ -267,12 +280,12 @@ class GridTab(QWidget):
         self.sp_nmin = QSpinBox()
         self.sp_nmin.setRange(1, 50)
         self.sp_nmin.setValue(3)
-        ga_form.addRow("最少 x 列数", self.sp_nmin)
+        ga_form_right.addRow("最少 x 列数", self.sp_nmin)
 
         self.sp_nmax = QSpinBox()
         self.sp_nmax.setRange(1, 50)
         self.sp_nmax.setValue(8)
-        ga_form.addRow("最多 x 列数", self.sp_nmax)
+        ga_form_right.addRow("最多 x 列数", self.sp_nmax)
 
         self.sp_sigma_y = QDoubleSpinBox()
         self.sp_sigma_y.setRange(0.0, 100.0)
@@ -283,7 +296,7 @@ class GridTab(QWidget):
         self.sp_sigma_y.setEnabled(False)
         self.sp_sigma_y.setToolTip(
             "Y 幅值固定为上方“支墩 Y 幅值 (±)”输入值时，Y 变异不生效")
-        ga_form.addRow("y 变异步长（已停用）", self.sp_sigma_y)
+        ga_form_right.addRow("y 变异步长（已停用）", self.sp_sigma_y)
 
         self.sp_sigma_x = QDoubleSpinBox()
         self.sp_sigma_x.setRange(0.0, 100.0)
@@ -291,15 +304,68 @@ class GridTab(QWidget):
         self.sp_sigma_x.setValue(3.0)
         self.sp_sigma_x.setSuffix(" m")
         self.sp_sigma_x.setToolTip("x 变异的高斯步长（改起点/终点/间距）")
-        ga_form.addRow("x 变异步长", self.sp_sigma_x)
+        ga_form_right.addRow("x 变异步长", self.sp_sigma_x)
 
         self.sp_seed = QSpinBox()
         self.sp_seed.setRange(-1, 2147483647)
         self.sp_seed.setValue(-1)
         self.sp_seed.setToolTip("-1 表示不固定随机种子（每次不同）")
-        ga_form.addRow("随机种子", self.sp_seed)
+        ga_form_right.addRow("随机种子", self.sp_seed)
 
-        tool_layout.addWidget(ga_group)
+        params_layout.addWidget(ga_group, 1)
+
+        # ---- 适应度函数参数（六项力学指标限值/权重 + 超限惩罚系数）----
+        fitness_group = QGroupBox("适应度函数参数")
+        fitness_layout = QVBoxLayout(fitness_group)
+
+        self.sp_penalty_big = QDoubleSpinBox()
+        self.sp_penalty_big.setRange(0.0, 1000000000.0)
+        self.sp_penalty_big.setDecimals(1)
+        self.sp_penalty_big.setValue(10000.0)
+        self.sp_penalty_big.setToolTip("任一力学指标超限时的惩罚倍率")
+        penalty_row = QHBoxLayout()
+        penalty_row.addWidget(QLabel("超限惩罚系数"))
+        penalty_row.addWidget(self.sp_penalty_big)
+        penalty_row.addStretch(1)
+        fitness_layout.addLayout(penalty_row)
+
+        metrics_grid = QGridLayout()
+        metrics_grid.addWidget(QLabel("力学指标"), 0, 0)
+        metrics_grid.addWidget(QLabel("限值 (MPa)"), 0, 1)
+        metrics_grid.addWidget(QLabel("权重"), 0, 2)
+        self._fitness_metric_keys = []
+        self._fitness_limit_boxes = {}
+        self._fitness_weight_boxes = {}
+        for row, metric in enumerate(default_fitness_config()["metrics"], start=1):
+            key = metric["key"]
+            name = metric["name"]
+            self._fitness_metric_keys.append(key)
+
+            sp_limit = QDoubleSpinBox()
+            sp_limit.setRange(1.0, 100000.0)
+            sp_limit.setDecimals(1)
+            sp_limit.setValue(float(metric["limit_mpa"]))
+            sp_limit.setSuffix(" MPa")
+            self._fitness_limit_boxes[key] = sp_limit
+
+            sp_weight = QDoubleSpinBox()
+            sp_weight.setRange(0.0, 1.0)
+            sp_weight.setDecimals(4)
+            sp_weight.setSingleStep(0.01)
+            sp_weight.setValue(float(metric["weight"]))
+            sp_weight.valueChanged.connect(self._on_weight_changed)
+
+            metrics_grid.addWidget(QLabel(name), row, 0)
+            metrics_grid.addWidget(sp_limit, row, 1)
+            metrics_grid.addWidget(sp_weight, row, 2)
+            self._fitness_weight_boxes[key] = sp_weight
+        fitness_layout.addLayout(metrics_grid)
+
+        self.lbl_weight_sum = QLabel()
+        self.lbl_weight_sum.setWordWrap(True)
+        fitness_layout.addWidget(self.lbl_weight_sum)
+        self._update_weight_sum()
+        params_layout.addWidget(fitness_group, 1)
 
         self.b_ga_init = add_button(
             "⑧ 生成初始种群并导出 JSON", self.generate_initial_population)
@@ -310,12 +376,15 @@ class GridTab(QWidget):
         tool_layout.addWidget(self.lbl_info)
         tool_layout.addStretch(1)
 
-        layout.addWidget(panel)
+        content.addWidget(panel)
 
         self.scene = QGraphicsScene(self)
         self.view = GridGraphicsView(self)
         self.view.setScene(self.scene)
-        layout.addWidget(self.view, 1)
+        content.addWidget(self.view, 1)
+
+        # 参数区不拉伸，按自身高度固定在显示区下方；显示区优先获得剩余空间
+        root.addWidget(params_panel, 0)
 
         self.hover_item = QGraphicsRectItem()
         self.hover_item.setPen(QPen(QColor(255, 140, 0), 1.5))
@@ -762,6 +831,35 @@ class GridTab(QWidget):
                 xs[1] - xs[0] if len(xs) > 1 else 0.0)
         )
 
+    # ---------------- 适应度参数 ----------------
+    def _on_weight_changed(self, *_args):
+        """任一权重变化时刷新合计提示。"""
+        self._update_weight_sum()
+
+    def _update_weight_sum(self):
+        total = sum(self._fitness_weight_boxes[k].value()
+                    for k in self._fitness_metric_keys)
+        if abs(total - 1.0) < 1e-3:
+            self.lbl_weight_sum.setText("权重合计：{:.4f}".format(total))
+            self.lbl_weight_sum.setStyleSheet("")
+        else:
+            self.lbl_weight_sum.setText(
+                "权重合计：{:.4f}（不等于 1，建议调整）".format(total))
+            self.lbl_weight_sum.setStyleSheet("color: #C62828;")
+
+    def _collect_fitness_config(self):
+        """从界面读取适应度参数，覆盖默认 config 后返回。"""
+        cfg = default_fitness_config()
+        cfg["penalty_big"] = float(self.sp_penalty_big.value())
+        by_key = {m["key"]: m for m in cfg["metrics"]}
+        for key in self._fitness_metric_keys:
+            metric = by_key.get(key)
+            if metric is None:
+                continue
+            metric["limit_mpa"] = float(self._fitness_limit_boxes[key].value())
+            metric["weight"] = float(self._fitness_weight_boxes[key].value())
+        return cfg
+
     # ---------------- 遗传算法 ----------------
     def _collect_ga_params(self):
         """从界面读取遗传算法参数。"""
@@ -796,7 +894,7 @@ class GridTab(QWidget):
             solver = GeneticSolver(
                 self.grid,
                 ga=ga_params,
-                fitness_config=default_fitness_config(),
+                fitness_config=self._collect_fitness_config(),
             )
         except ValueError as error:
             QMessageBox.warning(self, "无法生成初始种群", str(error))
