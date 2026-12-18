@@ -110,9 +110,14 @@ class TestListTasks(unittest.TestCase):
 
     def test_lists_request_tasks(self):
         with tempfile.TemporaryDirectory() as d:
+            now = time.time()
             for task in ("T2", "T1"):
-                (Path(d) / request_filename(task)).write_text(
+                request_path = Path(d) / request_filename(task)
+                request_path.write_text(
                     json.dumps(_request(task)), encoding="utf-8")
+            # 某些文件系统时间戳精度不足；显式拉开修改时间，避免测试依赖写入速度。
+            os.utime(Path(d) / request_filename("T2"), (now - 2, now - 2))
+            os.utime(Path(d) / request_filename("T1"), (now - 1, now - 1))
             tasks = list_tasks(d)
             self.assertEqual(set(tasks), {"T1", "T2"})
             # 按修改时间倒序：后写的在前
