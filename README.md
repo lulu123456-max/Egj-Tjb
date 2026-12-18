@@ -26,7 +26,9 @@
 | `src/midas_opt/launch_population_viewer.py` / `launch_population_viewer.html` | 初始种群批量看板：50 条方案逐条生成/标记不合理，并在同一页面切换查看 |
 | `src/midas_opt/mapi_model.py` | MAPI DB 读写与 API 模型快照（节点/单元/组/约束/阶段/梁荷载） |
 | `src/midas_opt/launch_mapi_rebuild.py` | M3 API 模型重建：拼装/拆导梁阶段、临时支墩、插点拆梁、阶段写回 |
-| `src/midas_opt/fea.py` | 评价编排：求解、导表、聚合成六项应力指标、缓存 |
+| `src/midas_opt/stress_metrics.py` | BeamStress 表格解析、六项应力聚合和 MPa 换算（纯计算） |
+| `src/midas_opt/launch_eval.py` | M4 批量评价：逐案重建、求解、取数、进度边车和最终响应 |
+| `src/midas_opt/fea.py` | 旧通用评价编排；复用六项应力纯计算，M4 主流程不经过它 |
 | `src/midas_opt/exchange.py` | JSON 收发层：`AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写 |
 | `src/CoordinateGeneration/` | 坐标生成子系统（合作开发版），包含以下模块 |
 | `src/CoordinateGeneration/grid_modeling/` | 场地栅格建模：图纸导入、框选、2 控制点仿射标定、禁区标记、坐标导出（PyQt5） |
@@ -44,7 +46,10 @@
 | `scripts/check_launch_geometry.py` | M1 自检：模型读取、支承线和支墩落点 |
 | `scripts/check_launch_stage_plan.py` | M2 自检：演示布局的阶段、事件和固定支座 |
 | `scripts/check_launch_mapi_rebuild.py` | M3 自检/执行：通过 MIDAS API 重建模型（默认只读预检） |
+| `scripts/run_launch_request.py` | M4 批处理：读 B 的请求，逐案求解并写出最终响应和进度边车 |
+| `scripts/check_launch_eval.py` | M4 离线自检：应力口径与 B 侧最终响应/进度格式 |
 | `docs/MIDAS_JSON_API_Spec_v1.0.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
+| `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md` | B 侧规定的 A 侧回填格式、文件名、进度边车和错误码要求 |
 | `docs/拱桥顶推模型规范_v1.0.md` | 自动重构引擎所需模型组名、坐标、事件和固定支座规则 |
 | `docs/技术路线.md` | 六阶段实施路线 |
 | `docs/分工计划.md` | 两人分工与功能点 |
@@ -87,7 +92,19 @@ python scripts/check_launch_mapi_rebuild.py --model models/tjb_simplify/TJB_S35_
 python scripts/check_launch_mapi_rebuild.py --model path/to/other_bridge.mcb --request runs/exchange/AnalysisRequest_xxx.json --case-id G0012_I003 --apply --output runs/launch_api/other_bridge_G0012_I003.mcb
 ```
 
-脚本不会默认使用演示墩位；`--request` 和 `--demo` 必须明确选一个。当前 M3 每个方案单独跑一次，批量求解是后续 M4。
+脚本不会默认使用演示墩位；`--request` 和 `--demo` 必须明确选一个。M3 只负责单案重建；批量求解由 M4 的 `run_launch_request.py` 完成。
+
+M4 批量求解并回填（同样要求 MIDAS 打开基础模型、停在 Base Stage 并 Connect）：
+
+```bash
+python scripts/run_launch_request.py --model models/tjb_simplify/TJB_S35_beams.mcb --request runs/exchange/AnalysisRequest_xxx.json
+```
+
+默认在 `runs/exchange/` 写出 `AnalysisResponse_<task_id>.json` 和 `AnalysisResponse_<task_id>.progress.json`，并在 `runs/launch_eval/<task_id>/<case_id>/` 保存逐案 `.mcb`（`--no-save-models` 可关闭）。最终响应遵循 B 侧的 `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md`：逐 case 六项应力、失败错误码、进度边车，全部使用原子写；已有最终响应时拒绝覆盖，重算需新的 `task_id`。A 侧如实返回 MIDAS 算出的应力，不做参考限值筛选；超限或数值极大的方案由 B 侧 fitness 判为不可行并淘汰。离线自检（不需要 MIDAS）：
+
+```bash
+python scripts/check_launch_eval.py
+```
 
 M2 演示看板（不连 MIDAS，默认打开浏览器）：
 
@@ -143,11 +160,11 @@ python scripts/run_grid_tool.py
 ## 当前状态
 
 - 对外接口以 `docs/MIDAS_JSON_API_Spec_v1.0.md` 为准：B→A 发 `AnalysisRequest`，A→B 回 `AnalysisResponse`，只传六项应力指标（导梁、主拱、系梁的组合/剪应力，MPa，全过程最大绝对值），按 `case_id` 匹配，不含经济指标。
-- 旧原型 `src/midas_opt/optimizer.py` 里的 8 项指标仍由随机函数生成（尚未接入 MIDAS），仅作历史参考；新链路 `src/midas_opt/fea.py` 已按六项应力口径取数。
+- 旧原型 `src/midas_opt/optimizer.py` 里的 8 项指标仍由随机函数生成（尚未接入 MIDAS），仅作历史参考；六项应力纯计算已抽到 `stress_metrics.py`，M4 由 `launch_eval.py` 驱动。
 - 场地栅格建模工具（`src/CoordinateGeneration/`，PR #5 合入）与 A 侧评价链路并存；依赖 PyQt5。
-- 自动重建引擎按模块推进：M1（模型规范、MCT 只读解析、支承梁几何）、M2（几何驱动顶推阶段规划及本地看板）和 M3（通过 MIDAS API 重建模型）已加入。M2 阶段规划不读取旧模型顶推阶段、不区分系梁/导梁支墩、不生成初始阶段；M3 在 M2 阶段表前后补上 `拼主拱`、`拼导梁`、`拆导梁`（基础模型原阶段名 `拆除导梁`）阶段，阶段总数为 M2 实际阶段数 + 3，不写死数字。拼装阶段的临时支墩也按本次 B 坐标重算：拼主拱不含导梁支墩，拼导梁开始含导梁外侧 y 支墩。所有临时支墩边界组按阶段重建，非临时边界组（控制弹性/刚性连接、永久支座等）保留；节点/单元、支座约束和阶段均通过 MAPI 写入，输出模型也是通过 API 另存的 `.mcb`，不产出 MCT。批量种群看板仍可逐号查看各方案的顶推过程。MAPI 批量应力评价和历史接口在后续模块补入。
+- 自动重建引擎按模块推进：M1（模型规范、MCT 只读解析、支承梁几何）、M2（几何驱动顶推阶段规划及本地看板）、M3（通过 MIDAS API 重建模型）和 M4（逐案分析并回填六项应力）已加入。M2 阶段规划不读取旧模型顶推阶段、不区分系梁/导梁支墩、不生成初始阶段；M3 在 M2 阶段表前后补上 `拼主拱`、`拼导梁`、`拆导梁`（基础模型原阶段名 `拆除导梁`）阶段，阶段总数为 M2 实际阶段数 + 3，不写死数字。拼装阶段的临时支墩也按本次 B 坐标重算：拼主拱不含导梁支墩，拼导梁开始含导梁外侧 y 支墩。所有临时支墩边界组按阶段重建，非临时边界组（控制弹性/刚性连接、永久支座等）保留；节点/单元、支座约束和阶段均通过 MAPI 写入，输出模型也是通过 API 另存的 `.mcb`，不产出 MCT。M4 读取 B 的 `AnalysisRequest`，逐案重建、求解，按 `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md` 写出最终响应与进度边车；历史大表接口仍留后续。
 - 钢材型号的选择在现有实现下会被造价项主导（Q345 单价更高，而强度优势未进入真实响应），实际会收敛到 Q235。
-- 无随机种子、无结果落盘、交互式输入，尚不支持批量运行。
+- M4 默认逐案串行并保存逐案模型；历史大表导出、跨任务缓存和并发尚未实现。
 
 ## 协作约定
 
