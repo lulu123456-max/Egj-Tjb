@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""启动合作开发版栅格建模工具。"""
+"""启动 B/A 联合调试界面：B 生成数据，A 自动执行 M4。"""
 
 import os
 import sys
