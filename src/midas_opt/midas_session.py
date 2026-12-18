@@ -40,6 +40,7 @@ _LOGGER = logging.getLogger("midas_opt.midas_session")
 _LOGGER.propagate = False
 _LOG_LOCK = threading.Lock()
 _LOG_CONFIGURED = False
+_INSTANCE_LAUNCH_LOCK = threading.Lock()
 
 
 class MidasStartupError(RuntimeError):
@@ -231,6 +232,15 @@ class MidasSession:
         with self._lock:
             return self._ensure_connected_locked(timeout_s)
 
+    def launch_dedicated(self, timeout_s: float = CONNECTION_TIMEOUT_S) -> MapiConfig:
+        """无论当前已有连接，都启动一个使用独立 MAPI Key 的专用实例。"""
+        with self._lock:
+            current = self._config_loader()
+            config = self._launch_new_instance(current, timeout_s)
+            self._config = config
+            log_event("已启动独立的 MIDAS 会话实例")
+            return config
+
     def prepare_model(
         self,
         model_path: str | Path,
@@ -245,6 +255,20 @@ class MidasSession:
             read_api_model(HttpMapiGateway(client), str(path))
             log_event(f"基础模型已打开：{path.name}")
             return config
+
+    def shutdown(self) -> None:
+        """关闭由本会话启动的专用 MIDAS 实例；不会动外部已有实例。"""
+        with self._lock:
+            process = self._process
+            self._process = None
+            self._config = None
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                log_event(f"已关闭专用 MIDAS 实例（PID {process.pid}）")
 
     # -- internal -----------------------------------------------------------
     def _is_connected(self, config: MapiConfig) -> bool:
@@ -276,6 +300,12 @@ class MidasSession:
         return config
 
     def _launch_new_instance(
+        self, current: MapiConfig, timeout_s: float,
+    ) -> MapiConfig:
+        with _INSTANCE_LAUNCH_LOCK:
+            return self._launch_new_instance_locked(current, timeout_s)
+
+    def _launch_new_instance_locked(
         self, current: MapiConfig, timeout_s: float,
     ) -> MapiConfig:
         new_key = _create_new_key(current.key)

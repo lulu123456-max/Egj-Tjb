@@ -201,6 +201,38 @@ class TestMidasSession(unittest.TestCase):
         self.assertEqual(session.ensure_connected(), new)
         launch.assert_called_once()
 
+    def test_launch_dedicated_ignores_existing_connected_client(self):
+        old = MapiConfig(key="old-key")
+        new = MapiConfig(key="new-key")
+        session = MidasSession(
+            config_loader=lambda: old,
+            client_factory=lambda config: _FakeMapiClient(config, {"old-key", "new-key"}),
+        )
+        launch = Mock(return_value=new)
+        session._launch_new_instance = launch
+
+        self.assertEqual(session.launch_dedicated(), new)
+        launch.assert_called_once()
+        self.assertEqual(session.launch_dedicated(), new)
+        self.assertEqual(launch.call_count, 2)
+
+    def test_shutdown_terminates_owned_instance(self):
+        old = MapiConfig(key="old-key")
+        session = MidasSession(
+            config_loader=lambda: old,
+            client_factory=lambda config: _FakeMapiClient(config, {"new-key"}),
+        )
+        process = Mock()
+        process.poll.return_value = None
+        session._process = process
+
+        session.shutdown()
+
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once()
+        self.assertIsNone(session._process)
+        self.assertIsNone(session._config)
+
 
 class TestMidasPrepareWorker(unittest.TestCase):
     def test_worker_prepares_uploaded_model(self):
