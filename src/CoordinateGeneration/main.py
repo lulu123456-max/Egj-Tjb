@@ -21,8 +21,9 @@ from PyQt5.QtWidgets import (  # noqa: E402
 from src.CoordinateGeneration.grid_modeling.grid_widget import GridTab  # noqa: E402
 from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab  # noqa: E402
 from src.midas_opt.launch_gui import (  # noqa: E402
-    M4AutoRunner, PROJECT_ROOT, resolve_model_path,
+    M4AutoRunner, MidasPrepareWorker, PROJECT_ROOT, resolve_model_path,
 )
+from src.midas_opt.midas_session import log_event  # noqa: E402
 
 
 class JointWindow(QWidget):
@@ -31,6 +32,8 @@ class JointWindow(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pending_task = None
+        self._prepare_worker: MidasPrepareWorker | None = None
+        self._m4_busy = False
         self._controller = M4AutoRunner(self)
         self._controller.failed.connect(self._on_m4_failed)
         self._controller.busy_changed.connect(self._on_busy_changed)
@@ -50,6 +53,8 @@ class JointWindow(QWidget):
         self.b_upload_model = QPushButton("上传模型 (.mcb)")
         self.b_upload_model.clicked.connect(self._on_upload_clicked)
         model_row.addWidget(self.b_upload_model)
+        self.lbl_midas = QLabel("MIDAS：未准备")
+        model_row.addWidget(self.lbl_midas)
         root.addLayout(model_row)
 
         self.tabs = QTabWidget()
@@ -77,7 +82,45 @@ class JointWindow(QWidget):
             QMessageBox.warning(self, "模型无效", str(exc))
             return False
         self.ed_model.setText(str(model))
+        self._start_midas_preparation(model)
         return True
+
+    def _start_midas_preparation(self, model_path):
+        if self._prepare_worker is not None and self._prepare_worker.isRunning():
+            return
+        self.lbl_midas.setText("MIDAS：正在启动/打开模型…")
+        self._refresh_upload_enabled()
+        worker = MidasPrepareWorker(model_path, parent=self)
+        self._prepare_worker = worker
+        worker.log.connect(self._on_prepare_log)
+        worker.completed.connect(self._on_prepare_completed)
+        worker.failed.connect(self._on_prepare_failed)
+        worker.finished.connect(self._on_prepare_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        self._refresh_upload_enabled()
+
+    def _on_prepare_log(self, message: str):
+        log_event(message)
+
+    def _on_prepare_completed(self, _model_path: str):
+        self.lbl_midas.setText("MIDAS：模型已打开")
+
+    def _on_prepare_failed(self, message: str):
+        self.lbl_midas.setText("MIDAS：准备失败")
+        QMessageBox.warning(self, "MIDAS 自动准备失败", message)
+
+    def _on_prepare_finished(self):
+        worker = self.sender()
+        if worker is self._prepare_worker:
+            self._prepare_worker = None
+        self._refresh_upload_enabled()
+
+    def _refresh_upload_enabled(self):
+        preparing = (
+            self._prepare_worker is not None and self._prepare_worker.isRunning()
+        )
+        self.b_upload_model.setEnabled(not (self._m4_busy or preparing))
 
     def _on_upload_clicked(self):
         if not self._choose_model():
@@ -122,20 +165,25 @@ class JointWindow(QWidget):
         self._start_m4(task_id, exchange_dir)
 
     def _on_busy_changed(self, busy: bool):
-        self.b_upload_model.setEnabled(not busy)
+        self._m4_busy = bool(busy)
+        self._refresh_upload_enabled()
         self.grid_tab.b_ga_init.setEnabled(not busy)
 
     def _on_m4_failed(self, message: str):
+        log_event(f"M4 计算失败：{message}")
         QMessageBox.warning(
             self, "M4 计算失败",
-            "{}\n\n请确认 MIDAS 已打开基础模型、切到 Base Stage 并 Connect；"
-            "修正后重新生成初始种群。".format(message),
+            message,
         )
 
     def closeEvent(self, event):
-        if self._controller.busy:
+        preparing = (
+            self._prepare_worker is not None and self._prepare_worker.isRunning()
+        )
+        if self._controller.busy or preparing:
             QMessageBox.warning(
-                self, "M4 计算进行中", "请等待当前 M4 计算结束后再关闭窗口。",
+                self, "后台任务进行中",
+                "请等待当前 MIDAS 准备或 M4 计算结束后再关闭窗口。",
             )
             event.ignore()
             return

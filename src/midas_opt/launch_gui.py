@@ -7,7 +7,6 @@ from typing import Callable
 
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
 
-from .config import load_config
 from .exchange import (
     parse_analysis_request,
     request_filename,
@@ -22,6 +21,7 @@ from .launch_eval import (
 from .launch_geometry import ModelLaunchProfile
 from .mapi_client import MapiClient
 from .mapi_model import HttpMapiGateway
+from .midas_session import get_midas_session, log_event
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EXCHANGE_DIR = PROJECT_ROOT / "runs" / "exchange"
@@ -55,6 +55,7 @@ def execute_m4_task(
     model_path: str | Path,
     exchange_dir: str | Path | None = None,
     *,
+    mapi_session=None,
     run_dir: str | Path | None = None,
     save_models: bool = True,
     analysis_timeout_s: float = 3600.0,
@@ -90,7 +91,13 @@ def execute_m4_task(
 
     base_model = resolve_model_path(model_path)
     profile = ModelLaunchProfile.load(base_model)
-    client = MapiClient(load_config())
+    session = mapi_session or get_midas_session()
+    try:
+        config = session.ensure_connected()
+    except Exception as exc:
+        log_event(f"M4 启动前准备 MIDAS 失败：{exc}")
+        raise
+    client = MapiClient(config)
     evaluator = LaunchEvaluator(
         HttpMapiGateway(client),
         base_model,
@@ -165,6 +172,31 @@ class M4RunWorker(QThread):
         self.completed.emit(outcome)
 
 
+class MidasPrepareWorker(QThread):
+    """模型上传后后台启动/连接 MIDAS 并打开模型，供后续计算复用。"""
+
+    log = pyqtSignal(str)
+    completed = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, model_path: str | Path, *, parent=None) -> None:
+        super().__init__(parent)
+        self.model_path = str(model_path)
+
+    def run(self) -> None:  # noqa: D401 - QThread API
+        self.log.emit("正在准备 MIDAS 并打开模型...")
+        try:
+            get_midas_session().prepare_model(self.model_path)
+        except Exception as exc:  # noqa: BLE001 - 按钮状态/错误提示统一交给界面
+            message = str(exc) or type(exc).__name__
+            log_event(f"上传模型后准备 MIDAS 失败：{message}")
+            self.log.emit(message)
+            self.failed.emit(message)
+        else:
+            self.log.emit("MIDAS 已就绪，模型已打开")
+            self.completed.emit(self.model_path)
+
+
 class M4AutoRunner(QObject):
     """串行管理后台 M4 任务；界面只用模型选择来准备，不暴露运行按钮。"""
 
@@ -230,6 +262,7 @@ __all__ = [
     "DEFAULT_EXCHANGE_DIR",
     "DEFAULT_RUN_DIR",
     "PROJECT_ROOT",
+    "MidasPrepareWorker",
     "M4AutoRunner",
     "M4RunWorker",
     "execute_m4_task",

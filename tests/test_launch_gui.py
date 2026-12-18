@@ -24,15 +24,19 @@ configure_qt_environment()
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 from src.midas_opt import launch_gui  # noqa: E402
+from src.midas_opt.config import MapiConfig  # noqa: E402
 from src.midas_opt.exchange import (  # noqa: E402
     request_filename,
     response_filename,
 )
 from src.midas_opt.launch_gui import (  # noqa: E402
+    MidasPrepareWorker,
     M4RunWorker,
     execute_m4_task,
     resolve_model_path,
 )
+from src.midas_opt.mapi_client import ClientAbsent  # noqa: E402
+from src.midas_opt.midas_session import MidasSession  # noqa: E402
 
 SAMPLE_REQUEST = ROOT / "examples" / "analysis_request_sample.json"
 
@@ -72,6 +76,11 @@ class _FakeEvaluator:
         raise RuntimeError("MIDAS 未连接")
 
 
+class _FakeMapiSession:
+    def ensure_connected(self):
+        return object()
+
+
 class TestExecuteM4Preflight(unittest.TestCase):
     def test_preflight_failure_does_not_write_final_response(self):
         payload = _sample_payload()
@@ -85,15 +94,16 @@ class TestExecuteM4Preflight(unittest.TestCase):
             model.write_bytes(b"not-a-real-model")
             runner = Mock()
 
-            with patch.object(launch_gui, "load_config", return_value=object()), \
-                    patch.object(launch_gui, "MapiClient", return_value=object()), \
+            with patch.object(launch_gui, "MapiClient", return_value=object()), \
                     patch.object(launch_gui, "HttpMapiGateway", return_value=object()), \
                     patch.object(launch_gui, "ModelLaunchProfile") as profile, \
                     patch.object(launch_gui, "LaunchEvaluator", _FakeEvaluator), \
                     patch.object(launch_gui, "run_analysis_request", runner):
                 profile.load.return_value = object()
                 with self.assertRaises(RuntimeError):
-                    execute_m4_task(task_id, model, exchange)
+                    execute_m4_task(
+                        task_id, model, exchange, mapi_session=_FakeMapiSession(),
+                    )
 
             runner.assert_not_called()
             self.assertFalse(
@@ -150,6 +160,70 @@ class TestM4RunWorker(unittest.TestCase):
         self.assertIn("模型不可读", "\n".join(logs))
 
 
+class _FakeMapiClient:
+    def __init__(self, config, connected_keys):
+        self.config = config
+        self._connected_keys = connected_keys
+
+    def call(self, method, command, body=None, **kwargs):
+        if self.config.key in self._connected_keys:
+            return {"VER": {"NAME": "fake"}}
+        raise ClientAbsent("client does not exist")
+
+
+class TestMidasSession(unittest.TestCase):
+    def test_reuses_existing_connected_instance(self):
+        old = MapiConfig(key="old-key")
+        session = MidasSession(
+            config_loader=lambda: old,
+            client_factory=lambda config: _FakeMapiClient(config, {"old-key"}),
+        )
+        launch = Mock()
+        session._launch_new_instance = launch
+
+        self.assertEqual(session.ensure_connected(), old)
+        launch.assert_not_called()
+
+    def test_launches_new_instance_only_when_no_client(self):
+        old = MapiConfig(key="old-key")
+        new = MapiConfig(key="new-key")
+        connected = {"new-key"}
+        session = MidasSession(
+            config_loader=lambda: old,
+            client_factory=lambda config: _FakeMapiClient(config, connected),
+        )
+        launch = Mock(return_value=new)
+        session._launch_new_instance = launch
+
+        self.assertEqual(session.ensure_connected(), new)
+        launch.assert_called_once()
+        # 同一会话内第二次直接复用新实例，不再重复启动。
+        self.assertEqual(session.ensure_connected(), new)
+        launch.assert_called_once()
+
+
+class TestMidasPrepareWorker(unittest.TestCase):
+    def test_worker_prepares_uploaded_model(self):
+        fake_session = Mock()
+        logs: list[str] = []
+        completed: list[str] = []
+        failed: list[str] = []
+        worker = MidasPrepareWorker("bridge.mcb")
+        worker.log.connect(logs.append)
+        worker.completed.connect(completed.append)
+        worker.failed.connect(failed.append)
+
+        with patch.object(
+            launch_gui, "get_midas_session", return_value=fake_session
+        ):
+            worker.run()
+
+        fake_session.prepare_model.assert_called_once_with("bridge.mcb")
+        self.assertEqual(completed, ["bridge.mcb"])
+        self.assertEqual(failed, [])
+        self.assertIn("MIDAS 已就绪", "\n".join(logs))
+
+
 class TestJointWindowAutoRun(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -192,6 +266,23 @@ class TestJointWindowAutoRun(unittest.TestCase):
         window._on_busy_changed(False)
         self.assertTrue(window.b_upload_model.isEnabled())
         self.assertTrue(window.grid_tab.b_ga_init.isEnabled())
+
+    def test_choosing_model_starts_background_preparation(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "bridge.mcb"
+            model.write_bytes(b"not-a-real-model")
+            with patch(
+                "src.CoordinateGeneration.main.QFileDialog.getOpenFileName",
+                return_value=(str(model), ""),
+            ), patch.object(window, "_start_midas_preparation") as prepare:
+                self.assertTrue(window._choose_model())
+
+            self.assertEqual(window.ed_model.text(), str(model.resolve()))
+            prepare.assert_called_once_with(model.resolve())
 
 
 if __name__ == "__main__":
