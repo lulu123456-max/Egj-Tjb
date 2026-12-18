@@ -113,7 +113,7 @@ class GridGraphicsView(QGraphicsView):
 class GridTab(QWidget):
     """栅格建模主控件。"""
 
-    # 初始种群导出成功后发出：{task_id, exchange_dir}，主窗口据此切到监控页
+    # 初始种群导出成功后发出：{task_id, exchange_dir}，主窗口据此切到监控页并自动启动 M4
     population_exported = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
@@ -852,8 +852,8 @@ class GridTab(QWidget):
 
         self.status(
             "初始种群已生成：{} 个方案（每方案 {} 个墩，{} 列 × 2 排，"
-            "Y 固定 {}, x {}），已导出 {}。该种群可发给 MIDAS 分析，"
-            "回传结果后按六指标计算适应度。".format(
+            "Y 固定 {}, x {}），已导出 {}。A 侧 M4 将使用上传的 .mcb 模型"
+            "自动开始计算，结果回填后按六指标计算适应度。".format(
                 len(request["cases"]),
                 solver.pop[0].n_x * 2,
                 solver.pop[0].n_x,
@@ -866,11 +866,12 @@ class GridTab(QWidget):
             self,
             "初始种群已导出",
             "已生成 {} 个方案，仅含坐标（无钢筋用料编码）：\n{}\n\n"
-            "文件为 B → A 的 AnalysisRequest，可发送给 MIDAS 分析；\n"
-            "已切换到「进度监控」页，收到 AnalysisResponse 后将自动显示进度。".format(
+            "文件为 B → A 的 AnalysisRequest；\n"
+            "已切换到「进度监控」页，A 侧将自动开始 M4 计算；"
+            "若尚未上传 .mcb 模型，会提示选择模型。".format(
                 len(request["cases"]), path),
         )
-        # 通知主窗口切换到监控页并开始轮询该任务
+        # 通知主窗口切换到监控页、轮询该任务并自动启动 M4
         self.population_exported.emit(task_id, str(exchange_dir))
 
     # ---------------- 导入 / 导出 ----------------

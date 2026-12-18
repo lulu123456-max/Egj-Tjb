@@ -28,18 +28,19 @@
 | `src/midas_opt/launch_mapi_rebuild.py` | M3 API 模型重建：拼装/拆导梁阶段、临时支墩、插点拆梁、阶段写回 |
 | `src/midas_opt/stress_metrics.py` | BeamStress 表格解析、六项应力聚合和 MPa 换算（纯计算） |
 | `src/midas_opt/launch_eval.py` | M4 批量评价：逐案重建、求解、取数、进度边车和最终响应 |
+| `src/midas_opt/launch_gui.py` | 联调界面后台：`.mcb` 校验、M4 后台执行器和自动启动控制 |
 | `src/midas_opt/fea.py` | 旧通用评价编排；复用六项应力纯计算，M4 主流程不经过它 |
 | `src/midas_opt/exchange.py` | JSON 收发层：`AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写 |
 | `src/CoordinateGeneration/` | 坐标生成子系统（合作开发版），包含以下模块 |
 | `src/CoordinateGeneration/grid_modeling/` | 场地栅格建模：图纸导入、框选、2 控制点仿射标定、禁区标记、坐标导出（PyQt5） |
 | `src/CoordinateGeneration/contracts/` | A/B 双方 JSON 数据契约：AnalysisRequest 构造与 AnalysisResponse 解析 |
 | `src/CoordinateGeneration/optimization/` | 适应度函数（六个力学指标）与限值/权重配置 |
-| `src/CoordinateGeneration/main.py` | 栅格建模工具入口；`qt_runtime.py` 负责 Qt 插件环境初始化 |
+| `src/CoordinateGeneration/main.py` | 联合界面入口：上传 `.mcb` 后，B 生成初始种群会自动触发 A 的 M4 |
 | `scripts/probe_mapi.py` | MAPI 能力探针（连不上时先跑它） |
 | `scripts/exchange_demo.py` | JSON 联调演示（B 提交 → A 回填 → B 按 case_id 取回） |
 | `scripts/mct_outline.py` | 打印 `.mct` 骨架与基线指纹（纯文本解析，不需要 MIDAS） |
 | `scripts/demo_pipeline.py` | 用 Mock 跑通端到端演示 |
-| `scripts/run_grid_tool.py` | 启动场地栅格建模工具 |
+| `scripts/run_grid_tool.py` | 启动 B/A 联合调试界面 |
 | `scripts/generate_samples.py` | 生成请求/响应/配置样例 JSON（输出到 `examples/`） |
 | `scripts/show_m2_viewer.py` | 生成 M2 顶推阶段规划本地看板（浏览器打开） |
 | `scripts/show_m2_population_viewer.py` | 批量模拟 AnalysisRequest 中的全部方案，生成可切换编号的种群看板 |
@@ -138,11 +139,13 @@ python scripts/exchange_demo.py
 python scripts/probe_mapi.py --model models/tjb/TJB.mcb
 ```
 
-启动场地栅格建模工具（需 PyQt5，建议使用虚拟环境解释器）：
+启动 B/A 联合调试界面（需 PyQt5，建议使用虚拟环境解释器）：
 
 ```bash
 python scripts/run_grid_tool.py
 ```
+
+界面顶部只有「上传模型 (.mcb)」一个 A 侧输入：上传任意 `.mcb` 基础模型后，按 B 原来的方式在「建模与坐标生成」页生成并导出初始种群；导出完成后 A 会自动用该模型开始 M4 计算，无需再点运行按钮，进度和六项应力在「数据交换与计算进度」页显示。未上传模型时会提示选择模型；若取消，请求会保留在监控页，之后上传模型会自动开始。A 运行前会先预检模型和 MAPI 连接，预检失败不会写出最终失败响应；已有最终响应时仍按约定拒绝覆盖。
 
 原型算法仍是交互式输入：`python src/midas_opt/optimizer.py`。
 
