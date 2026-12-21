@@ -305,20 +305,31 @@ class TestMapiPlan(unittest.TestCase):
                 {"1110000", "0110000"},
             )
 
-    def test_old_support_groups_are_removed_but_other_boundaries_remain(self) -> None:
+    def test_all_base_boundary_groups_and_constraints_are_removed(self) -> None:
+        """基础模型只提供上部结构，不能保留任何旧约束/边界组。"""
+        base_names = {
+            str(item.get("NAME", "")).strip()
+            for item in self.base_raw.boundary_groups.values()
+            if str(item.get("NAME", "")).strip()
+        }
         removed = set(self.plan.removed_support_groups)
+        self.assertEqual(removed, base_names)
         self.assertIn("顶推2.7m", removed)
         self.assertIn("拼梁支撑", removed)
-        for preserved in ("落梁支座", "导梁", "系梁-临时支撑", "拱肋-临时支撑"):
-            self.assertNotIn(preserved, removed)
-        self.assertEqual(len(self.plan.boundary_group_deletes), 60)
-        self.assertIn("落梁支座", {
-            str(item.get("NAME", ""))
-            for item in self.base_raw.boundary_groups.values()
-        })
-        stage_text = json.dumps(self.plan.stage_assignments, ensure_ascii=False)
-        for name in removed:
-            self.assertNotIn(f'"{name}"', stage_text)
+        self.assertIn("落梁支座", removed)
+        self.assertIn("导梁", removed)
+        self.assertEqual(len(self.plan.boundary_group_deletes), len(self.base_raw.boundary_groups))
+
+        boundary_actions = {
+            str(item.get("BNGR_NAME", "") if isinstance(item, dict) else item).strip()
+            for stage in self.plan.stage_assignments.values()
+            for key in ("ACT_BNGR", "DACT_BNGR")
+            for item in stage.get(key, [])
+        }
+        self.assertFalse(boundary_actions & base_names)
+        new_groups = {state.group_name for state in self.plan.support_states}
+        self.assertTrue(new_groups)
+        self.assertTrue(boundary_actions.issubset(new_groups))
 
     def test_base_structure_and_load_actions_are_preserved(self) -> None:
         base = {stage.name: stage for stage in self.base_mct.stages}
@@ -344,7 +355,7 @@ class TestMapiPlan(unittest.TestCase):
             for text in base_final.actions.get("DELEM", [])
             for name, value in self.base_mct.pair_actions(text)
         ])
-        self.assertIn("导梁", new_final.get("DACT_BNGR", []))
+        self.assertNotIn("导梁", new_final.get("DACT_BNGR", []))
 
     def test_contact_y_uses_guide_line_in_guide_assembly(self) -> None:
         guide_state = self.plan.support_states[1]
@@ -407,11 +418,25 @@ class TestMapiApply(unittest.TestCase):
             for item in gateway.current.boundary_groups.values()
         }
         self.assertNotIn("顶推2.7m", final_groups)
-        self.assertIn("落梁支座", final_groups)
+        self.assertNotIn("落梁支座", final_groups)
         self.assertIn("TEMP_SUP_GEN_001", final_groups)
-        final_stage_text = json.dumps(final_stages, ensure_ascii=False)
-        for removed in result.removed_support_groups:
-            self.assertNotIn(f'"{removed}"', final_stage_text)
+        new_group_names = {state.group_name for state in result.support_states}
+        self.assertFalse(final_groups & set(result.removed_support_groups))
+        constraint_groups = {
+            str(item.get("GROUP_NAME", "")).strip()
+            for entry in gateway.current.constraints.values()
+            for item in entry.get("ITEMS", [])
+            if isinstance(item, dict)
+        }
+        self.assertTrue(constraint_groups)
+        self.assertTrue(constraint_groups.issubset(new_group_names))
+        final_boundary_actions = {
+            str(item.get("BNGR_NAME", "") if isinstance(item, dict) else item).strip()
+            for stage in final_stages.values()
+            for key in ("ACT_BNGR", "DACT_BNGR")
+            for item in stage.get(key, [])
+        }
+        self.assertTrue(final_boundary_actions.issubset(new_group_names))
 
     def test_dry_run_does_not_modify_or_save(self) -> None:
         raw = _to_api_raw(MctDocument.read(SIMPLE_MODEL))
