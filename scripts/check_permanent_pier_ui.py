@@ -3,9 +3,12 @@
 
 覆盖验收标准：
 1. 标记若干永久墩后，导出的 AnalysisRequest 中这些点 pier_type=permanent、
-   其余 temporary（手动导出⑦ + GA 初始种群导出两条路径都验证）；
+   其余 temporary（UI 导出统一走「生成初始种群」；另直测契约构造层）；
 2. 清除/修改标记后重新导出结果一致；标记点 UI 显示与普通候选点颜色可区分；
 3. GUI 冒烟（offscreen）：进入永久墩模式、增删、导出均不崩、不卡界面。
+
+注：按需求已移除「导出栅格约束 JSON」「导出 MIDAS 坐标 JSON」按钮与方法，
+坐标导出统一由「生成初始种群」完成（export_population 注入永久墩）。
 """
 import json
 import os
@@ -107,7 +110,8 @@ def test_export_pier_type():
         check(all(p.pier_type in ("permanent", "temporary") for p in case.piers),
               label + "：无非法/缺省类型")
 
-    # --- 路径 1：手动导出⑦（模拟 grid_widget.export_midas_request 的构造逻辑）---
+    # --- 路径 1：契约构造层直测（build_analysis_case/build_analysis_request）---
+    # UI 的手动导出按钮已移除，此处直测底层构造仍正确透传 pier_type
     temp_piers = [
         {"pier_id": "T01", "x": 5.0, "y": 15.8, "pier_type": "temporary"},
         {"pier_id": "T02", "x": 15.0, "y": -15.8, "pier_type": "temporary"},
@@ -118,7 +122,7 @@ def test_export_pier_type():
     case = build_analysis_case("G_TEST_I001", piers)
     request = build_analysis_request(
         task_id="TASK-TEST", project_id="P", cases=[case])
-    verify_request(request, "手动导出⑦")
+    verify_request(request, "契约构造层直测")
 
     # --- 路径 2：GA 初始种群导出 ---
     solver = GeneticSolver(grid, ga={"n_min": 2, "n_max": 3})

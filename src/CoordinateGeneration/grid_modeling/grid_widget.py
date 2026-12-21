@@ -26,12 +26,10 @@ from PyQt5.QtWidgets import (
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPushButton,
     QVBoxLayout, QWidget, QGraphicsScene, QGraphicsView,
     QGraphicsRectItem, QGraphicsPathItem, QGraphicsPixmapItem,
-    QGraphicsEllipseItem, QSpinBox,
+    QGraphicsEllipseItem, QSpinBox, QScrollArea,
 )
 
 from ..optimization.exchange_bridge import (
-    build_analysis_case,
-    build_analysis_request,
     export_analysis_request,
     request_filename,
 )
@@ -152,6 +150,8 @@ class GridTab(QWidget):
         panel = QGroupBox("栅格建模工具")
         panel.setFixedWidth(280)
         tool_layout = QVBoxLayout(panel)
+        tool_layout.setSpacing(6)
+        tool_layout.setContentsMargins(8, 8, 8, 8)
 
         # 下部：参数设置横排铺满窗口宽度，避免窄栏内文字挤压
         params_panel = QWidget()
@@ -240,8 +240,9 @@ class GridTab(QWidget):
         tool_layout.addWidget(mark_group)
 
         # ---- 永久墩标记（决策 D12：UI 标记，差异化显示，随任务保存）----
-        permanent_group = QGroupBox("⑤b 永久墩标记（既有永久支承）")
+        permanent_group = QGroupBox("⑤ 永久墩标记（既有永久支承）")
         permanent_layout = QVBoxLayout(permanent_group)
+        permanent_layout.setSpacing(4)
         self.b_mark_permanent = QPushButton("进入永久墩标记模式")
         self.b_mark_permanent.setCheckable(True)
         self.b_mark_permanent.clicked.connect(
@@ -263,9 +264,8 @@ class GridTab(QWidget):
 
         self.b_clear = add_button("清空禁布标记", self.clear_marks)
         self.b_random = add_button("生成候选点位（X等间距×2行）", self.random_points)
-        self.b_save_grid = add_button("⑥ 导出栅格约束 JSON", self.export_grid)
-        self.b_save_request = add_button(
-            "⑦ 导出 MIDAS 坐标 JSON", self.export_midas_request)
+        # 导出栅格约束 JSON / 导出 MIDAS 坐标 JSON 按钮已按需求移除；
+        # 栅格与坐标导出改由「生成初始种群」按钮统一完成。
         self.b_load_grid = add_button("载入栅格约束 JSON", self.import_grid)
 
         # ---- 遗传算法参数 ----
@@ -405,7 +405,13 @@ class GridTab(QWidget):
         tool_layout.addWidget(self.lbl_info)
         tool_layout.addStretch(1)
 
-        content.addWidget(panel)
+        # 工具面板内容较多，放进滚动区，避免窗口高度不足时按钮被压扁重叠
+        tool_scroll = QScrollArea()
+        tool_scroll.setWidgetResizable(True)
+        tool_scroll.setFrameShape(QScrollArea.NoFrame)
+        tool_scroll.setFixedWidth(296)
+        tool_scroll.setWidget(panel)
+        content.addWidget(tool_scroll)
 
         self.scene = QGraphicsScene(self)
         self.view = GridGraphicsView(self)
@@ -1094,123 +1100,10 @@ class GridTab(QWidget):
         # 通知主窗口切换到监控页、轮询该任务并自动启动 M4
         self.population_exported.emit(task_id, str(exchange_dir))
 
-    # ---------------- 导入 / 导出 ----------------
-    def export_grid(self):
-        if not self.grid:
-            QMessageBox.warning(self, "提示", "暂无栅格模型，请先生成栅格")
-            return
-
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "导出栅格约束文件",
-            "exports/grid_constraint.json",
-            "JSON 文件 (*.json)",
-        )
-        if not path:
-            return
-
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-
-        meta = {"image": os.path.basename(self.image_path or "")}
-        self.grid.save(path, meta)
-        stats = self.grid.stats()
-        QMessageBox.information(
-            self,
-            "导出完成",
-            "栅格约束文件已导出：{}\n总栅格 {}，禁布 {}".format(
-                path, stats["total"], stats["forbidden"]
-            ),
-        )
-
-    def export_midas_request(self):
-        """导出 B -> A 的 AnalysisRequest 坐标 JSON。"""
-        if not self.grid:
-            QMessageBox.warning(self, "提示", "请先生成栅格")
-            return
-
-        case_count, ok = QInputDialog.getInt(
-            self, "导出 MIDAS 坐标 JSON", "导出候选方案数量：", 1, 1, 200)
-        if not ok:
-            return
-
-        if self.candidate_points:
-            point_sets = [self.candidate_points for _ in range(case_count)]
-        else:
-            # 未手动生成候选点时，按 2 排规则为每套方案独立生成（X 随机）。
-            point_sets = [
-                self.grid.combination_candidate_points(
-                    y_amp=self.sp_y_amp.value(),
-                    min_spacing=self.sp_min_spacing.value(),
-                )
-                for _ in range(case_count)
-            ]
-
-        generated_count = len(point_sets)
-        point_sets = [points for points in point_sets if points]
-        if not point_sets:
-            QMessageBox.warning(self, "提示", "没有可导出的候选点位")
-            return
-        if generated_count < case_count:
-            QMessageBox.warning(
-                self,
-                "部分方案生成失败",
-                "请求导出 {} 套，实际成功 {} 套；已导出成功方案。".format(
-                    case_count, generated_count),
-            )
-
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "导出 MIDAS 坐标 JSON",
-            "exports/AnalysisRequest.json",
-            "JSON 文件 (*.json)",
-        )
-        if not path:
-            return
-
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        cases = []
-        for index, points in enumerate(point_sets, start=1):
-            piers = []
-            for pier_index, (x, y) in enumerate(points, start=1):
-                col, row = self.grid.world_to_cell(x, y)
-                piers.append({
-                    "pier_id": "T{:02d}".format(pier_index),
-                    "x": round(float(x), 3),
-                    "y": round(float(y), 3),
-                    "grid_row": int(row),
-                    "grid_col": int(col),
-                    "pier_type": "temporary",
-                })
-            # 永久墩作为固定点注入每个 case，带 pier_type=permanent（Spec v1.1）
-            for perm_index, perm in enumerate(
-                    self.grid.permanent_piers_dict(), start=1):
-                piers.append(dict(perm, pier_id="F{:02d}".format(perm_index)))
-            cases.append(build_analysis_case(
-                "G{}_I{:03d}".format(timestamp, index),
-                piers,
-                generation=0,
-                individual_id=index,
-            ))
-
-        request = build_analysis_request(
-            task_id="TASK-{}".format(timestamp),
-            project_id="TiedArchBridge_Push_01",
-            cases=cases,
-            coordinate_system="PROJECT_XY",
-            launch_direction=(1.0, 0.0),
-        )
-        export_analysis_request(path, request)
-
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        QMessageBox.information(
-            self,
-            "导出完成",
-            "已导出 {} 套坐标方案：\n{}".format(len(cases), path),
-        )
+    # ---------------- 导入 ----------------
+    # 说明：「导出栅格约束 JSON」与「导出 MIDAS 坐标 JSON」已按需求移除。
+    # 栅格约束持久化通过 GridModel.save（供自检/脚本调用），坐标导出统一由
+    # 「生成初始种群」完成（generate_initial_population），二者不再在 UI 暴露按钮。
 
     def import_grid(self):
         path, _ = QFileDialog.getOpenFileName(
