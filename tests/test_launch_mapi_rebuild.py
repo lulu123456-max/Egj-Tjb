@@ -280,6 +280,25 @@ class TestMapiPlan(unittest.TestCase):
         self.assertEqual(set(guide.active_supports) - set(arch.active_supports),
                          {8, 9, 16, 17})
 
+    def test_permanent_piers_are_generated_from_b_coordinates(self) -> None:
+        piers = tuple(
+            Pier(
+                x=pier.x,
+                y=pier.y,
+                pier_type="permanent" if index % 2 == 0 else "temporary",
+            )
+            for index, pier in enumerate(demo_piers())
+        )
+        plan = plan_launch_mapi_rebuild(self.base_raw, self.geometry, piers)
+        self.assertEqual(len(plan.planning.supports), len(piers))
+        self.assertIn("落梁支座", plan.removed_support_groups)
+        self.assertEqual(len(plan.support_states), len(self.plan.support_states))
+        self.assertEqual(len(plan.stage_names), len(self.plan.stage_names))
+        self.assertNotIn(
+            "落梁支座",
+            {str(item.get("NAME", "")) for item in plan.boundary_group_assignments.values()},
+        )
+
     def test_support_groups_and_constraints(self) -> None:
         self.assertEqual(
             len(self.plan.support_states),
