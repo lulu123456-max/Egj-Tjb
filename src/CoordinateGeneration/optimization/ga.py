@@ -356,20 +356,33 @@ class GeneticSolver:
     # ---------------- 导出 / 导入（对接 MIDAS JSON） ----------------
     def export_population(self, generation=None, task_id="TASK-GA",
                           project_id="TiedArchBridge_Push_01",
-                          launch_direction=(1.0, 0.0), path=None):
+                          launch_direction=(1.0, 0.0), path=None,
+                          permanent_piers=None):
         """把当前种群导出为多方案 AnalysisRequest JSON。
 
         ``path`` 非空时写盘；无论如何都返回 request 字典。
+        ``permanent_piers`` 为可选永久墩 dict 列表（含 pier_type=permanent），
+        作为固定点注入每个 case；不传则行为与旧版一致（仅临时墩）。
         """
         gen = self.gen if generation is None else int(generation)
+        permanent_piers = list(permanent_piers or [])
         cases = []
         for i, ind in enumerate(self.pop):
             ind.case_base = "G{:04d}".format(gen)
             ind.index = i + 1
+            # 临时墩：仅坐标（不含 section_id / 钢筋用料编码），显式标 temporary
+            piers = [
+                {"x": round(x, 6), "y": round(y, 6), "pier_type": "temporary"}
+                for x, y in ind.genes
+            ]
+            # 永久墩固定点（FP-U-05-01 标记，Spec v1.1 契约）；
+            # 与 FP-B-05-01 双层编码的衔接点：届时 permanent_piers 改由
+            # 个体编码层提供，本导出接口保持不变。
+            for perm_index, perm in enumerate(permanent_piers, start=1):
+                piers.append(dict(perm, pier_id="F{:02d}".format(perm_index)))
             cases.append({
                 "case_id": self._case_id(ind),
-                # 仅坐标：不含 section_id / 钢筋用料编码
-                "piers": [(round(x, 6), round(y, 6)) for x, y in ind.genes],
+                "piers": piers,
                 "generation": gen,
                 "individual_id": i + 1,
             })
