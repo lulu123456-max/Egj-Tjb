@@ -50,13 +50,13 @@ class TestMetricSpec(unittest.TestCase):
                 "main_girder.tie_beam.shear_stress_max_abs_mpa",
             },
         )
-        self.assertEqual(SCHEMA_VERSION, "1.0")
+        self.assertEqual(SCHEMA_VERSION, "1.1")
 
     def test_error_codes_cover_spec(self):
         for code in ("INVALID_JSON", "INVALID_SCHEMA_VERSION", "INVALID_TASK_ID",
-                     "DUPLICATE_CASE_ID", "INVALID_COORDINATE", "EMPTY_PIERS",
-                     "MODEL_REBUILD_FAILED", "LOAD_CASE_MISSING", "SOLVER_FAILED",
-                     "RESULT_EXTRACT_FAILED", "UNKNOWN_ERROR"):
+                     "DUPLICATE_CASE_ID", "INVALID_COORDINATE", "INVALID_PIER_TYPE",
+                     "EMPTY_PIERS", "MODEL_REBUILD_FAILED", "LOAD_CASE_MISSING",
+                     "SOLVER_FAILED", "RESULT_EXTRACT_FAILED", "UNKNOWN_ERROR"):
             self.assertIn(code, ERROR_CODES)
 
     def test_internal_status_maps_to_error_code(self):
@@ -87,6 +87,22 @@ class TestLayoutId(unittest.TestCase):
         a = Layout(piers=(Pier(10.0, 0.0, "Q235"),))
         b = Layout(piers=(Pier(10.0, 0.0, "Q345"),))
         self.assertNotEqual(a.layout_id(), b.layout_id())
+
+    def test_different_pier_type_changes_id(self):
+        """同坐标的 temporary 与 permanent 必须得到不同的 layout_id（避免缓存撞车）。"""
+        a = Layout(piers=(Pier(10.0, 0.0, pier_type="temporary"),))
+        b = Layout(piers=(Pier(10.0, 0.0, pier_type="permanent"),))
+        self.assertNotEqual(a.layout_id(), b.layout_id())
+        # 同类型应一致
+        self.assertEqual(a.layout_id(),
+                         Layout(piers=(Pier(10.0, 0.0),)).layout_id())
+
+    def test_default_pier_type_is_temporary(self):
+        self.assertEqual(Pier(10.0, 0.0).pier_type, "temporary")
+
+    def test_illegal_pier_type_rejected(self):
+        with self.assertRaises(ContractError):
+            Pier(10.0, 0.0, pier_type="bogus")
 
     def test_bad_coordinate_rejected(self):
         with self.assertRaises(ContractError):

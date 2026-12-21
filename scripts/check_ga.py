@@ -112,7 +112,7 @@ def main():
             "error": None,
         })
     response = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "message_type": "AnalysisResponse",
         "task_id": "TASK-TEST",
         "project_id": "TiedArchBridge_Push_01",
@@ -135,15 +135,19 @@ def main():
     print("[4] 六指标适应度回填成功（{} 项，无经济指标），score={:.6f}".format(
         len(metric_keys), solver.pop[0].fitness))
 
-    # ---- 5. 初始种群 JSON 导出（多方案，仅坐标）----
+    # ---- 5. 初始种群 JSON 导出（多方案，坐标 + 墩位类型）----
     out_path = os.path.join(BASE_DIR, "exports", "check_ga_initial_population.json")
     req = solver.export_population(generation=0, path=out_path)
     assert len(req["cases"]) > 1, "导出的方案数不为多个"
     first_pier = req["cases"][0]["piers"][0]
-    assert set(first_pier.keys()) == {"pier_id", "x", "y"}, \
-        "pier 字段含非坐标信息: {}".format(first_pier.keys())
+    # Spec v1.1：pier 含 pier_type（缺省 temporary），不再断言"仅坐标"
+    assert set(first_pier.keys()) == {"pier_id", "x", "y", "pier_type"}, \
+        "pier 字段不符: {}".format(first_pier.keys())
+    assert all(p["pier_type"] == "temporary"
+               for c in req["cases"] for p in c["piers"]), \
+        "初始种群应全为临时墩"
     assert os.path.exists(out_path), "JSON 未写盘"
-    print("[5] 初始种群 JSON 导出 {} 个方案，pier 仅含 x/y，已写盘".format(
+    print("[5] 初始种群 JSON 导出 {} 个方案，pier 含 x/y/pier_type，已写盘".format(
         len(req["cases"])))
 
     # ---- 6. 完整一代进化 ----

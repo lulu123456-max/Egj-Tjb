@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""A/B 之间唯一契约：MIDAS_JSON_API_Spec_v1.0。
+"""A/B 之间唯一契约：MIDAS_JSON_API_Spec_v1.1。
 
 对外 JSON 的字段、单位、六项应力指标与错误码，以
-docs/MIDAS_JSON_API_Spec_v1.0.md 为准；本模块只放：
+docs/MIDAS_JSON_API_Spec_v1.1.md 为准；本模块只放：
 
 1. 指标表与错误码（与 Spec 一一对应）；
 2. A 侧内部对象（Layout / EvalResult 等）；
@@ -19,8 +19,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 STRESS_UNIT = "MPa"
+
+#: 墩位类型（Spec v1.1，piers[] 可选字段）。缺省 temporary 向后兼容 v1.0 写法。
+PIER_TYPES: tuple[str, ...] = ("temporary", "permanent")
+DEFAULT_PIER_TYPE = "temporary"
 
 #: 六项力学指标（Spec 第 5 节）。键名 = JSON 路径去掉 mechanics. 与 .value，
 #: 对外嵌套对象由 exchange.mechanics_from_metrics 生成。
@@ -54,6 +58,7 @@ ERROR_CODES: dict[str, str] = {
     "INVALID_TASK_ID": "任务编号缺失或重复",
     "DUPLICATE_CASE_ID": "同一任务中存在重复 case_id",
     "INVALID_COORDINATE": "坐标字段缺失、非数值或超出合理范围",
+    "INVALID_PIER_TYPE": "墩位类型非法（只能是 temporary 或 permanent）",
     "EMPTY_PIERS": "支墩数组为空",
     "MODEL_REBUILD_FAILED": "MIDAS 模型重构失败",
     "LOAD_CASE_MISSING": "顶推分析工况缺失",
@@ -103,11 +108,16 @@ TASK_STATUSES = (TASK_STATUS_COMPLETED, TASK_STATUS_PARTIAL, TASK_STATUS_FAILED)
 # --------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Pier:
-    """一根临时支墩。x/y 为工程平面坐标（m）；section_id 为截面规格编号，可不传。"""
+    """一根支墩。x/y 为工程平面坐标（m）；section_id 为截面规格编号，可不传。
+
+    pier_type 为 Spec v1.1 的可选墩位类型：temporary（临时墩，缺省）或
+    permanent（永久墩）。缺省值保证 v1.0 写法（不传该字段）语义不变。
+    """
 
     x: float
     y: float
     section_id: str | None = None
+    pier_type: str = DEFAULT_PIER_TYPE
 
     def __post_init__(self) -> None:
         for name in ("x", "y"):
@@ -118,6 +128,10 @@ class Pier:
         object.__setattr__(self, "y", float(self.y))
         if self.section_id is not None:
             object.__setattr__(self, "section_id", str(self.section_id))
+        if self.pier_type not in PIER_TYPES:
+            raise ContractError(
+                f"墩位类型 pier_type 只能是 {'/'.join(PIER_TYPES)}，收到 {self.pier_type!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -130,11 +144,15 @@ class Layout:
         object.__setattr__(self, "piers", tuple(self.piers))
 
     def layout_id(self) -> str:
-        """内部缓存键：坐标取整到 mm、按 (x,y,section_id) 排序，与录入顺序无关。
+        """内部缓存键：坐标取整到 mm、按 (x,y,section_id,pier_type) 排序，与录入顺序无关。
 
+        纳入 pier_type 是为了避免同坐标的 temporary/permanent 墩撞缓存、返回错误结果。
         它只用于 A 侧本地缓存，不出现在对外 JSON 里；两侧匹配以 case_id 为准。
         """
-        items = sorted((round(p.x, 3), round(p.y, 3), p.section_id or "") for p in self.piers)
+        items = sorted(
+            (round(p.x, 3), round(p.y, 3), p.section_id or "", p.pier_type)
+            for p in self.piers
+        )
         payload = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 

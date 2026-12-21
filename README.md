@@ -49,7 +49,7 @@
 | `scripts/check_launch_mapi_rebuild.py` | M3 自检/执行：通过 MIDAS API 重建模型（默认只读预检） |
 | `scripts/run_launch_request.py` | M4 批处理：读 B 的请求，逐案求解并写出最终响应和进度边车 |
 | `scripts/check_launch_eval.py` | M4 离线自检：应力口径与 B 侧最终响应/进度格式 |
-| `docs/MIDAS_JSON_API_Spec_v1.0.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
+| `docs/MIDAS_JSON_API_Spec_v1.1.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
 | `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md` | B 侧规定的 A 侧回填格式、文件名、进度边车和错误码要求 |
 | `docs/拱桥顶推模型规范_v1.0.md` | 自动重构引擎所需模型组名、坐标、事件和固定支座规则 |
 | `docs/技术路线.md` | 六阶段实施路线 |
@@ -164,7 +164,7 @@ A 会在模型上传后后台准备 MIDAS：已有 API 连接时复用；没有�
 
 ## 当前状态
 
-- 对外接口以 `docs/MIDAS_JSON_API_Spec_v1.0.md` 为准：B→A 发 `AnalysisRequest`，A→B 回 `AnalysisResponse`，只传六项应力指标（导梁、主拱、系梁的组合/剪应力，MPa，全过程最大绝对值），按 `case_id` 匹配，不含经济指标。
+- 对外接口以 `docs/MIDAS_JSON_API_Spec_v1.1.md` 为准：B→A 发 `AnalysisRequest`，A→B 回 `AnalysisResponse`，只传六项应力指标（导梁、主拱、系梁的组合/剪应力，MPa，全过程最大绝对值），按 `case_id` 匹配，不含经济指标。
 - 旧原型 `src/midas_opt/optimizer.py` 里的 8 项指标仍由随机函数生成（尚未接入 MIDAS），仅作历史参考；六项应力纯计算已抽到 `stress_metrics.py`，M4 由 `launch_eval.py` 驱动。
 - 场地栅格建模工具（`src/CoordinateGeneration/`，PR #5 合入）与 A 侧评价链路并存；依赖 PyQt5。
 - 自动重建引擎按模块推进：M1（模型规范、MCT 只读解析、支承梁几何）、M2（几何驱动顶推阶段规划及本地看板）、M3（通过 MIDAS API 重建模型）和 M4（逐案分析并回填六项应力）已加入。M2 阶段规划不读取旧模型顶推阶段、不区分系梁/导梁支墩、不生成初始阶段；M3 在 M2 阶段表前后补上 `拼主拱`、`拼导梁`、`拆导梁`（基础模型原阶段名 `拆除导梁`）阶段，阶段总数为 M2 实际阶段数 + 3，不写死数字。拼装阶段的临时支墩也按本次 B 坐标重算：拼主拱不含导梁支墩，拼导梁开始含导梁外侧 y 支墩。所有临时支墩边界组按阶段重建，非临时边界组（控制弹性/刚性连接、永久支座等）保留；节点/单元、支座约束和阶段均通过 MAPI 写入，输出模型也是通过 API 另存的 `.mcb`，不产出 MCT。M4 读取 B 的 `AnalysisRequest`，逐案重建、求解，按 `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md` 写出最终响应与进度边车；历史大表接口仍留后续。

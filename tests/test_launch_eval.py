@@ -375,7 +375,7 @@ class TestBatchFiles(unittest.TestCase):
             progress = json.loads(progress_path.read_text(encoding="utf-8"))
             text = response_path.read_text(encoding="utf-8")
 
-        self.assertEqual(raw["schema_version"], "1.0")
+        self.assertEqual(raw["schema_version"], "1.1")
         self.assertEqual(raw["message_type"], "AnalysisResponse")
         self.assertEqual(raw["sender"], "A")
         self.assertEqual(raw["receiver"], "B")
@@ -496,7 +496,7 @@ class TestBatchFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ExchangeError):
                 run_analysis_request(
-                    {"schema_version": "1.0", "message_type": "AnalysisRequest"},
+                    {"schema_version": "1.1", "message_type": "AnalysisRequest"},
                     evaluator,
                     exchange_dir=tmp,
                 )

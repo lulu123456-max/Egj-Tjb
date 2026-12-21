@@ -72,7 +72,7 @@ Key 不写进仓库：优先环境变量 `MAPI_KEY`，其次注册表
 - 坐标：相对**尾部跨中**的平面坐标；x 沿顶推方向为正，y 取横桥向。A 收到后换算到模型节点。
 - 每根支墩是一条记录、一个支撑点；**数量可变**，每个方案重建支承（先清旧、再按新坐标建）。
 - 节点吸附容差 0.5 m，超过判失败（`INVALID_COORDINATE`）。
-- B 发来的规范文件 `MIDAS_JSON_API_Spec_v1.0.md` 定义了 `AnalysisRequest` / `AnalysisResponse`、按 `case_id` 匹配、失败方案要回填错误。六个指标是：导梁组合/剪应力、主拱组合/剪应力、系梁组合/剪应力；每个值带 `critical_stage`、`critical_section`。
+- B 发来的规范文件 `MIDAS_JSON_API_Spec_v1.1.md` 定义了 `AnalysisRequest` / `AnalysisResponse`、按 `case_id` 匹配、失败方案要回填错误。六个指标是：导梁组合/剪应力、主拱组合/剪应力、系梁组合/剪应力；每个值带 `critical_stage`、`critical_section`。
 - 项目里的 JSON 收发层已统一到该 Spec：`src/midas_opt/exchange.py` 负责 `AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写；原 8 项指标版契约（`docs/接口契约.md`、`docs/json交互方案.md`）已删除。
 - M4 入口是 `scripts/run_launch_request.py`：逐案 M3 重建并运行 `/doc/Anal`，默认在 `runs/exchange/` 写 `AnalysisResponse_<task_id>.json` 和 `AnalysisResponse_<task_id>.progress.json`。完整格式和失败码按 `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md`；最终响应已存在时不能覆盖。
 - A 侧不做应力参考限值筛选：MIDAS 返回的超限值或极端值按原样写入响应，由 B 侧 fitness 判为不可行并在遗传优化中淘汰。

@@ -366,6 +366,7 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
             x=float(pier.x) - shift,
             y=float(pier.y),
             section_id=pier.section_id,
+            pier_type=pier.pier_type,
         )
         for pier in raw_piers
     )

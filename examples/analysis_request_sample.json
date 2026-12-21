@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "message_type": "AnalysisRequest",
   "task_id": "TASK-20261215-0001",
   "project_id": "TiedArchBridge_Push_01",
@@ -31,7 +31,8 @@
           "x": 125.36,
           "y": 18.5,
           "grid_row": 36,
-          "grid_col": 12
+          "grid_col": 12,
+          "pier_type": "permanent"
         },
         {
           "pier_id": "P02",

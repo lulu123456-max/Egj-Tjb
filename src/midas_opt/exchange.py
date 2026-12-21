@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""A/B 之间的 JSON 收发层：MIDAS_JSON_API_Spec_v1.0。
+"""A/B 之间的 JSON 收发层：MIDAS_JSON_API_Spec_v1.1。
 
-数据流（字段、单位、错误码以 docs/MIDAS_JSON_API_Spec_v1.0.md 为准）：
+数据流（字段、单位、错误码以 docs/MIDAS_JSON_API_Spec_v1.1.md 为准）：
 
     B ── AnalysisRequest（一个 task_id + 多个候选方案 cases）──▶ A
     A ── AnalysisResponse（按 case_id 回填六项应力指标）──▶ B
@@ -20,8 +20,10 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .contracts import (
+    DEFAULT_PIER_TYPE,
     ERROR_CODES,
     METRIC_SPEC,
+    PIER_TYPES,
     REQUIRED_METRICS,
     SCHEMA_VERSION,
     STATUS_ERROR,
@@ -280,9 +282,21 @@ class ParsedRequest:
         return Layout(piers=case.piers)
 
 
+def _normalize_pier_type(value: Any, where: str) -> str:
+    """校验墩位类型：缺省为 temporary，非法取值报 INVALID_PIER_TYPE。"""
+    if value is None:
+        return DEFAULT_PIER_TYPE
+    if not isinstance(value, str) or value not in PIER_TYPES:
+        raise ExchangeError(
+            "INVALID_PIER_TYPE",
+            f"{where} 只能是 {'/'.join(PIER_TYPES)}，收到 {value!r}",
+        )
+    return value
+
+
 def _normalize_piers(piers: Any) -> list[dict[str, Any]]:
     if not isinstance(piers, (list, tuple)) or not piers:
-        raise ExchangeError("EMPTY_PIERS", "piers 至少包含 1 根临时支墩")
+        raise ExchangeError("EMPTY_PIERS", "piers 至少包含 1 根支墩")
     out: list[dict[str, Any]] = []
     for index, pier in enumerate(piers, start=1):
         if isinstance(pier, Mapping):
@@ -292,6 +306,8 @@ def _normalize_piers(piers: Any) -> list[dict[str, Any]]:
                 "pier_id": str(pier.get("pier_id") or f"P{index:02d}"),
                 "x": _number(pier["x"], f"piers[{index}].x"),
                 "y": _number(pier["y"], f"piers[{index}].y"),
+                # 显式写 pier_type；缺省也落 temporary，保证 v1.1 报文自带类型标记。
+                "pier_type": _normalize_pier_type(pier.get("pier_type"), f"piers[{index}].pier_type"),
             }
             for key in ("grid_row", "grid_col"):
                 if pier.get(key) is not None:
@@ -307,9 +323,12 @@ def _normalize_piers(piers: Any) -> list[dict[str, Any]]:
                 "pier_id": f"P{index:02d}",
                 "x": _number(pier[0], f"piers[{index}][0]"),
                 "y": _number(pier[1], f"piers[{index}][1]"),
+                "pier_type": DEFAULT_PIER_TYPE,
             }
             if len(pier) >= 3 and pier[2] is not None:
                 item["section_id"] = str(pier[2])
+            if len(pier) >= 4:
+                item["pier_type"] = _normalize_pier_type(pier[3], f"piers[{index}][3]")
         else:
             raise ExchangeError("INVALID_COORDINATE", f"piers[{index}] 格式无法识别")
         out.append(item)
@@ -329,8 +348,9 @@ def build_analysis_request(
 ) -> dict[str, Any]:
     """构造 B → A 的 AnalysisRequest。
 
-    cases 的每一项形如 {"case_id": "...", "piers": [{"x":..,"y":..,"section_id":..}, ...]}，
-    piers 也可写成 (x, y) 或 (x, y, section_id)；generation / individual_id 可选。
+    cases 的每一项形如 {"case_id": "...", "piers": [{"x":..,"y":..,"section_id":..,
+    "pier_type":..}, ...]}，piers 也可写成 (x, y)、(x, y, section_id) 或
+    (x, y, section_id, pier_type)；pier_type 缺省 temporary；generation / individual_id 可选。
     """
     task_id = _non_empty_str(task_id, "task_id", "INVALID_TASK_ID")
     project_id = _non_empty_str(project_id, "project_id")
@@ -438,7 +458,14 @@ def parse_analysis_request(payload: Any) -> ParsedRequest:
             x = _number(raw_pier.get("x"), f"{case_id}.piers[{index}].x")
             y = _number(raw_pier.get("y"), f"{case_id}.piers[{index}].y")
             section_id = raw_pier.get("section_id")
-            piers.append(Pier(x=x, y=y, section_id=None if section_id is None else str(section_id)))
+            pier_type = _normalize_pier_type(
+                raw_pier.get("pier_type"), f"{case_id}.piers[{index}].pier_type"
+            )
+            piers.append(Pier(
+                x=x, y=y,
+                section_id=None if section_id is None else str(section_id),
+                pier_type=pier_type,
+            ))
 
         generation = raw_case.get("generation")
         individual_id = raw_case.get("individual_id")

@@ -79,7 +79,7 @@ def _result(layout: Layout, status: Status = Status.OK) -> EvalResult:
 class TestRequest(unittest.TestCase):
     def test_spec_fields(self):
         record = _request()
-        self.assertEqual(record["schema_version"], "1.0")
+        self.assertEqual(record["schema_version"], "1.1")
         self.assertEqual(record["message_type"], MESSAGE_REQUEST)
         self.assertEqual(record["task_id"], TASK)
         self.assertEqual(record["project_id"], PROJECT)
@@ -96,12 +96,14 @@ class TestRequest(unittest.TestCase):
     def test_piers_normalized(self):
         record = _request()
         p0 = record["cases"][0]["piers"][0]
-        self.assertEqual(p0, {"pier_id": "P01", "x": 12.0, "y": 3.0, "section_id": "Q235"})
+        self.assertEqual(p0, {"pier_id": "P01", "x": 12.0, "y": 3.0,
+                              "pier_type": "temporary", "section_id": "Q235"})
         p1 = record["cases"][0]["piers"][1]
         self.assertEqual(p1["pier_id"], "P02")
         self.assertNotIn("section_id", p1)
         p2 = record["cases"][1]["piers"][0]
-        self.assertEqual(p2, {"pier_id": "P01", "x": 50.0, "y": 3.0, "section_id": "Q345"})
+        self.assertEqual(p2, {"pier_id": "P01", "x": 50.0, "y": 3.0,
+                              "pier_type": "temporary", "section_id": "Q345"})
 
     def test_round_trip(self):
         parsed = parse_analysis_request(_request())
@@ -175,6 +177,68 @@ class TestRequest(unittest.TestCase):
             build_analysis_request(TASK, PROJECT, _cases(), launch_direction=(0.0, 0.0))
 
 
+class TestPierType(unittest.TestCase):
+    """Spec v1.1 墩位类型：缺省 temporary、显式 permanent、非法报错、往返保留。"""
+
+    def test_default_pier_type_is_temporary(self):
+        record = _request()
+        for case in record["cases"]:
+            for pier in case["piers"]:
+                self.assertEqual(pier["pier_type"], "temporary")
+        parsed = parse_analysis_request(record)
+        self.assertTrue(all(p.pier_type == "temporary"
+                            for c in parsed.cases for p in c.piers))
+
+    def test_omitted_pier_type_in_v11_defaults_temporary(self):
+        """省略 pier_type 的 v1.1 报文解析后默认 temporary。"""
+        record = _request()
+        for case in record["cases"]:
+            for pier in case["piers"]:
+                pier.pop("pier_type", None)
+        parsed = parse_analysis_request(record)
+        self.assertTrue(all(p.pier_type == "temporary"
+                            for c in parsed.cases for p in c.piers))
+
+    def test_explicit_permanent_round_trips(self):
+        cases = [{
+            "case_id": "C1",
+            "piers": [
+                {"pier_id": "P01", "x": 1.0, "y": 2.0, "pier_type": "permanent"},
+                {"pier_id": "P02", "x": 3.0, "y": 4.0, "pier_type": "temporary"},
+            ],
+        }]
+        record = build_analysis_request(TASK, PROJECT, cases)
+        self.assertEqual(record["cases"][0]["piers"][0]["pier_type"], "permanent")
+        parsed = parse_analysis_request(record)
+        self.assertEqual(parsed.cases[0].piers[0].pier_type, "permanent")
+        self.assertEqual(parsed.cases[0].piers[1].pier_type, "temporary")
+
+    def test_tuple_input_pier_type(self):
+        cases = [{"case_id": "C1", "piers": [(1.0, 2.0), (3.0, 4.0, "Q235", "permanent")]}]
+        record = build_analysis_request(TASK, PROJECT, cases)
+        piers = record["cases"][0]["piers"]
+        self.assertEqual(piers[0]["pier_type"], "temporary")
+        self.assertEqual(piers[1]["pier_type"], "permanent")
+        self.assertEqual(piers[1]["section_id"], "Q235")
+
+    def test_illegal_pier_type_rejected_on_build(self):
+        cases = [{"case_id": "C1", "piers": [{"x": 1.0, "y": 2.0, "pier_type": "bogus"}]}]
+        with self.assertRaises(ExchangeError) as ctx:
+            build_analysis_request(TASK, PROJECT, cases)
+        self.assertEqual(ctx.exception.code, "INVALID_PIER_TYPE")
+
+    def test_illegal_pier_type_rejected_on_parse(self):
+        record = _request()
+        record["cases"][0]["piers"][0]["pier_type"] = "bogus"
+        with self.assertRaises(ExchangeError) as ctx:
+            parse_analysis_request(record)
+        self.assertEqual(ctx.exception.code, "INVALID_PIER_TYPE")
+
+    def test_error_code_registered(self):
+        from src.midas_opt.contracts import ERROR_CODES
+        self.assertIn("INVALID_PIER_TYPE", ERROR_CODES)
+
+
 class TestMechanics(unittest.TestCase):
     def test_nested_paths(self):
         metrics = {
@@ -222,7 +286,7 @@ class TestResponse(unittest.TestCase):
 
     def test_all_success(self):
         response, _ = self._build()
-        self.assertEqual(response["schema_version"], "1.0")
+        self.assertEqual(response["schema_version"], "1.1")
         self.assertEqual(response["message_type"], MESSAGE_RESPONSE)
         self.assertEqual(response["task_id"], TASK)
         self.assertEqual(response["project_id"], PROJECT)
