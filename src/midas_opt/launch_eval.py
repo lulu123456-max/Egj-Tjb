@@ -234,7 +234,10 @@ class LaunchEvaluator:
         self.gateway = gateway
         self.base_model = Path(base_model).expanduser().resolve()
         self.profile = profile
-        self.run_dir = Path(run_dir).expanduser()
+        # MAPI ``/doc/open`` needs an absolute path.  A relative run_dir
+        # would make the copied base model a relative path and MIDAS rejects
+        # it with "The project is not opened".
+        self.run_dir = Path(run_dir).expanduser().resolve()
         self.save_models = bool(save_models)
         self.analysis_timeout_s = float(analysis_timeout_s)
         self.table_timeout_s = float(table_timeout_s)

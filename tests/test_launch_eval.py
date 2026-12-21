@@ -270,6 +270,9 @@ class TestLaunchEvaluator(unittest.TestCase):
         )
         self.assertEqual(gateway.analyse_calls, 1)
         self.assertEqual(len(gateway.table_calls), 3)
+        for argument in gateway.table_calls:
+            self.assertEqual(argument["LOAD_CASE_NAMES"], ["合计(CS)"])
+            self.assertTrue(argument["OPT_CS"])
 
     def test_case_uses_an_isolated_base_copy(self) -> None:
         gateway = FakeAnalysisGateway()
@@ -286,9 +289,13 @@ class TestLaunchEvaluator(unittest.TestCase):
         self.assertNotEqual(opened_base.resolve(), self._base.resolve())
         self.assertEqual(opened_base.read_bytes(), self._base.read_bytes())
         self.assertEqual(self._base.read_bytes(), b"base model")
-        for argument in gateway.table_calls:
-            self.assertEqual(argument["LOAD_CASE_NAMES"], ["合计(CS)"])
-            self.assertTrue(argument["OPT_CS"])
+
+    def test_relative_run_dir_is_resolved_for_midas_file_open(self) -> None:
+        evaluator = LaunchEvaluator(
+            FakeAnalysisGateway(), self._base, run_dir="relative-run",
+            save_models=False,
+        )
+        self.assertTrue(evaluator.run_dir.is_absolute())
 
     def test_invalid_geometry_becomes_failed_result(self) -> None:
         gateway = FakeAnalysisGateway()
