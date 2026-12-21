@@ -166,7 +166,7 @@ def check_worker_cleanup() -> None:
     fake_evaluator.preflight = Mock()
     with patch.object(
         launch_parallel, "_new_evaluator", return_value=fake_evaluator
-    ):
+    ), patch.object(launch_parallel.time, "sleep"):
         workers = launch_dedicated_evaluators(
             2, "offline.mcb", profile=object(),
             run_dir=tempfile.gettempdir(), session_factory=Factory(),

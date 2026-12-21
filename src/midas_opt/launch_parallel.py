@@ -41,6 +41,8 @@ from .midas_session import MidasSession, log_event
 DEFAULT_WORKERS = 2
 DEFAULT_START_ATTEMPTS = 2
 DEFAULT_CASE_ATTEMPTS = 2
+PREFLIGHT_SETTLE_S = 6.0
+PREFLIGHT_ATTEMPTS = 2
 
 
 @dataclass
@@ -143,7 +145,24 @@ def launch_dedicated_evaluators(
                     table_timeout_s=table_timeout_s,
                 )
                 started = time.perf_counter()
-                evaluator.preflight()
+                # MIDAS 的 /config/ver 已可用时，工程界面可能还没完全就绪；
+                # 立即 /doc/open 会偶发 “The project is not opened”。等待后
+                # 重试 preflight，不把这种启动竞态误判成实例不可用。
+                time.sleep(PREFLIGHT_SETTLE_S)
+                for preflight_try in range(1, PREFLIGHT_ATTEMPTS + 1):
+                    try:
+                        evaluator.preflight()
+                        break
+                    except Exception as exc:  # noqa: BLE001 - 启动就绪竞态
+                        if preflight_try >= PREFLIGHT_ATTEMPTS:
+                            raise
+                        _emit(
+                            log,
+                            f"专用 MIDAS 实例 {index} 预检失败（第 "
+                            f"{preflight_try}/{PREFLIGHT_ATTEMPTS} 次）："
+                            f"{type(exc).__name__}: {exc}；稍后重试",
+                        )
+                        time.sleep(PREFLIGHT_SETTLE_S)
                 preflight_wall_s += time.perf_counter() - started
             except Exception as exc:  # noqa: BLE001 - 单实例启动失败可重试
                 last_error = exc

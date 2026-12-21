@@ -233,7 +233,7 @@ class TestWorkerLaunch(unittest.TestCase):
                 RuntimeError("preflight failed"),
                 healthy,
             ],
-        ):
+        ), patch.object(launch_parallel.time, "sleep"):
             workers = launch_dedicated_evaluators(
                 2, "bridge.mcb", profile=object(), session_factory=factory,
                 start_attempts=2,
@@ -245,6 +245,29 @@ class TestWorkerLaunch(unittest.TestCase):
         self.assertEqual([session.shutdown_calls for session in sessions], [1, 1, 0])
         workers.close()
         self.assertEqual(sessions[-1].shutdown_calls, 1)
+
+    def test_transient_preflight_failure_retries_on_same_session(self):
+        sessions: list[_FakeSession] = []
+
+        def factory():
+            session = _FakeSession()
+            sessions.append(session)
+            return session
+
+        evaluator = Mock()
+        evaluator.preflight = Mock(side_effect=[RuntimeError("project not opened"), None])
+        with patch.object(
+            launch_parallel, "_new_evaluator", return_value=evaluator
+        ), patch.object(launch_parallel.time, "sleep"):
+            workers = launch_dedicated_evaluators(
+                1, "bridge.mcb", profile=object(), session_factory=factory,
+                start_attempts=1,
+            )
+        self.assertEqual(evaluator.preflight.call_count, 2)
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(len(workers.sessions), 1)
+        workers.close()
+        self.assertEqual(sessions[0].shutdown_calls, 1)
 
     def test_all_instance_launches_fail_returns_no_evaluators(self):
         class BrokenSession(_FakeSession):
