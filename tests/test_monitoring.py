@@ -243,6 +243,20 @@ class TestBuildSnapshot(unittest.TestCase):
                 "arch_shear", "tie_combined", "tie_shear",
             })
 
+    def test_pier_count_excludes_permanent(self):
+        """支墩数目只计临时墩，永久墩不计入（第二目标口径）。"""
+        with tempfile.TemporaryDirectory() as d:
+            req = _request("T1", ["C1"])
+            req["cases"][0]["piers"] = [
+                {"pier_id": "T01", "x": 1.0, "y": 15.8, "pier_type": "temporary"},
+                {"pier_id": "T02", "x": 2.0, "y": 15.8, "pier_type": "temporary"},
+                {"pier_id": "F01", "x": 3.0, "y": 15.8, "pier_type": "permanent"},
+            ]
+            (Path(d) / request_filename("T1")).write_text(
+                json.dumps(req, ensure_ascii=False), encoding="utf-8")
+            snap = build_snapshot("T1", d)
+            self.assertEqual(snap.cases[0].pier_count, 2)
+
 
 class TestMonitorTabUI(unittest.TestCase):
     @classmethod

@@ -33,8 +33,9 @@
 
 适应度
 ------
-只使用 MIDAS 通过 AnalysisResponse JSON 回传的**六项力学指标**，
-经 :func:`fitness.calculate_fitness` 计算，不含任何经济 / 造价指标。
+使用 MIDAS 通过 AnalysisResponse JSON 回传的**六项力学指标**，经
+:func:`fitness.calculate_fitness` 计算力学综合得分；第二目标为临时支墩数目
+（永久墩不计入，见 FP-B-03-02），不含任何经济 / 造价指标。
 由于有限元分析是外部异步过程，本求解器采用「导出种群 → 外部分析 →
 导入结果回填适应度 → 进化一代」的驱动方式，而不在迭代内部直接调 API。
 """
@@ -104,6 +105,11 @@ class Individual:
     def genes(self):
         """纯坐标编码 ``[(x, y), ...]``（无钢筋用料代码）。"""
         return [(x, y) for x in self._xs for y in (-self._a, self._a)]
+
+    @property
+    def pier_count(self):
+        """临时支墩数目（第二目标）；永久墩由固定层承载，始终不计入。"""
+        return 2 * self.n_x
 
     # ---------- 内部写方法（供求解器变异 / 修复使用） ----------
     def _set_xs(self, xs):
@@ -420,7 +426,7 @@ class GeneticSolver:
                 ind.fitness = float("inf")
                 ind.feasible = False
                 continue
-            res = calculate_fitness(item, self.cfg)
+            res = calculate_fitness(item, self.cfg, pier_count=ind.pier_count)
             ind.indicators = res["values"]
             ind.fitness = res["score"]
             ind.feasible = res["feasible"] and math.isfinite(res["score"])
