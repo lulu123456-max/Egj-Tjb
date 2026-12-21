@@ -4,7 +4,7 @@
 设计原则
 --------
 1. **唯一实现**：报文构造 / 校验 / 解析全部委托给 ``midas_opt.exchange``，
-   它严格对应 ``docs/MIDAS_JSON_API_Spec_v1.0.md``（schema、错误码、
+   它严格对应 ``docs/MIDAS_JSON_API_Spec_v1.1.md``（schema、错误码、
    case_id 匹配、六指标嵌套转换都已实现并有测试）。
 2. **薄适配**：本模块只做两件事——
    - 把简版 ``contracts.analysis_json`` 的函数名映射过来，让调用方零成本迁移；

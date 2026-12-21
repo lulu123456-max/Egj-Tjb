@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "message_type": "AnalysisResponse",
   "task_id": "TASK-20261215-0001",
   "project_id": "TiedArchBridge_Push_01",

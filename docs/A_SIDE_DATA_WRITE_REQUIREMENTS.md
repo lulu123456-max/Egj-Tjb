@@ -1,8 +1,18 @@
 # A 侧数据写入要求（MIDAS → B）
 
-> 适用协议：`MIDAS_JSON_API_Spec_v1.0.md`
+> 适用协议：`MIDAS_JSON_API_Spec_v1.1.md`
 > 依据代码：`src/midas_opt/exchange.py`、`src/midas_opt/contracts.py`、`src/CoordinateGeneration/monitoring/progress_model.py`
 > 本文只规定 **A 侧（MIDAS 分析程序）写回文件** 的要求；请求格式以 SPEC 为准。
+
+---
+
+> ## ⚠️ A 侧重点注意（v1.1 升级，请优先阅读）
+>
+> 1. **协议版本严格化**：`schema_version` 固定 `"1.1"`，**不接受 `"1.0"` 历史报文**（按 `INVALID_SCHEMA_VERSION` 拒绝）；A 端写回 `AnalysisResponse` 也必须用 `"1.1"`。
+> 2. **新增 `pier_type`**：`piers[]` 可带可选字段 `pier_type`（`temporary` 临时墩，缺省 / `permanent` 永久墩）。A 端须按此区分处理，`permanent` **不得当作临时支承重复重建**；非法取值按 `INVALID_PIER_TYPE` 拒绝。
+> 3. **上线顺序（关键）**：**A 端必须先于 B 端升级**。老 A 端会按 Spec §10 忽略未知字段，把 `permanent` 误当临时墩重建，导致力学结果错误；B 端须等 A 端就绪后再发 v1.1 报文。
+> 4. **待 A 侧确认**：永久墩进入 MIDAS 的具体语义（复用基础模型已有支承 / 按坐标重建）、`piers[]` 字段是否满足建模需要——请在对接评审时明确。
+> 5. **评审签字**：按验收标准，本契约类 FP 须 A/B 双方评审签字后方可关闭；签字前下游永久墩系列 FP 保持 `todo`。
 
 ---
 
@@ -17,6 +27,19 @@ B（优化程序） <--AnalysisResponse_<task_id>.json--  A（MIDAS）
 - A 负责读取请求、执行 MIDAS 分析、写回结果。
 - 两侧必须使用**同一个 `task_id`**；响应 JSON 体内的 `task_id` 必须与文件名中的 `task_id` 一致。
 - 结果匹配以 **`case_id`** 为准，**不允许按数组顺序匹配**。
+
+### 1.1 墩位类型（`pier_type`，Spec v1.1）
+
+A 端读取请求时，`piers[]` 可带可选字段 `pier_type`：
+
+| 取值 | 含义 | A 端处理 |
+|---|---|---|
+| `temporary`（缺省） | 临时支墩 | 按坐标更新临时支承位置，与 v1.0 行为一致 |
+| `permanent` | 永久墩（既有永久支承） | 按坐标纳入 MIDAS 顶推全过程分析，**不得当作临时支承重复重建** |
+
+- `pier_type` 缺省时按 `temporary` 处理；非法取值按 `INVALID_PIER_TYPE` 拒绝。
+- 响应格式（`AnalysisResponse`）本身不含 `pier_type`，六项指标仍按 `case_id` 回填。
+- **上线顺序**：A 端须先于 B 端升级。老 A 端按 Spec §10 忽略未知字段，会把 `permanent` 误当临时墩重建，故 B 端须等 A 端就绪后再发 v1.1 报文。
 
 ---
 
@@ -61,7 +84,7 @@ A 写回的 JSON 顶层必须包含以下字段：
 
 | 字段 | 类型 | 必填 | 要求 |
 |---|---|---:|---|
-| `schema_version` | string | 是 | 固定 `"1.0"` |
+| `schema_version` | string | 是 | 固定 `"1.1"`（严格校验，不接受 `"1.0"` 历史报文） |
 | `message_type` | string | 是 | 固定 `"AnalysisResponse"` |
 | `task_id` | string | 是 | 原样回传请求中的 `task_id` |
 | `project_id` | string | 是 | 原样回传请求中的 `project_id` |
@@ -162,6 +185,7 @@ A 写回的 JSON 顶层必须包含以下字段：
 | `INVALID_TASK_ID` | 任务编号缺失或重复 |
 | `DUPLICATE_CASE_ID` | 同一任务中存在重复 case_id |
 | `INVALID_COORDINATE` | 坐标缺失、非数值或超出合理范围 |
+| `INVALID_PIER_TYPE` | 墩位类型非法（只能 temporary / permanent） |
 | `EMPTY_PIERS` | 支墩数组为空 |
 | `MODEL_REBUILD_FAILED` | MIDAS 模型重构失败 |
 | `LOAD_CASE_MISSING` | 顶推分析工况缺失 |
@@ -220,7 +244,7 @@ AnalysisResponse_<task_id>.progress.json
 
 - [ ] 文件名是 `AnalysisResponse_<请求中的 task_id>.json`
 - [ ] JSON 体内 `task_id` 与文件名一致
-- [ ] `message_type = "AnalysisResponse"`，`schema_version = "1.0"`
+- [ ] `message_type = "AnalysisResponse"`，`schema_version = "1.1"`
 - [ ] `sender = "A"`，`receiver = "B"`
 - [ ] 请求中的每个 `case_id` 都在 `results[]` 中出现且只出现一次
 - [ ] 成功 case 的 `mechanics` 含六项指标，且 `value` 为数值

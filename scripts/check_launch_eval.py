@@ -122,7 +122,7 @@ def check_batch_files() -> None:
         raw = json.loads(response_path.read_text(encoding="utf-8"))
         progress = json.loads(progress_path.read_text(encoding="utf-8"))
 
-    _check(raw["schema_version"] == "1.0", "schema_version 不对")
+    _check(raw["schema_version"] == "1.1", "schema_version 不对")
     _check(raw["message_type"] == "AnalysisResponse", "message_type 不对")
     _check(raw["task_id"] == request.task_id, "response.task_id 与文件名不一致")
     _check(raw["project_id"] == request.project_id, "project_id 不对")
