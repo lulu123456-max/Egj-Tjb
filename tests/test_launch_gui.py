@@ -92,6 +92,32 @@ class TestExecuteM4Preflight(unittest.TestCase):
                 (exchange / response_filename(task_id)).exists()
             )
 
+    def test_execute_passes_worker_count_to_parallel_runner(self):
+        payload = _sample_payload()
+        task_id = payload["task_id"]
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            exchange = base / "exchange"
+            exchange.mkdir()
+            _write_request(exchange / request_filename(task_id), payload)
+            model = base / "bridge.mcb"
+            model.write_bytes(b"not-a-real-model")
+            sentinel = object()
+            with patch.object(
+                launch_gui,
+                "run_request_with_dedicated_workers",
+                return_value=sentinel,
+            ) as runner:
+                outcome = execute_m4_task(
+                    task_id, model, exchange, workers=3,
+                    run_dir=base / "run", save_models=False,
+                )
+
+        self.assertIs(outcome, sentinel)
+        kwargs = runner.call_args.kwargs
+        self.assertEqual(kwargs["workers"], 3)
+        self.assertFalse(kwargs["save_models"])
+
 
 class TestM4RunWorker(unittest.TestCase):
     def test_worker_logs_progress_and_completed_result(self):
@@ -305,6 +331,27 @@ class TestJointWindowAutoRun(unittest.TestCase):
             self.assertEqual(window.ed_model.text(), str(model.resolve()))
             self.assertIn("自动启动 2 个实例", window.lbl_midas.text())
             self.assertFalse(hasattr(window, "_start_midas_preparation"))
+
+    def test_parallel_worker_count_is_passed_to_runner(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window.sp_workers.setValue(3)
+        self.assertIn("3 个实例", window.lbl_midas.text())
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "bridge.mcb"
+            model.write_bytes(b"not-a-real-model")
+            window.ed_model.setText(str(model))
+            calls = []
+
+            def fake_start(task_id, exchange_dir, model_path, workers=2):
+                calls.append((task_id, workers))
+                return True
+
+            window._controller.start = fake_start
+            window._start_m4("T-JOINT", directory)
+            self.assertEqual(calls, [("T-JOINT", 3)])
 
 
 if __name__ == "__main__":
