@@ -9,12 +9,14 @@ The model is a normal construction-stage model, but the final stage table is:
 
     拼主拱 -> 拼导梁 -> (M2 launch stages) -> 拆导梁
 
-The two assembly stages and the dismantle stage inherit their structure and
-load actions from the base model.  The base model's boundary groups and
-constraints are intentionally not inherited: it is a superstructure-only
-template.  All support boundary groups and constraints, for both temporary
-and permanent piers, are rebuilt from B's pier coordinates.  The launch
-stage count is whatever M2 returned; it is never hard-coded.
+The two assembly stages and the dismantle stage inherit their structure,
+load and structural-link boundary actions from the base model.  Support
+constraints in boundary groups are removed: it is a superstructure-only
+template for supports.  Boundary groups without constraints carry elastic
+or rigid links and are kept.  All support boundary groups and constraints,
+for both temporary and permanent piers, are rebuilt from B's pier
+coordinates.  The launch stage count is whatever M2 returned; it is never
+hard-coded.
 """
 from __future__ import annotations
 
@@ -690,16 +692,48 @@ def _boundary_name(item: Any) -> str:
     return str(item).strip()
 
 
-def _strip_boundary_actions(stage: Mapping[str, Any]) -> dict[str, Any]:
-    """Copy a base stage without any of its original boundary actions.
+def _support_boundary_group_names(raw: MapiRawModel) -> set[str]:
+    """Boundary groups that contain constraints (external support groups).
 
-    The base model is only allowed to provide the superstructure, loads and
-    reference stages.  All supports, including permanent ones, are rebuilt
-    from B's ``piers`` coordinates, so every base boundary action must go.
+    The base model also has boundary groups without any constraint items;
+    those groups carry elastic/rigid links that connect parts of the
+    superstructure.  They are not supports and must be preserved.
+    """
+    names: set[str] = set()
+    for entry in raw.constraints.values():
+        if not isinstance(entry, Mapping):
+            continue
+        for item in entry.get("ITEMS", []):
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("GROUP_NAME", "")).strip()
+            if name:
+                names.add(name)
+    return names
+
+
+def _strip_boundary_actions(
+    stage: Mapping[str, Any],
+    support_groups: set[str],
+) -> dict[str, Any]:
+    """Copy a base stage without actions for external support groups.
+
+    Actions of structural link groups are preserved; the base model is a
+    superstructure template and those links are part of its stiffness.
     """
     result = deepcopy(dict(stage))
-    result.pop("ACT_BNGR", None)
-    result.pop("DACT_BNGR", None)
+    for key in ("ACT_BNGR", "DACT_BNGR"):
+        value = result.get(key)
+        if not isinstance(value, list):
+            continue
+        kept = [
+            item for item in value
+            if _boundary_name(item) not in support_groups
+        ]
+        if kept:
+            result[key] = kept
+        else:
+            result.pop(key, None)
     return result
 
 
@@ -740,6 +774,7 @@ def _build_stage_assignments(
     guide_name: str,
     dismantle_name: str,
     states: Sequence[StageSupportState],
+    support_groups: set[str],
 ) -> dict[str, dict[str, Any]]:
     stages = raw.stage_records()
     # A launch stage is only a source of non-action metadata (durations, save
@@ -765,7 +800,7 @@ def _build_stage_assignments(
     previous_group = ""
     for no, (kind, source, name, target_group) in enumerate(specs, start=1):
         if kind == "base" and source is not None:
-            stage = _strip_boundary_actions(source)
+            stage = _strip_boundary_actions(source, support_groups)
             stage.pop("ID", None)
             stage["NAME"] = name
             stage["NO"] = no
@@ -835,14 +870,16 @@ def plan_launch_mapi_rebuild(
     guide_stage = _find_stage(base_stages, (guide_name,), "拼导梁")
     dismantle_stage = _find_stage(base_stages, DISMANTLE_STAGE_ALIASES, "拆除导梁")
 
-    # The base model is a superstructure-only template.  Every boundary group
-    # in it is removed; all supports are generated from B's piers.  Keep the
-    # old names only to avoid reusing boundary-group names while rebuilding.
+    # The base model is a superstructure-only template.  Boundary groups that
+    # hold constraints are external supports and are removed; boundary groups
+    # without constraints carry structural elastic/rigid links and are kept.
+    # Keep all old names to avoid reusing boundary-group names while rebuilding.
     base_boundary_groups = {
         str(item.get("NAME", "")).strip()
         for item in raw.boundary_groups.values()
         if str(item.get("NAME", "")).strip()
     }
+    base_support_groups = _support_boundary_group_names(raw)
     guide_state = _structure_guide_active(base_stages, profile.guide_group)
     planning = plan_launch_stages(
         geometry,
@@ -902,13 +939,18 @@ def plan_launch_mapi_rebuild(
         guide_name=guide_name,
         dismantle_name=dismantle_name,
         states=states,
+        support_groups=base_support_groups,
     )
     constraint_assignments = _build_constraint_assignments(
         states=states
     )
 
     base_boundary_ids = tuple(
-        sorted(int(group_id) for group_id in raw.boundary_groups)
+        sorted(
+            int(group_id)
+            for group_id, item in raw.boundary_groups.items()
+            if str(item.get("NAME", "")).strip() in base_support_groups
+        )
     )
     support_group_by_stage = {state.name: state.group_name for state in states}
     # The dismantle stage keeps the final launch support group.
@@ -935,7 +977,7 @@ def plan_launch_mapi_rebuild(
         new_node_ids=tuple(new_node_ids),
         new_element_ids=tuple(new_element_ids),
         split_elements=tuple(sorted(split_ranges)),
-        removed_support_groups=tuple(sorted(base_boundary_groups)),
+        removed_support_groups=tuple(sorted(base_support_groups)),
     )
 
 

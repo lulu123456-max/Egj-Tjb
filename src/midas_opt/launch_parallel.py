@@ -292,9 +292,14 @@ def run_parallel_analysis_request(
                             if error is not None:
                                 retry_detail = f"{type(error).__name__}: {error}"
                             else:
+                                reason = str(
+                                    result.diagnostics.get("reason") or ""
+                                ).strip()
                                 retry_detail = str(
                                     result.error_code or result.status.value
                                 )
+                                if reason:
+                                    retry_detail += f": {reason}"
                             _emit(
                                 log,
                                 f"[实例{worker_index}] {current.case_id} 第 "

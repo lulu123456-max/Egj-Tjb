@@ -324,20 +324,35 @@ class TestMapiPlan(unittest.TestCase):
                 {"1110000", "0110000"},
             )
 
-    def test_all_base_boundary_groups_and_constraints_are_removed(self) -> None:
-        """基础模型只提供上部结构，不能保留任何旧约束/边界组。"""
+    def test_all_base_support_constraints_removed_but_link_groups_kept(self) -> None:
+        """旧支座约束全部清空；承载结构连接的边界组保留。"""
         base_names = {
             str(item.get("NAME", "")).strip()
             for item in self.base_raw.boundary_groups.values()
             if str(item.get("NAME", "")).strip()
         }
+        support_names = {
+            str(item.get("GROUP_NAME", "")).strip()
+            for entry in self.base_raw.constraints.values()
+            for item in entry.get("ITEMS", [])
+            if isinstance(item, dict)
+        }
+        link_names = base_names - support_names
         removed = set(self.plan.removed_support_groups)
-        self.assertEqual(removed, base_names)
+        self.assertEqual(removed, support_names)
         self.assertIn("顶推2.7m", removed)
         self.assertIn("拼梁支撑", removed)
         self.assertIn("落梁支座", removed)
-        self.assertIn("导梁", removed)
-        self.assertEqual(len(self.plan.boundary_group_deletes), len(self.base_raw.boundary_groups))
+        self.assertNotIn("导梁", removed)
+        self.assertIn("导梁", link_names)
+        self.assertEqual(
+            len(self.plan.boundary_group_deletes),
+            sum(
+                1
+                for item in self.base_raw.boundary_groups.values()
+                if str(item.get("NAME", "")).strip() in support_names
+            ),
+        )
 
         boundary_actions = {
             str(item.get("BNGR_NAME", "") if isinstance(item, dict) else item).strip()
@@ -345,10 +360,11 @@ class TestMapiPlan(unittest.TestCase):
             for key in ("ACT_BNGR", "DACT_BNGR")
             for item in stage.get(key, [])
         }
-        self.assertFalse(boundary_actions & base_names)
+        self.assertFalse(boundary_actions & support_names)
         new_groups = {state.group_name for state in self.plan.support_states}
         self.assertTrue(new_groups)
-        self.assertTrue(boundary_actions.issubset(new_groups))
+        self.assertTrue(boundary_actions.issubset(new_groups | link_names))
+        self.assertTrue(boundary_actions & link_names)
 
     def test_base_structure_and_load_actions_are_preserved(self) -> None:
         base = {stage.name: stage for stage in self.base_mct.stages}
@@ -374,7 +390,7 @@ class TestMapiPlan(unittest.TestCase):
             for text in base_final.actions.get("DELEM", [])
             for name, value in self.base_mct.pair_actions(text)
         ])
-        self.assertNotIn("导梁", new_final.get("DACT_BNGR", []))
+        self.assertIn("导梁", new_final.get("DACT_BNGR", []))
 
     def test_contact_y_uses_guide_line_in_guide_assembly(self) -> None:
         guide_state = self.plan.support_states[1]
@@ -440,7 +456,19 @@ class TestMapiApply(unittest.TestCase):
         self.assertNotIn("落梁支座", final_groups)
         self.assertIn("TEMP_SUP_GEN_001", final_groups)
         new_group_names = {state.group_name for state in result.support_states}
+        support_names = {
+            str(item.get("GROUP_NAME", "")).strip()
+            for entry in raw.constraints.values()
+            for item in entry.get("ITEMS", [])
+            if isinstance(item, dict)
+        }
+        link_names = {
+            str(item.get("NAME", "")).strip()
+            for item in raw.boundary_groups.values()
+            if str(item.get("NAME", "")).strip()
+        } - support_names
         self.assertFalse(final_groups & set(result.removed_support_groups))
+        self.assertTrue(link_names.issubset(final_groups))
         constraint_groups = {
             str(item.get("GROUP_NAME", "")).strip()
             for entry in gateway.current.constraints.values()
@@ -455,7 +483,9 @@ class TestMapiApply(unittest.TestCase):
             for key in ("ACT_BNGR", "DACT_BNGR")
             for item in stage.get(key, [])
         }
-        self.assertTrue(final_boundary_actions.issubset(new_group_names))
+        self.assertTrue(
+            final_boundary_actions.issubset(new_group_names | link_names)
+        )
 
     def test_dry_run_does_not_modify_or_save(self) -> None:
         raw = _to_api_raw(MctDocument.read(SIMPLE_MODEL))

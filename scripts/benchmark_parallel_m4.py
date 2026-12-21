@@ -107,6 +107,10 @@ def main(argv: list[str] | None = None) -> int:
         "--case-attempts", type=int, default=2,
         help="单个 case 抛异常后的最多尝试次数",
     )
+    parser.add_argument(
+        "--no-save-models", action="store_true",
+        help="不保存逐案 .mcb（默认保存；关闭时部分结果可能无法取数）",
+    )
     args = parser.parse_args(argv)
 
     model = Path(args.model).expanduser().resolve()
@@ -138,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
         "workers_requested": args.workers,
         "start_attempts": args.start_attempts,
         "case_attempts": args.case_attempts,
+        "save_models": not args.no_save_models,
     }
     workers_set = None
     try:
@@ -147,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
             model,
             start_attempts=args.start_attempts,
             run_dir=base_dir,
-            save_models=False,
+            save_models=not args.no_save_models,
             log=lambda message: print(message, flush=True),
         )
         report["launch_wall_s"] = workers_set.launch_wall_s
@@ -195,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": parallel_results[case.case_id].ok,
                 "status": parallel_results[case.case_id].status.value,
                 "error_code": parallel_results[case.case_id].error_code,
+                "error_reason": parallel_results[case.case_id].diagnostics.get("reason"),
                 "elapsed_s": parallel_results[case.case_id].elapsed_s,
                 "metrics": _metric_snapshot(parallel_results[case.case_id]),
             }
@@ -206,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": serial_results[case.case_id].ok,
                 "status": serial_results[case.case_id].status.value,
                 "error_code": serial_results[case.case_id].error_code,
+                "error_reason": serial_results[case.case_id].diagnostics.get("reason"),
                 "elapsed_s": serial_results[case.case_id].elapsed_s,
                 "metrics": _metric_snapshot(serial_results[case.case_id]),
             }
