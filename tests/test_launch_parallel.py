@@ -269,6 +269,31 @@ class TestWorkerLaunch(unittest.TestCase):
         workers.close()
         self.assertEqual(sessions[0].shutdown_calls, 1)
 
+    def test_workers_have_isolated_model_directories(self):
+        run_dirs: list[Path] = []
+
+        def new_evaluator(config, base_model, profile, *, run_dir, **kwargs):
+            run_dirs.append(Path(run_dir))
+            evaluator = Mock()
+            evaluator.preflight = Mock()
+            return evaluator
+
+        with patch.object(
+            launch_parallel, "_new_evaluator", side_effect=new_evaluator
+        ), patch.object(launch_parallel.time, "sleep"):
+            workers = launch_dedicated_evaluators(
+                2, "bridge.mcb", profile=object(),
+                run_dir="isolated-run", session_factory=_FakeSession,
+            )
+        try:
+            self.assertEqual(len(run_dirs), 2)
+            self.assertNotEqual(run_dirs[0], run_dirs[1])
+            self.assertEqual(
+                [path.name for path in run_dirs], ["worker_1", "worker_2"]
+            )
+        finally:
+            workers.close()
+
     def test_all_instance_launches_fail_returns_no_evaluators(self):
         class BrokenSession(_FakeSession):
             def launch_dedicated(self):

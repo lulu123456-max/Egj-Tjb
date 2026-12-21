@@ -139,7 +139,9 @@ def launch_dedicated_evaluators(
                     config,
                     base,
                     base_profile,
-                    run_dir=run_root,
+                    # 每个 worker 独立目录：串行/并行对照或跨 worker
+                    # 重试时，不能同时占用同一个 case 的 .mcb/.OUT。
+                    run_dir=run_root / f"worker_{index}",
                     save_models=save_models,
                     analysis_timeout_s=analysis_timeout_s,
                     table_timeout_s=table_timeout_s,
