@@ -32,7 +32,7 @@ Key 不写进仓库：优先环境变量 `MAPI_KEY`，其次注册表
 
 报 **`client does not exist`** = 云端没有连上的客户端（没开模型、没点 Connect、Key 不匹配或软件没开），不是网络问题。
 
-联合调试界面（`src/CoordinateGeneration/main.py`）不要求用户手工做上面的准备：上传 `.mcb` 后，若发现没有已连接的 MAPI 客户端，程序会申请一个临时 Key、启动独立 MIDAS 实例并打开该模型，再把临时 Key 交给本次会话使用；原 MIDAS 窗口不关闭。直接运行 HTTP/CLI 脚本时仍遵循上面的连接前提。
+联合调试界面（`src/CoordinateGeneration/main.py`）不要求用户手工做上面的准备：导出初始种群后，A 会按界面上的「并行实例」数（默认 2）申请各自的临时 Key，启动多个独立的专用 MIDAS 实例并打开上传的基础模型；每个实例只处理自己领到的 case，批处理结束只关闭本批启动的实例，原 MIDAS 窗口不关闭。直接运行 HTTP/CLI 脚本时仍遵循上面的连接前提，CLI 可用 `--workers` 指定同样的并行实例数。
 
 ## 3. HTTP 端点速查（已验证）
 
