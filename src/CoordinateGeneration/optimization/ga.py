@@ -1,43 +1,42 @@
 # -*- coding: utf-8 -*-
-"""临时支墩布置遗传算法求解器（X 等间距 × Y 关于 0 对称双排编码）。
+"""临时支墩布置多目标遗传算法求解器（x 坐标 + 个数编码，Y 由用户输入固定）。
 
-编码规则
---------
-个体对外表现为**纯坐标列表** ``[(x, y), ...]``，不包含截面 / 钢筋用料编码
-（参考软件中的第三位 ``mat_code`` 已删除）。
+编码规则（FP-B-04-01，决策 D7）
+------------------------------
+- **y 不纳入编码**：两排临时墩的 y 恒为 ``-Y``、``+Y``（用户输入幅值，
+  即 ``ga['y_amp']``，默认界面 15.8），由 :class:`Individual` 的 ``a`` 承载。
+  为兼容旧调用，未传 ``y_amp`` 时仍保留旧的幅值随机/变异行为。
+- **纳入编码的是临时墩 x 坐标与墩个数**：
+  * ``xs``：沿顶推方向等间距的 x 坐标序列，序列长度 ``n_x`` 即 x 列数；
+  * 临时墩数目（第二目标）``pier_count = 2 * n_x``，个数变化通过
+    ``n_x ± 1`` 的列数变异实现（见 :meth:`GeneticSolver._mutate_count`）。
+- 每列 x 对应两排墩：``[(x, -a), (x, a) for x in xs]``，与
+  ``GridModel.combination_candidate_points`` 的生成规则完全一致。
 
-坐标由一组参数唯一确定，便于在保证约束的前提下做遗传操作：
-- ``xs``：沿顶推方向等间距的 x 坐标序列（长度 n_x）；
-- ``a``：横向幅值，两排临时墩的 y 恒为 ``-a`` 与 ``+a``（关于 y=0 对称）。
-  传入 ``ga['y_amp']`` 时 a 固定为该输入值（默认界面 15.8），与
-  ``GridModel.combination_candidate_points`` 的生成规则一致。
+多目标优化（NSGA-II 风格，目标均为越小越优）
+--------------------------------------------
+1. 目标 1：力学综合得分 ``fitness``（六项力学指标加权归一化利用率 +
+   超限重罚，见 :func:`fitness.calculate_fitness`）；
+2. 目标 2：临时支墩数目 ``pier_count``（永久墩不计入，见 FP-B-03-02 / B-05-03）。
 
-因此一个个体共 ``2 * n_x`` 个墩：``[(x, -a), (x, a) for x in xs]``，
-与 ``GridModel.combination_candidate_points`` 的生成规则完全一致。
-
-遗传算子
---------
-- 选择：轮盘赌 + 精英保留（适应度越小越优）。
-- 交叉：参数级交叉，交换父本的 ``a``（幅值）或 ``xs``（等间距序列），
-  子代天然满足对称与等间距；交叉后再做约束检查 / 修复。
-- 变异（严格按约定）：
-  * y 变异：只在取值范围内改变 ``|a|``，再取 ``±a`` 两个相反数；
-  * x 变异：只改变「最小 x」「最大 x」「x 间距」三者之一，
-    并据此重建整列等间距 x，保证相邻 x 间距相同。
+- 非支配排序：:func:`dominates` / :func:`fast_non_dominated_sort`；
+- 拥挤度距离：:func:`crowding_distance`（同一非支配层内维持目标空间多样性）；
+- 选择：二元锦标赛（先比非支配层 rank，同层比拥挤度，再比力学得分）；
+- 精英保留：优先保留第一非支配层中拥挤度大者，连同适应度原样进入下一代；
+- 档案：:attr:`GeneticSolver.archive` 保存跨代非支配解集合（Pareto 档案），
+  :meth:`GeneticSolver.pareto_front` 输出当前 Pareto 前沿，
+  :attr:`GeneticSolver.front_history` 记录每代前沿（每代档案）。
 
 约束（硬约束，生成即修复）
 --------------------------
 1. 所有墩位不得落在禁布栅格 / 越出场地；
 2. y 坐标恰好为一对相反数 ``-a``、``+a``；
-3. x 坐标等间距（相邻差相等，容差内）。
+3. x 坐标等间距（相邻差相等，容差内）；列数在 ``[n_min, n_max]`` 可行集内。
 
-适应度
-------
-使用 MIDAS 通过 AnalysisResponse JSON 回传的**六项力学指标**，经
-:func:`fitness.calculate_fitness` 计算力学综合得分；第二目标为临时支墩数目
-（永久墩不计入，见 FP-B-03-02），不含任何经济 / 造价指标。
-由于有限元分析是外部异步过程，本求解器采用「导出种群 → 外部分析 →
-导入结果回填适应度 → 进化一代」的驱动方式，而不在迭代内部直接调 API。
+外部评价驱动方式
+----------------
+由于有限元分析是外部异步过程，本求解器沿用「导出种群 → 外部分析 →
+导入结果回填适应度 → 进化一代」的驱动方式，不在迭代内部直接调 API。
 """
 
 import math
@@ -63,7 +62,8 @@ class Individual:
     """一个临时墩布置方案（个体）。
 
     ``genes`` 是纯坐标 ``[(x, y), ...]``；内部以 ``(xs, a)`` 参数化保存，
-    保证任何时刻都满足「x 等间距、y=±a」的结构约束。
+    其中 ``len(xs)`` 即 x 列数（墩个数的编码），保证任何时刻都满足
+    「x 等间距、y=±a」的结构约束。
     """
 
     __slots__ = ("_xs", "_a", "fitness", "feasible", "indicators",
@@ -82,12 +82,12 @@ class Individual:
     # ---------- 核心属性 ----------
     @property
     def xs(self):
-        """等间距的 x 序列（元组）。"""
+        """等间距的 x 序列（元组）；长度即 x 列数（个数基因）。"""
         return self._xs
 
     @property
     def a(self):
-        """横向幅值（两排 y = ±a）。"""
+        """横向幅值（两排 y = ±a，由用户 Y 值输入固定）。"""
         return self._a
 
     @property
@@ -110,6 +110,16 @@ class Individual:
     def pier_count(self):
         """临时支墩数目（第二目标）；永久墩由固定层承载，始终不计入。"""
         return 2 * self.n_x
+
+    @property
+    def objectives(self):
+        """双目标值 ``(力学综合得分, 临时支墩数目)``，均越小越优。"""
+        return (self.fitness, self.pier_count)
+
+    def signature(self):
+        """布局去重键（同布局不重复进 Pareto 档案）。"""
+        return (round(self._a, 6),
+                tuple(round(x, 6) for x in self._xs))
 
     # ---------- 内部写方法（供求解器变异 / 修复使用） ----------
     def _set_xs(self, xs):
@@ -147,6 +157,85 @@ class Individual:
         return ("Individual(n_x={}, a={:.3f}, step={:.3f}, fitness={})".format(
             self.n_x, self._a, self.step,
             "inf" if math.isinf(self.fitness) else round(self.fitness, 6)))
+
+
+# ---------------- 多目标排序工具（NSGA-II） ----------------
+def dominates(a, b):
+    """判断个体 ``a`` 是否 Pareto 支配 ``b``（两目标均越小越优）。
+
+    规则：
+    - 未评价 / 评价失败个体（``fitness`` 非有限）不被任何个体支配，也不支配
+      其他个体；但已评价个体支配未评价 / 失败个体；
+    - 双方均已评价时：``a.fitness <= b.fitness`` 且
+      ``a.pier_count <= b.pier_count``，且至少一项严格更小。
+    """
+    a_ok = math.isfinite(a.fitness)
+    b_ok = math.isfinite(b.fitness)
+    if not a_ok:
+        return False
+    if not b_ok:
+        return True
+    if a.fitness > b.fitness or a.pier_count > b.pier_count:
+        return False
+    return a.fitness < b.fitness or a.pier_count < b.pier_count
+
+
+def fast_non_dominated_sort(individuals):
+    """快速非支配排序，返回按层排列的下标列表 ``[[层0], [层1], ...]``。"""
+    n = len(individuals)
+    if n == 0:
+        return []
+    dominated_by = [[] for _ in range(n)]   # i 支配的个体下标
+    dom_count = [0] * n                     # 支配个体 i 的个体数
+    fronts = [[]]
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            if dominates(individuals[i], individuals[j]):
+                dominated_by[i].append(j)
+            elif dominates(individuals[j], individuals[i]):
+                dom_count[i] += 1
+        if dom_count[i] == 0:
+            fronts[0].append(i)
+    current = 0
+    while current < len(fronts) and fronts[current]:
+        nxt = []
+        for i in fronts[current]:
+            for j in dominated_by[i]:
+                dom_count[j] -= 1
+                if dom_count[j] == 0:
+                    nxt.append(j)
+        current += 1
+        if nxt:
+            fronts.append(nxt)
+    return [front for front in fronts if front]
+
+
+def crowding_distance(points):
+    """计算同一非支配层内各点的拥挤度距离。
+
+    ``points`` 为 ``[(目标1, 目标2), ...]``（均越小越优）；边界点距离为
+    ``inf``，内部点按各目标归一化跨度累加相邻差。
+    """
+    m = len(points)
+    if m == 0:
+        return []
+    dist = [0.0] * m
+    if m <= 2:
+        return [float("inf")] * m
+    for obj_index in (0, 1):
+        order = sorted(range(m), key=lambda k: points[k][obj_index])
+        dist[order[0]] = float("inf")
+        dist[order[-1]] = float("inf")
+        span = points[order[-1]][obj_index] - points[order[0]][obj_index]
+        if span <= 0:
+            continue
+        for rank in range(1, m - 1):
+            prev_v = points[order[rank - 1]][obj_index]
+            next_v = points[order[rank + 1]][obj_index]
+            dist[order[rank]] += (next_v - prev_v) / span
+    return dist
 
 
 def check_layout(genes, grid, min_spacing=None, tol=1e-4):
@@ -204,18 +293,19 @@ def check_layout(genes, grid, min_spacing=None, tol=1e-4):
 
 
 class GeneticSolver:
-    """遗传算法求解器。
+    """多目标遗传算法求解器（NSGA-II 风格，外部评价驱动）。
 
     参数 ``ga`` 常用键：
     - ``pop_size`` 种群规模；``max_gen`` 最大代数；``elite`` 精英数；
     - ``pc`` 交叉概率；``pm`` 变异概率（每类变异独立以此概率触发）；
-    - ``n_min`` / ``n_max`` x 方向列数上下限；
-- ``sigma_y`` y 变异步长（m）；``sigma_x`` x 变异步长（m）；
-- ``seed`` 随机种子；``min_spacing`` 最小墩间距（m）；
-- ``y_amp`` 固定的横向幅值（m）。传入后初始种群、修复、交叉、变异
-  全程保持 y = ±y_amp（与 GridModel.combination_candidate_points 一致）；
-  不传时保持原行为：在场地允许范围内随机采样并变异 a。
-"""
+    - ``p_count`` 变异中“改变墩个数（x 列数 ±1）”所占比例，默认 0.25；
+    - ``n_min`` / ``n_max`` x 方向列数上下限（个数基因的取值范围）；
+    - ``sigma_y`` y 变异步长（m）；``sigma_x`` x 变异步长（m）；
+    - ``seed`` 随机种子；``min_spacing`` 最小墩间距（m）；
+    - ``y_amp`` 固定的横向幅值（m）。传入后初始种群、修复、交叉、变异
+      全程保持 y = ±y_amp（与 GridModel.combination_candidate_points 一致）；
+      不传时保留旧行为：在场地允许范围内随机采样并变异 a。
+    """
 
     def __init__(self, grid, ga=None, fitness_config=None):
         self.grid = grid
@@ -227,6 +317,7 @@ class GeneticSolver:
         self.elite = max(0, min(int(self.ga.get("elite", 2)), self.pop_size - 1))
         self.pc = min(1.0, max(0.0, float(self.ga.get("pc", 0.8))))
         self.pm = min(1.0, max(0.0, float(self.ga.get("pm", 0.2))))
+        self.p_count = min(1.0, max(0.0, float(self.ga.get("p_count", 0.25))))
 
         soft = self.cfg.get("soft", {})
         self.min_spacing = float(self.ga.get(
@@ -273,7 +364,10 @@ class GeneticSolver:
 
         self.pop = []
         self.gen = 0
-        self.best_history = []          # 每代最优适应度
+        self.best_history = []          # 每代力学最优适应度
+        self.front_history = []         # 每代 Pareto 前沿档案
+        self.archive = []               # 跨代非支配档案（Pareto archive）
+        self.archive_max = max(50, 2 * self.pop_size)
         self._case_to_index = {}        # case_id -> 种群下标
 
         self.init_population()
@@ -347,6 +441,8 @@ class GeneticSolver:
             self.pop.append(ind)
         self.gen = 0
         self.best_history = []
+        self.front_history = []
+        self.archive = []
         self._rebuild_case_index()
         return self.pop
 
@@ -413,6 +509,7 @@ class GeneticSolver:
         """从 AnalysisResponse（dict / JSON 串 / 路径）回填六指标适应度。
 
         返回 ``{"applied": n, "failed": n, "missing": [...]}``。
+        回填成功后同步更新跨代 Pareto 档案。
         """
         results = results_by_case_id(response)
         applied = 0
@@ -434,44 +531,108 @@ class GeneticSolver:
                 applied += 1
             else:
                 failed += 1
+        self._update_archive(self._finite_indices())
         return {"applied": applied, "failed": failed, "missing": missing}
 
-    # ---------------- 适应度 / 选择 ----------------
+    # ---------------- Pareto 档案 / 多目标选择 ----------------
+    @staticmethod
+    def _clone(ind):
+        return Individual(
+            ind.xs, ind.a, fitness=ind.fitness, feasible=ind.feasible,
+            indicators=dict(ind.indicators), case_base=ind.case_base,
+            index=ind.index)
+
+    def _update_archive(self, indices=None):
+        """把已评价个体并入跨代非支配档案（去重 + 仅保留第一非支配层）。"""
+        finite = self._finite_indices() if indices is None else list(indices)
+        pool = list(self.archive)
+        seen = {ind.signature() for ind in pool}
+        for i in finite:
+            ind = self.pop[i]
+            if not math.isfinite(ind.fitness):
+                continue
+            sig = ind.signature()
+            if sig in seen:
+                continue
+            seen.add(sig)
+            pool.append(self._clone(ind))
+        if not pool:
+            self.archive = []
+            return []
+        fronts = fast_non_dominated_sort(pool)
+        non_dom = [pool[i] for i in fronts[0]] if fronts else []
+        if len(non_dom) > self.archive_max:
+            pts = [(x.fitness, x.pier_count) for x in non_dom]
+            dist = crowding_distance(pts)
+            order = sorted(
+                range(len(non_dom)),
+                key=lambda k: (-dist[k], non_dom[k].pier_count, non_dom[k].fitness))
+            non_dom = [non_dom[k] for k in sorted(order[:self.archive_max])]
+        self.archive = sorted(non_dom, key=lambda x: (x.pier_count, x.fitness))
+        return self.archive
+
+    def pareto_front(self, indices=None):
+        """返回 Pareto 前沿（非支配解列表），按 (墩数, 力学得分) 升序。
+
+        ``indices`` 省略时取“跨代档案 ∪ 当前种群已评价个体”；传入时仅在该
+        批下标内筛选（用于单代前沿）。
+        """
+        if indices is None:
+            candidates = list(self.archive)
+            candidates.extend(self.pop[i] for i in self._finite_indices())
+        else:
+            candidates = [self.pop[i] for i in indices
+                          if math.isfinite(self.pop[i].fitness)]
+        if not candidates:
+            return []
+        unique = {}
+        for ind in candidates:
+            unique.setdefault(ind.signature(), ind)
+        items = list(unique.values())
+        fronts = fast_non_dominated_sort(items)
+        front = [items[i] for i in fronts[0]] if fronts else []
+        return sorted(front, key=lambda x: (x.pier_count, x.fitness))
+
     def _finite_indices(self):
         return [i for i, ind in enumerate(self.pop)
                 if math.isfinite(ind.fitness)]
 
     def best_individual(self):
+        """力学优先最优个体（第一目标 fitness 最小），供旧接口/展示复用。"""
         idx = self._finite_indices()
         if not idx:
             return None
         return self.pop[min(idx, key=lambda i: self.pop[i].fitness)]
 
-    def _selection_weights(self):
-        """越小越优：权重 ∝ 1/(fitness+eps)，未评价/失败个体权重为 0。"""
-        weights = []
-        for ind in self.pop:
-            if not math.isfinite(ind.fitness) or ind.fitness < 0:
-                weights.append(0.0)
-            else:
-                weights.append(1.0 / (ind.fitness + EPS))
-        return weights
+    def min_pier_individual(self):
+        """支墩数目最少个体（第二目标最小，同墩数取力学得分更优者）。"""
+        idx = self._finite_indices()
+        if not idx:
+            return None
+        return self.pop[min(idx, key=lambda i: (
+            self.pop[i].pier_count, self.pop[i].fitness))]
 
-    def _roulette(self, weights):
-        total = sum(weights)
-        if total <= 0:
-            return self.rng.choice(self.pop)
-        r = self.rng.random() * total
-        acc = 0.0
-        for ind, w in zip(self.pop, weights):
-            acc += w
-            if acc >= r:
-                return ind
-        return self.pop[-1]
+    def _tournament(self, pool, rank, crowd):
+        """二元锦标赛：先比非支配层 rank，同层比拥挤度大者，再比得分小者。
+
+        ``pool`` 为候选父本列表（当前已评价种群 ∪ 跨代档案），``rank`` /
+        ``crowd`` 以候选列表下标为键。
+        """
+        if len(pool) == 1:
+            return pool[0]
+        a = self.rng.randrange(len(pool))
+        b = self.rng.randrange(len(pool))
+        key_a = (rank[a], -crowd[a], pool[a].fitness, pool[a].pier_count)
+        key_b = (rank[b], -crowd[b], pool[b].fitness, pool[b].pier_count)
+        return pool[a] if key_a <= key_b else pool[b]
 
     # ---------------- 交叉 / 变异 ----------------
     def _crossover(self, p1, p2):
-        """参数级交叉：交换幅值 a 或等间距 x 序列，子代天然满足结构约束。"""
+        """参数级交叉：交换幅值 a 或等间距 x 序列（含列数/个数基因）。
+
+        两个父本的 x 序列长度可以不同：交换整段 xs 即同时交换了 x 坐标与
+        支墩个数，子代天然满足等间距与对称约束。
+        """
         c1 = Individual(p1.xs, p1.a)
         c2 = Individual(p2.xs, p2.a)
         if self.rng.random() <= self.pc:
@@ -484,22 +645,51 @@ class GeneticSolver:
                 c1._set_a(p2.a)
                 c2._set_a(p1.a)
             else:
-                # 交换 x 序列（x 点位置改变，幅值保持各自父本）
+                # 交换 x 序列（x 点位置/列数改变，幅值保持各自父本）
                 c1._set_xs(p2.xs)
                 c2._set_xs(p1.xs)
         return c1, c2
 
+    def _mutate_count(self, ind):
+        """个数基因变异：x 列数 ±1（在可行列数集合内），保持等间距结构。"""
+        n = ind.n_x
+        options = [m for m in (n - 1, n + 1) if m in self._feasible_n]
+        if not options:
+            return
+        new_n = self.rng.choice(options)
+        if n >= 2 and new_n >= 2:
+            # 尽量沿用原起点与间距；放不下时压缩间距 / 平移起点
+            max_step = (self.x_hi - self.x_lo) / (new_n - 1)
+            step = min(max(ind.step, self.min_spacing), max_step)
+            x_start = min(max(ind.xs[0], self.x_lo),
+                          self.x_hi - (new_n - 1) * step)
+            ind._set_xs([x_start + k * step for k in range(new_n)])
+        else:
+            ind._set_xs(self._sample_xs(new_n))
+
     def _mutate(self, ind):
-        """按约定变异：y 只改 |a| 再取 ±a；x 改起点/终点/间距并保持等间距。"""
-        # y 变异：a 固定时跳过；否则在取值范围内改变绝对值
+        """按约定变异：y 只改 |a| 再取 ±a；x 改起点/终点/间距并保持等间距。
+
+        FP-B-04-01 起 x 变异事件中以 ``p_count`` 比例触发“个数变异”
+        （列数 ±1），使支墩个数成为可遗传、可变的编码基因。
+        """
+        # y 变异：a 固定（用户 Y 输入）时跳过；否则在取值范围内改变绝对值
         if (not self.fixed_yamp and self.rng.random() <= self.pm
                 and self.a_max > self.a_min):
             a_new = ind.a + self.rng.gauss(0.0, self.sigma_y)
             a_new = min(max(a_new, self.a_min), self.a_max)
             ind._set_a(a_new)
 
-        # x 变异：改最小 x / 最大 x / 间距三者之一，再重建等间距序列
-        if self.rng.random() <= self.pm and ind.n_x >= 2:
+        if self.rng.random() > self.pm:
+            return
+
+        # 个数变异（列数 ±1）
+        if len(self._feasible_n) > 1 and self.rng.random() < self.p_count:
+            self._mutate_count(ind)
+            return
+
+        # x 位置变异：改最小 x / 最大 x / 间距三者之一，再重建等间距序列
+        if ind.n_x >= 2:
             n = ind.n_x
             x_start, step = ind.xs[0], ind.step
             x_end = x_start + (n - 1) * step
@@ -523,8 +713,22 @@ class GeneticSolver:
                                    low), high)
             ind._set_xs([x_start + k * step for k in range(n)])
 
+    def _record_front(self, gen):
+        """记录指定代 Pareto 前沿摘要（每代档案，JSON 友好）。"""
+        front = self.pareto_front()
+        record = {
+            "gen": int(gen),
+            "front": [
+                {"pier_count": ind.pier_count,
+                 "score": round(ind.fitness, 6)}
+                for ind in front
+            ],
+        }
+        self.front_history.append(record)
+        return record
+
     def step(self):
-        """进化一代：选择 → 交叉 → 变异 → 约束修复。
+        """进化一代：非支配排序 + 锦标赛选择 → 交叉 → 变异 → 约束修复。
 
         要求当前种群已通过 :meth:`apply_response` 回填适应度，否则抛错。
         子代适应度置 inf，需再次导出分析后才可继续下一代。
@@ -533,20 +737,43 @@ class GeneticSolver:
         if not finite:
             raise ValueError("种群尚无有效适应度，请先导出 JSON 分析并 apply_response")
 
-        weights = self._selection_weights()
-        # 精英保留（连同适应度原样复制）
-        ranked = sorted(finite, key=lambda i: self.pop[i].fitness)
+        # 进化前先把当前已评价种群的 Pareto 前沿记入每代档案
+        self._update_archive(finite)
+        self._record_front(self.gen)
+
+        # 1) 候选父本池 = 当前已评价种群 ∪ 跨代 Pareto 档案（去重）
+        pool = [self.pop[i] for i in finite]
+        seen = {ind.signature() for ind in pool}
+        for ind in self.archive:
+            if ind.signature() not in seen:
+                seen.add(ind.signature())
+                pool.append(ind)
+
+        # 2) 非支配排序 + 同层拥挤度
+        fronts = fast_non_dominated_sort(pool)
+        rank = {}
+        crowd = {}
+        for layer, front in enumerate(fronts):
+            points = [(pool[k].fitness, pool[k].pier_count) for k in front]
+            distances = crowding_distance(points)
+            for k, dist in zip(front, distances):
+                rank[k] = layer
+                crowd[k] = dist
+
+        # 3) 精英保留：同层拥挤度大者优先（维持前沿多样性），带适应度复制
+        ranked = sorted(range(len(pool)), key=lambda k: (
+            rank[k], -crowd[k], pool[k].fitness, pool[k].pier_count))
         next_pop = []
-        for i in ranked[:self.elite]:
-            src = self.pop[i]
+        for k in ranked[:self.elite]:
+            src = pool[k]
             next_pop.append(Individual(
                 src.xs, src.a, fitness=src.fitness, feasible=src.feasible,
                 indicators=dict(src.indicators)))
 
-        # 生成子代
+        # 4) 锦标赛选择父本 → 交叉 → 变异 → 修复，填满种群
         while len(next_pop) < self.pop_size:
-            p1 = self._roulette(weights)
-            p2 = self._roulette(weights)
+            p1 = self._tournament(pool, rank, crowd)
+            p2 = self._tournament(pool, rank, crowd)
             c1, c2 = self._crossover(p1, p2)
             for child in (c1, c2):
                 self._mutate(child)
@@ -566,11 +793,8 @@ class GeneticSolver:
         return not self._converged()
 
     def _converged(self):
-        if self.gen >= self.max_gen:
-            return True
-        # 若无可行个体，继续搜索
-        best = self.best_individual()
-        return best is None
+        """终止条件：达到最大代数即收敛结束。"""
+        return self.gen >= self.max_gen
 
     # ---------------- 检查点 ----------------
     def checkpoint(self):
@@ -579,12 +803,16 @@ class GeneticSolver:
             "ga": self.ga,
             "pop": [ind.to_dict() for ind in self.pop],
             "best_history": self.best_history,
+            "front_history": self.front_history,
+            "archive": [ind.to_dict() for ind in self.archive],
         }
 
     def restore(self, ck):
         self.pop = [Individual.from_dict(d) for d in ck["pop"]]
         self.gen = int(ck.get("gen", 0))
         self.best_history = list(ck.get("best_history", []))
+        self.front_history = list(ck.get("front_history", []))
+        self.archive = [Individual.from_dict(d) for d in ck.get("archive", [])]
         for ind in self.pop:
             self._repair(ind)
         self._rebuild_case_index()
