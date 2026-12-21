@@ -54,6 +54,8 @@ from .stress_metrics import (
 TABLE_STRESS = "BeamStress"
 LOAD_CASE = "合计(CS)"
 SOLVER_NAME = "MIDAS Civil NX"
+ANALYSIS_RESULT_RETRY_S = 5.0
+ANALYSIS_RESULT_WAIT_S = 300.0
 
 #: 结构组与 AnalysisResponse.mechanics 路径的对应关系。组名必须与模型规范一致。
 BRANCHES: tuple[tuple[str, str], ...] = (
@@ -486,7 +488,9 @@ class LaunchEvaluator:
                 "LOAD_CASE_NAMES": [LOAD_CASE],
                 "OPT_CS": True,
             }
-            payload = self.gateway.post_table(argument, timeout=timeout_s)
+            payload = self._post_table_after_analysis(
+                argument, timeout_s=timeout_s
+            )
             rows = beam_stress_rows(payload, TABLE_STRESS)
             stage_rows = [
                 row for row in rows
@@ -519,6 +523,27 @@ class LaunchEvaluator:
             metrics[f"{branch}.shear_stress_max_abs_mpa"] = shear
 
         return metrics, len(stage_names)
+
+    def _post_table_after_analysis(
+        self, argument: Mapping[str, Any], *, timeout_s: float,
+    ) -> Any:
+        """Wait for an asynchronous /doc/Anal result before reading tables."""
+        deadline = time.monotonic() + min(
+            float(timeout_s), ANALYSIS_RESULT_WAIT_S
+        )
+        while True:
+            try:
+                return self.gateway.post_table(
+                    dict(argument), timeout=timeout_s
+                )
+            except MapiError as exc:
+                message = str(exc).lower()
+                if (
+                    "no analysis result" not in message
+                    and "没有分析结果" not in message
+                ) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(ANALYSIS_RESULT_RETRY_S)
 
 
 def _progress_states(request: ParsedRequest) -> list[dict[str, Any]]:

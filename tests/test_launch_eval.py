@@ -139,6 +139,21 @@ class FakeAnalysisGateway:
         return self.tables.get(keys, {})
 
 
+class FlakyTableGateway(FakeAnalysisGateway):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.failed_once = False
+
+    def post_table(self, argument: dict, *, timeout=None):
+        if not self.failed_once:
+            self.failed_once = True
+            raise MapiError(
+                "HTTP 400: [BeamStress] Cannot generate table data as there "
+                "is no analysis result."
+            )
+        return super().post_table(argument, timeout=timeout)
+
+
 def _request(case_ids: tuple[str, ...] = ("C1", "C2")):
     return parse_analysis_request(build_analysis_request(
         "TASK-M4",
@@ -296,6 +311,19 @@ class TestLaunchEvaluator(unittest.TestCase):
             save_models=False,
         )
         self.assertTrue(evaluator.run_dir.is_absolute())
+
+    def test_waits_for_async_analysis_result(self) -> None:
+        gateway = FlakyTableGateway()
+        evaluator = self._evaluator(gateway)
+        request = _request(("C1",))
+        with patch(
+            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+            return_value=SimpleNamespace(stage_names=STAGE_NAMES),
+        ), patch("src.midas_opt.launch_eval.time.sleep"):
+            result = evaluator.evaluate_case(request, request.cases[0])
+
+        self.assertTrue(result.ok)
+        self.assertTrue(gateway.failed_once)
 
     def test_invalid_geometry_becomes_failed_result(self) -> None:
         gateway = FakeAnalysisGateway()
