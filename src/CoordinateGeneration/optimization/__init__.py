@@ -11,6 +11,9 @@ from .ga import (
     Individual,
     GeneticSolver,
     check_layout,
+    crowding_distance,
+    dominates,
+    fast_non_dominated_sort,
 )
 
 __all__ = [
@@ -21,4 +24,7 @@ __all__ = [
     "Individual",
     "GeneticSolver",
     "check_layout",
+    "crowding_distance",
+    "dominates",
+    "fast_non_dominated_sort",
 ]
