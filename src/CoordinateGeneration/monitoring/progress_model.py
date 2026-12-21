@@ -274,8 +274,16 @@ def _parse_response(path: Path, snapshot: TaskSnapshot) -> dict[str, dict[str, A
     return items
 
 
-def build_snapshot(task_id: str, exchange_dir: str | Path | None = None) -> TaskSnapshot:
-    """合并请求/响应/边车，构造一个任务快照。文件缺失或损坏均降级。"""
+def build_snapshot(
+    task_id: str,
+    exchange_dir: str | Path | None = None,
+    fitness_config: dict | None = None,
+) -> TaskSnapshot:
+    """合并请求/响应/边车，构造一个任务快照。文件缺失或损坏均降级。
+
+    fitness_config 为用户在界面输入的适应度配置；传入时用同一份配置计算
+    各 case 的 score/feasible，与求解器保持一致。省略时用默认配置（向后兼容）。
+    """
     directory = Path(exchange_dir) if exchange_dir else default_exchange_dir()
     snapshot = TaskSnapshot(task_id=task_id)
 
@@ -316,7 +324,7 @@ def build_snapshot(task_id: str, exchange_dir: str | Path | None = None) -> Task
                 snapshot.cases.append(case)
             case.status = SUCCESS if item.get("status") == SUCCESS else FAILED
             case.metrics = extract_six_metrics(item)
-            fitness = calculate_fitness(item)
+            fitness = calculate_fitness(item, fitness_config)
             case.score = fitness.get("score", math.inf)
             case.feasible = bool(fitness.get("feasible", False))
             error = item.get("error") or {}

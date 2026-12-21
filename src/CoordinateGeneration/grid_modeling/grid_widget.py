@@ -858,6 +858,8 @@ class GridTab(QWidget):
                 continue
             metric["limit_mpa"] = float(self._fitness_limit_boxes[key].value())
             metric["weight"] = float(self._fitness_weight_boxes[key].value())
+            # 限值来源由界面输入提供，留痕以区别于 config.py 的占位默认值。
+            metric["limit_source"] = "user_input"
         return cfg
 
     # ---------------- 遗传算法 ----------------
