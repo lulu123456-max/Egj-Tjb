@@ -41,7 +41,13 @@ from ..optimization.ga import GeneticSolver
 from .affine import AffineTransformer
 from .grid_model import GridModel
 
-MODE_NONE, MODE_SELECT, MODE_CALIB, MODE_MARK, MODE_ERASE = range(5)
+MODE_NONE, MODE_SELECT, MODE_CALIB, MODE_MARK, MODE_ERASE, MODE_PERMANENT = range(6)
+
+# 永久墩（蓝紫菱形）与临时候选点（红圆）差异化配色，供图例与绘制共用
+PERMANENT_COLOR = QColor(138, 43, 226)
+PERMANENT_FILL = QColor(138, 43, 226, 170)
+CANDIDATE_COLOR = QColor(200, 0, 0)
+CANDIDATE_FILL = QColor(200, 0, 0, 150)
 
 
 class GridGraphicsView(QGraphicsView):
@@ -131,6 +137,7 @@ class GridTab(QWidget):
         self.press_cell = None
         self.candidate_points = []
         self.candidate_items = []
+        self.permanent_items = []    # 永久墩图元（差异化显示）
 
         self._setup_ui()
 
@@ -231,6 +238,28 @@ class GridTab(QWidget):
             )
         )
         tool_layout.addWidget(mark_group)
+
+        # ---- 永久墩标记（决策 D12：UI 标记，差异化显示，随任务保存）----
+        permanent_group = QGroupBox("⑤b 永久墩标记（既有永久支承）")
+        permanent_layout = QVBoxLayout(permanent_group)
+        self.b_mark_permanent = QPushButton("进入永久墩标记模式")
+        self.b_mark_permanent.setCheckable(True)
+        self.b_mark_permanent.clicked.connect(
+            lambda: self.set_mode(
+                MODE_PERMANENT if self.b_mark_permanent.isChecked() else MODE_NONE)
+        )
+        self.b_input_permanent = QPushButton("录入坐标…")
+        self.b_input_permanent.setToolTip("手动输入工程坐标 X,Y 添加永久墩")
+        self.b_input_permanent.clicked.connect(self.input_permanent_pier)
+        self.b_clear_permanent = QPushButton("清除全部永久墩")
+        self.b_clear_permanent.clicked.connect(self.clear_permanent_piers)
+        permanent_layout.addWidget(self.b_mark_permanent)
+        permanent_layout.addWidget(self.b_input_permanent)
+        permanent_layout.addWidget(self.b_clear_permanent)
+        legend = QLabel("图例：● 红圆=临时候选点　■ 紫方块=永久墩")
+        legend.setWordWrap(True)
+        permanent_layout.addWidget(legend)
+        tool_layout.addWidget(permanent_group)
 
         self.b_clear = add_button("清空禁布标记", self.clear_marks)
         self.b_random = add_button("生成候选点位（X等间距×2行）", self.random_points)
@@ -411,7 +440,8 @@ class GridTab(QWidget):
     # ---------------- 状态 ----------------
     def set_mode(self, mode):
         self.mode = mode
-        for button in (self.b_region, self.b_calib, self.b_mark, self.b_erase):
+        for button in (self.b_region, self.b_calib, self.b_mark, self.b_erase,
+                       self.b_mark_permanent):
             button.setChecked(False)
 
         if mode == MODE_SELECT:
@@ -428,6 +458,11 @@ class GridTab(QWidget):
             self.b_mark.setChecked(True)
         elif mode == MODE_ERASE:
             self.b_erase.setChecked(True)
+        elif mode == MODE_PERMANENT:
+            self.b_mark_permanent.setChecked(True)
+            self.status(
+                "永久墩标记模式：左键拾取坐标添加，右键删除最近永久墩；"
+                "或用「录入坐标」手动输入")
 
     def status(self, message):
         self.lbl_info.setText(message)
@@ -494,6 +529,7 @@ class GridTab(QWidget):
         self._rubber_origin = None
         self.candidate_points = []
         self.candidate_items = []
+        self.permanent_items = []
         self.grid_path_item = None
         self.forbid_path_item = None
         self.view.fit_image()
@@ -531,6 +567,14 @@ class GridTab(QWidget):
                 else (self.mode == MODE_ERASE)
             )
             self.press_cell = self._mark_at(pos, forbidden)
+            return
+
+        if self.mode == MODE_PERMANENT and self.affine:
+            world = self.affine.to_world(pos.x(), pos.y())
+            if event.button() == Qt.LeftButton:
+                self._add_permanent_at(world[0], world[1])
+            elif event.button() == Qt.RightButton:
+                self._remove_permanent_at(world[0], world[1])
 
     def on_view_move(self, event):
         if not self.pixmap_item:
@@ -647,6 +691,7 @@ class GridTab(QWidget):
         self.grid.push_direction_deg = self.sp_dir.value()
         self.candidate_points = []
         self._clear_candidate_items()
+        self._clear_permanent_items()
         self._draw_grid()
         self.set_mode(MODE_MARK)
 
@@ -774,6 +819,79 @@ class GridTab(QWidget):
             self.candidate_points = []
             self._clear_candidate_items()
         self._redraw_forbidden()
+
+    # ---------------- 永久墩标记 ----------------
+    def _require_grid(self):
+        if not self.grid:
+            QMessageBox.warning(self, "提示", "请先生成栅格")
+            return False
+        return True
+
+    def _add_permanent_at(self, x, y):
+        """按工程坐标新增永久墩并刷新差异化显示。"""
+        if not self._require_grid():
+            return
+        added = self.grid.add_permanent_pier(x, y)
+        if added:
+            self._redraw_permanent()
+            self.status("已添加永久墩：X={:.2f}, Y={:.2f}（共 {} 个）".format(
+                x, y, len(self.grid.permanent_piers)))
+        else:
+            self.status("该位置已有永久墩（mm 精度去重），未重复添加")
+
+    def _remove_permanent_at(self, x, y):
+        """删除最近的永久墩（mm 精度命中）。"""
+        if not self._require_grid():
+            return
+        if self.grid.remove_permanent_pier(x, y):
+            self._redraw_permanent()
+            self.status("已删除附近永久墩（剩余 {} 个）".format(
+                len(self.grid.permanent_piers)))
+        else:
+            self.status("该位置附近没有永久墩")
+
+    def input_permanent_pier(self):
+        """手动输入工程坐标 X,Y 添加永久墩。"""
+        if not self._require_grid():
+            return
+        x, ok_x = QInputDialog.getDouble(
+            self, "录入永久墩坐标", "工程坐标 X (m)：", 0.0, -1e6, 1e6, 3)
+        if not ok_x:
+            return
+        y, ok_y = QInputDialog.getDouble(
+            self, "录入永久墩坐标", "工程坐标 Y (m)：", 0.0, -1e6, 1e6, 3)
+        if not ok_y:
+            return
+        self._add_permanent_at(x, y)
+
+    def clear_permanent_piers(self):
+        if not self._require_grid():
+            return
+        self.grid.clear_permanent_piers()
+        self._redraw_permanent()
+        self.status("已清除全部永久墩")
+
+    def _clear_permanent_items(self):
+        for item in self.permanent_items:
+            self._remove_item(item)
+        self.permanent_items = []
+
+    def _redraw_permanent(self):
+        """以紫方块绘制永久墩，与红色圆候选点差异化显示。"""
+        self._clear_permanent_items()
+        if not self.grid or not self.affine:
+            return
+        for index, (x, y) in enumerate(self.grid.permanent_piers, start=1):
+            image_point = self.affine.to_image(x, y)
+            # 方块 + 紫色，与红色圆候选点在颜色与形状上均可区分
+            item = QGraphicsRectItem(
+                image_point[0] - 7, image_point[1] - 7, 14, 14)
+            item.setPen(QPen(PERMANENT_COLOR, 2))
+            item.setBrush(QBrush(PERMANENT_FILL))
+            item.setZValue(30)
+            item.setToolTip("永久墩 P{}: X={:.2f}, Y={:.2f}".format(index, x, y))
+            self.scene.addItem(item)
+            self.permanent_items.append(item)
 
     # ---------------- 候选点位 ----------------
     def _generate_combination_points(self):
@@ -919,6 +1037,7 @@ class GridTab(QWidget):
             project_id="TiedArchBridge_Push_01",
             launch_direction=(1.0, 0.0),
             path=path,
+            permanent_piers=self.grid.permanent_piers_dict(),
         )
         self.solver = solver
 
@@ -951,14 +1070,15 @@ class GridTab(QWidget):
                 self.candidate_items.append(item)
 
         self.status(
-            "初始种群已生成：{} 个方案（每方案 {} 个墩，{} 列 × 2 排，"
-            "Y 固定 {}, x {}），已导出 {}。A 侧 M4 将使用上传的 .mcb 模型"
-            "自动开始计算，结果回填后按六指标计算适应度。".format(
+            "初始种群已生成：{} 个方案（每方案 {} 个临时墩，{} 列 × 2 排，"
+            "Y 固定 {}, x {}；固定永久墩 {} 个），已导出 {}。A 侧 M4 将使用"
+            "上传的 .mcb 模型自动开始计算，结果回填后按六指标计算适应度。".format(
                 len(request["cases"]),
                 solver.pop[0].n_x * 2,
                 solver.pop[0].n_x,
                 "±{:.2f}".format(solver.pop[0].a),
                 "{:.2f}".format(solver.pop[0].step),
+                len(self.grid.permanent_piers),
                 os.path.basename(path),
             )
         )
@@ -1056,12 +1176,17 @@ class GridTab(QWidget):
             for pier_index, (x, y) in enumerate(points, start=1):
                 col, row = self.grid.world_to_cell(x, y)
                 piers.append({
-                    "pier_id": "P{:02d}".format(pier_index),
+                    "pier_id": "T{:02d}".format(pier_index),
                     "x": round(float(x), 3),
                     "y": round(float(y), 3),
                     "grid_row": int(row),
                     "grid_col": int(col),
+                    "pier_type": "temporary",
                 })
+            # 永久墩作为固定点注入每个 case，带 pier_type=permanent（Spec v1.1）
+            for perm_index, perm in enumerate(
+                    self.grid.permanent_piers_dict(), start=1):
+                piers.append(dict(perm, pier_id="F{:02d}".format(perm_index)))
             cases.append(build_analysis_case(
                 "G{}_I{:03d}".format(timestamp, index),
                 piers,
@@ -1101,10 +1226,12 @@ class GridTab(QWidget):
 
             if self.affine and self.pixmap_item:
                 self._draw_grid()
+                self._redraw_permanent()
             stats = self.grid.stats()
             self.status(
-                "约束文件已载入：{}，总栅格 {}，禁布 {}".format(
-                    os.path.basename(path), stats["total"], stats["forbidden"]
+                "约束文件已载入：{}，总栅格 {}，禁布 {}，永久墩 {}".format(
+                    os.path.basename(path), stats["total"], stats["forbidden"],
+                    len(self.grid.permanent_piers)
                 )
             )
         except Exception as error:
