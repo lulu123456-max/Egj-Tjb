@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import re
+import shutil
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -252,7 +254,10 @@ class LaunchEvaluator:
                 "M4 只接受 .mcb 基础模型，不接受 .mct",
                 code="MODEL_REBUILD_FAILED", recoverable=True,
             )
-        raw, _geometry = read_api_model(self.gateway, str(self.base_model))
+        raw, _geometry = read_api_model(
+            self.gateway,
+            str(self._isolated_base_copy("preflight")),
+        )
         groups = self._groups_by_name(raw)
         missing = [name for _, name in BRANCHES if not groups.get(name)]
         if missing:
@@ -273,11 +278,14 @@ class LaunchEvaluator:
         solver: str | None = None
 
         try:
+            working_base = self._isolated_base_copy(
+                f"{request.task_id}-{case.case_id}"
+            )
             if self.save_models:
                 model_path.parent.mkdir(parents=True, exist_ok=True)
             result = rebuild_launch_model_via_api(
                 self.gateway,
-                self.base_model,
+                working_base,
                 case.piers,
                 profile=self.profile,
                 launch_direction=request.launch_direction,
@@ -409,6 +417,14 @@ class LaunchEvaluator:
             / _safe_component(case_id)
             / "model.mcb"
         )
+
+    def _isolated_base_copy(self, label: str) -> Path:
+        """每次打开 MIDAS 前复制一份基础模型，避免 MIDAS 自动保存污染原文件。"""
+        directory = self.run_dir / "_base_copies"
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"{_safe_component(label)}-{uuid.uuid4().hex}.mcb"
+        shutil.copy2(self.base_model, target)
+        return target
 
     @staticmethod
     def _groups_by_name(raw: MapiRawModel) -> dict[str, list[int]]:

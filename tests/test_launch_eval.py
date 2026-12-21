@@ -202,11 +202,22 @@ class StubEvaluator:
 
 
 class TestLaunchEvaluator(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls._base = Path(cls._tmp.name) / "base.mcb"
+        cls._base.write_bytes(b"base model")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
     def _evaluator(self, gateway: FakeAnalysisGateway) -> LaunchEvaluator:
         return LaunchEvaluator(
             gateway,
-            "does-not-need-to-exist.mcb",
+            self._base,
             save_models=False,
+            run_dir=Path(self._tmp.name) / "run",
         )
 
     def test_success_extracts_all_stages_and_converts_to_mpa(self) -> None:
@@ -259,6 +270,22 @@ class TestLaunchEvaluator(unittest.TestCase):
         )
         self.assertEqual(gateway.analyse_calls, 1)
         self.assertEqual(len(gateway.table_calls), 3)
+
+    def test_case_uses_an_isolated_base_copy(self) -> None:
+        gateway = FakeAnalysisGateway()
+        evaluator = self._evaluator(gateway)
+        request = _request(("C1",))
+        with patch(
+            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+            return_value=SimpleNamespace(stage_names=STAGE_NAMES),
+        ) as rebuild:
+            result = evaluator.evaluate_case(request, request.cases[0])
+
+        self.assertTrue(result.ok)
+        opened_base = Path(rebuild.call_args.args[1])
+        self.assertNotEqual(opened_base.resolve(), self._base.resolve())
+        self.assertEqual(opened_base.read_bytes(), self._base.read_bytes())
+        self.assertEqual(self._base.read_bytes(), b"base model")
         for argument in gateway.table_calls:
             self.assertEqual(argument["LOAD_CASE_NAMES"], ["合计(CS)"])
             self.assertTrue(argument["OPT_CS"])
