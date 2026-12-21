@@ -24,11 +24,13 @@ from typing import Any
 
 try:
     from ..optimization import exchange_bridge as bridge
-    from ..optimization.fitness import calculate_fitness, extract_six_metrics
+    from ..optimization.fitness import (
+        calculate_fitness, count_temporary_piers, extract_six_metrics,
+    )
 except (ImportError, ValueError):  # pragma: no cover - 取决于导入方式
     from src.CoordinateGeneration.optimization import exchange_bridge as bridge
     from src.CoordinateGeneration.optimization.fitness import (
-        calculate_fitness, extract_six_metrics,
+        calculate_fitness, count_temporary_piers, extract_six_metrics,
     )
 
 # case 状态（界面展示用，与 Spec 的 success/failed 区分）
@@ -225,7 +227,7 @@ def _parse_request(path: Path, snapshot: TaskSnapshot) -> None:
             status=QUEUED,
             generation=case.generation,
             individual_id=case.individual_id,
-            pier_count=len(case.piers),
+            pier_count=count_temporary_piers(case.piers),
         ))
 
 
@@ -324,7 +326,9 @@ def build_snapshot(
                 snapshot.cases.append(case)
             case.status = SUCCESS if item.get("status") == SUCCESS else FAILED
             case.metrics = extract_six_metrics(item)
-            fitness = calculate_fitness(item, fitness_config)
+            fitness = calculate_fitness(
+                item, fitness_config, pier_count=case.pier_count
+            )
             case.score = fitness.get("score", math.inf)
             case.feasible = bool(fitness.get("feasible", False))
             error = item.get("error") or {}

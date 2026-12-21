@@ -3,6 +3,7 @@
 
 from .fitness import (
     calculate_fitness,
+    count_temporary_piers,
     extract_six_metrics,
     metric_value_from_result,
 )
@@ -14,6 +15,7 @@ from .ga import (
 
 __all__ = [
     "calculate_fitness",
+    "count_temporary_piers",
     "extract_six_metrics",
     "metric_value_from_result",
     "Individual",

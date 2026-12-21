@@ -33,6 +33,44 @@ class GridModel:
 
         self.affine = None
         self.push_direction_deg = 0.0
+        # 永久墩（既有永久支承）坐标列表，元素为 (x, y) 工程坐标。
+        # 由 UI 标记录入（决策 D12），随栅格约束文件保存，作为双层编码固定点输入。
+        self.permanent_piers: list[tuple[float, float]] = []
+
+    # ---------------- 永久墩 ----------------
+    def add_permanent_pier(self, x, y):
+        """新增一个永久墩（工程坐标），返回是否成功新增。
+
+        与已有永久墩按 mm 精度去重，避免重复点击产生重复点。
+        """
+        x, y = float(x), float(y)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("永久墩坐标必须是有限数字")
+        if any(round(px, 3) == round(x, 3) and round(py, 3) == round(y, 3)
+               for px, py in self.permanent_piers):
+            return False
+        self.permanent_piers.append((x, y))
+        return True
+
+    def remove_permanent_pier(self, x, y):
+        """删除最接近 (x, y) 的永久墩（mm 精度命中），返回是否删除成功。"""
+        rx, ry = round(float(x), 3), round(float(y), 3)
+        for index, (px, py) in enumerate(self.permanent_piers):
+            if round(px, 3) == rx and round(py, 3) == ry:
+                self.permanent_piers.pop(index)
+                return True
+        return False
+
+    def clear_permanent_piers(self):
+        self.permanent_piers = []
+
+    def permanent_piers_dict(self):
+        """返回可直接喂给 _normalize_piers 的 dict 列表（带 permanent 类型）。"""
+        return [
+            {"x": round(float(x), 6), "y": round(float(y), 6),
+             "pier_type": "permanent"}
+            for x, y in self.permanent_piers
+        ]
 
     # ---------------- 坐标映射 ----------------
     def cell_center_world(self, i, j):
@@ -236,7 +274,7 @@ class GridModel:
     def to_dict(self, meta=None):
         data = {
             "type": "grid_constraint",
-            "version": 2,
+            "version": 3,  # v3 增 permanent_piers（可选，load 兼容 v2 旧文件）
             "grid_size": self.grid_size,
             "origin": [self.x0, self.y0],
             "size": [self.width, self.height],
@@ -244,6 +282,8 @@ class GridModel:
             "nrows": self.nrows,
             "forbidden": self.forbidden_cells(),
             "push_direction_deg": self.push_direction_deg,
+            "permanent_piers": [[round(float(x), 6), round(float(y), 6)]
+                                for x, y in self.permanent_piers],
             "affine": self.affine.to_dict() if self.affine else None,
             "stats": self.stats(),
         }
@@ -273,6 +313,8 @@ class GridModel:
         for i, j in data.get("forbidden", []):
             model.set_cell(i, j, True)
         model.push_direction_deg = data.get("push_direction_deg", 0.0)
+        for point in data.get("permanent_piers", []):
+            model.add_permanent_pier(point[0], point[1])
         if data.get("affine"):
             model.affine = AffineTransformer.from_dict(data["affine"])
         return model

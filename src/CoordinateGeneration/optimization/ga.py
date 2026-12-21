@@ -33,8 +33,9 @@
 
 适应度
 ------
-只使用 MIDAS 通过 AnalysisResponse JSON 回传的**六项力学指标**，
-经 :func:`fitness.calculate_fitness` 计算，不含任何经济 / 造价指标。
+使用 MIDAS 通过 AnalysisResponse JSON 回传的**六项力学指标**，经
+:func:`fitness.calculate_fitness` 计算力学综合得分；第二目标为临时支墩数目
+（永久墩不计入，见 FP-B-03-02），不含任何经济 / 造价指标。
 由于有限元分析是外部异步过程，本求解器采用「导出种群 → 外部分析 →
 导入结果回填适应度 → 进化一代」的驱动方式，而不在迭代内部直接调 API。
 """
@@ -104,6 +105,11 @@ class Individual:
     def genes(self):
         """纯坐标编码 ``[(x, y), ...]``（无钢筋用料代码）。"""
         return [(x, y) for x in self._xs for y in (-self._a, self._a)]
+
+    @property
+    def pier_count(self):
+        """临时支墩数目（第二目标）；永久墩由固定层承载，始终不计入。"""
+        return 2 * self.n_x
 
     # ---------- 内部写方法（供求解器变异 / 修复使用） ----------
     def _set_xs(self, xs):
@@ -356,20 +362,33 @@ class GeneticSolver:
     # ---------------- 导出 / 导入（对接 MIDAS JSON） ----------------
     def export_population(self, generation=None, task_id="TASK-GA",
                           project_id="TiedArchBridge_Push_01",
-                          launch_direction=(1.0, 0.0), path=None):
+                          launch_direction=(1.0, 0.0), path=None,
+                          permanent_piers=None):
         """把当前种群导出为多方案 AnalysisRequest JSON。
 
         ``path`` 非空时写盘；无论如何都返回 request 字典。
+        ``permanent_piers`` 为可选永久墩 dict 列表（含 pier_type=permanent），
+        作为固定点注入每个 case；不传则行为与旧版一致（仅临时墩）。
         """
         gen = self.gen if generation is None else int(generation)
+        permanent_piers = list(permanent_piers or [])
         cases = []
         for i, ind in enumerate(self.pop):
             ind.case_base = "G{:04d}".format(gen)
             ind.index = i + 1
+            # 临时墩：仅坐标（不含 section_id / 钢筋用料编码），显式标 temporary
+            piers = [
+                {"x": round(x, 6), "y": round(y, 6), "pier_type": "temporary"}
+                for x, y in ind.genes
+            ]
+            # 永久墩固定点（FP-U-05-01 标记，Spec v1.1 契约）；
+            # 与 FP-B-05-01 双层编码的衔接点：届时 permanent_piers 改由
+            # 个体编码层提供，本导出接口保持不变。
+            for perm_index, perm in enumerate(permanent_piers, start=1):
+                piers.append(dict(perm, pier_id="F{:02d}".format(perm_index)))
             cases.append({
                 "case_id": self._case_id(ind),
-                # 仅坐标：不含 section_id / 钢筋用料编码
-                "piers": [(round(x, 6), round(y, 6)) for x, y in ind.genes],
+                "piers": piers,
                 "generation": gen,
                 "individual_id": i + 1,
             })
@@ -407,7 +426,7 @@ class GeneticSolver:
                 ind.fitness = float("inf")
                 ind.feasible = False
                 continue
-            res = calculate_fitness(item, self.cfg)
+            res = calculate_fitness(item, self.cfg, pier_count=ind.pier_count)
             ind.indicators = res["values"]
             ind.fitness = res["score"]
             ind.feasible = res["feasible"] and math.isfinite(res["score"])
