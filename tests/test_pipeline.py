@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import sys
 import unittest
 from pathlib import Path
@@ -25,6 +26,11 @@ from src.midas_opt.model_intake import GroupInfo, Inventory, derive_candidates  
 from src.midas_opt.simplify import plan_simplification  # noqa: E402
 from src.midas_opt.stage_plan import select_stages  # noqa: E402
 from src.midas_opt.support_mapper import map_layout  # noqa: E402
+from src.CoordinateGeneration.optimization.fitness import (  # noqa: E402
+    calculate_fitness,
+    count_temporary_piers,
+)
+from src.CoordinateGeneration.optimization.ga import Individual  # noqa: E402
 
 
 class FakeTransport:
@@ -197,6 +203,94 @@ class TestSimplify(unittest.TestCase):
         self.assertIn("S4", ids)
         self.assertTrue(plan.needed)
         self.assertEqual(len(plan.keep_groups), 30)
+
+
+def _mechanics(value=10.0):
+    """六项指标的合法 mechanics 嵌套对象。"""
+    metric = {"value": value, "critical_stage": 1, "critical_section": "E1"}
+    return {
+        "guide_beam": {
+            "combined_stress_max_abs_mpa": dict(metric),
+            "shear_stress_max_abs_mpa": dict(metric),
+        },
+        "main_girder": {
+            "main_arch": {
+                "combined_stress_max_abs_mpa": dict(metric),
+                "shear_stress_max_abs_mpa": dict(metric),
+            },
+            "tie_beam": {
+                "combined_stress_max_abs_mpa": dict(metric),
+                "shear_stress_max_abs_mpa": dict(metric),
+            },
+        },
+    }
+
+
+class TestDualObjectiveFitness(unittest.TestCase):
+    """FP-B-03-02：力学得分 + 临时支墩数目双目标适应度。"""
+
+    def _item(self, value=10.0, status="success"):
+        return {
+            "case_id": "C1",
+            "status": status,
+            "mechanics": _mechanics(value),
+            "error": None,
+        }
+
+    def test_two_objectives_returned(self):
+        res = calculate_fitness(self._item(10.0), pier_count=6)
+        self.assertIsNone(res["error"])
+        self.assertTrue(math.isfinite(res["score"]))
+        self.assertEqual(res["pier_count"], 6)
+
+    def test_pier_count_follows_actual_count(self):
+        item = self._item(10.0)
+        r4 = calculate_fitness(item, pier_count=4)
+        r8 = calculate_fitness(item, pier_count=8)
+        self.assertEqual(r4["score"], r8["score"])  # 力学得分与墩数无关
+        self.assertEqual((r4["pier_count"], r8["pier_count"]), (4, 8))
+        self.assertLess(r4["pier_count"], r8["pier_count"])  # 越小越优
+
+    def test_pier_count_omitted_backward_compatible(self):
+        res = calculate_fitness(self._item(10.0))
+        self.assertIsNone(res["error"])
+        self.assertTrue(math.isfinite(res["score"]))
+        self.assertIsNone(res["pier_count"])
+
+    def test_zero_pier_count_boundary(self):
+        res = calculate_fitness(self._item(10.0), pier_count=0)
+        self.assertIsNone(res["error"])
+        self.assertEqual(res["pier_count"], 0)
+
+    def test_failed_result_keeps_pier_count(self):
+        res = calculate_fitness(self._item(status="failed"), pier_count=5)
+        self.assertEqual(res["pier_count"], 5)
+        self.assertEqual(res["score"], math.inf)
+        self.assertFalse(res["feasible"])
+
+    def test_invalid_pier_count_rejected(self):
+        for bad in (-1, 2.5, "6", True):
+            res = calculate_fitness(self._item(10.0), pier_count=bad)
+            self.assertEqual(res["score"], math.inf, bad)
+            self.assertFalse(res["feasible"], bad)
+            self.assertIsNotNone(res["error"], bad)
+
+    def test_count_temporary_piers_excludes_permanent(self):
+        piers = [
+            {"pier_id": "T01", "x": 1.0, "y": 15.8, "pier_type": "temporary"},
+            {"pier_id": "F01", "x": 2.0, "y": 15.8, "pier_type": "permanent"},
+            {"pier_id": "P03", "x": 3.0, "y": 15.8},  # 缺省 temporary
+            Pier(4.0, 15.8, pier_type="temporary"),
+            Pier(5.0, 15.8, pier_type="permanent"),
+        ]
+        self.assertEqual(count_temporary_piers(piers), 3)
+        self.assertEqual(count_temporary_piers([]), 0)
+        self.assertEqual(count_temporary_piers(None), 0)
+
+    def test_individual_pier_count_temporary_only(self):
+        ind = Individual([0.0, 10.0, 20.0], 15.8)
+        self.assertEqual(ind.pier_count, 6)
+        self.assertEqual(ind.pier_count, len(ind.genes))
 
 
 if __name__ == "__main__":
