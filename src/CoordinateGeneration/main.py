@@ -141,7 +141,10 @@ class JointWindow(QWidget):
         return started
 
     def _on_population_exported(self, task_id: str, exchange_dir: str):
-        self.monitor_tab.watch(task_id, exchange_dir)
+        # 建模页与监控页共用同一份用户输入的适应度配置，保证 score 口径一致。
+        self.monitor_tab.watch(
+            task_id, exchange_dir, self.grid_tab._collect_fitness_config()
+        )
         self.tabs.setCurrentWidget(self.monitor_tab)
         if self._controller.busy:
             QMessageBox.warning(

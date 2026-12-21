@@ -84,6 +84,7 @@ class MonitorTab(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._snapshot: TaskSnapshot | None = None
+        self._fitness_config: dict | None = None
         self._poller = ProgressPoller(interval_ms=2000)
         self._poller.snapshot_ready.connect(self.on_snapshot)
         self._setup_ui()
@@ -179,22 +180,32 @@ class MonitorTab(QWidget):
             self.watch(tasks[0])
 
     # ---------------- 控制 ----------------
-    def watch(self, task_id: str, exchange_dir=None):
-        """开始监视某任务（由主程序在导出后调用）。"""
+    def watch(self, task_id: str, exchange_dir=None, fitness_config=None):
+        """开始监视某任务（由主程序在导出后调用）。
+
+        fitness_config 为用户界面输入的适应度配置，与求解器共用一份；
+        记住它，使"立即刷新"等后续扫描仍用同一份配置。
+        """
         if not task_id:
             return
+        if fitness_config is not None:
+            self._fitness_config = fitness_config
         self._refresh_task_combo()
         index = self.cb_task.findText(task_id)
         if index < 0:
             self.cb_task.addItem(task_id)
             index = self.cb_task.findText(task_id)
         self.cb_task.setCurrentIndex(index)
-        self._poller.watch(task_id, exchange_dir or default_exchange_dir())
+        self._poller.watch(
+            task_id, exchange_dir or default_exchange_dir(), self._fitness_config
+        )
 
     def refresh_now(self):
         task_id = self.cb_task.currentText()
         if task_id:
-            self._poller.watch(task_id, default_exchange_dir())
+            self._poller.watch(
+                task_id, default_exchange_dir(), self._fitness_config
+            )
 
     def open_exchange_dir(self):
         directory = str(default_exchange_dir())

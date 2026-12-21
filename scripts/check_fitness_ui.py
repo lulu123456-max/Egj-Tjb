@@ -109,18 +109,37 @@ def main():
     print("[4/5] 参数收集覆盖配置 OK")
 
     # 5. 收集的配置真正影响适应度结果
-    item = make_response(value=300.0)  # 剪应力 300>160、组合应力 300>275，均超限
+    item = make_response(value=200.0)  # 六项均为 200 MPa，未超默认限值
     res_default = calculate_fitness(item, default_fitness_config())
     res_custom = calculate_fitness(item, cfg)
     assert res_default["score"] != res_custom["score"], \
         "自定义配置未影响适应度计算"
 
-    # penalty_big 从 10000 改为 20000，超限惩罚应随之放大
+    # 验收第 1 条：只改一项限值，同一响应体的 base_score 应按 value/limit 变化。
+    # 用未超限的样本隔离 base_score 与 exceed_penalty，确保断言的是比值项本身。
+    cfg_limit_only = default_fitness_config()
+    res_limit_default = calculate_fitness(item, cfg_limit_only)
+    cfg_limit_only["metrics"][0]["limit_mpa"] = 400.0  # 第一项限值 275 -> 400
+    res_limit_changed = calculate_fitness(item, cfg_limit_only)
+    assert res_limit_changed["base_score"] < res_limit_default["base_score"], \
+        "放宽限值后 base_score 应下降（value/limit 口径）"
+    k0 = cfg_limit_only["metrics"][0]["key"]
+    expected_first = 200.0 / 400.0
+    assert abs(res_limit_changed["utilizations"][k0] - expected_first) < 1e-6, \
+        "utilizations 未按新的 value/limit 计算"
+
+    # penalty_big 从 10000 改为 20000，超限惩罚应随之放大（需超限样本）
+    item_over = make_response(value=300.0)
+    res_over_default = calculate_fitness(item_over, default_fitness_config())
     cfg_penalty = default_fitness_config()
     cfg_penalty["penalty_big"] = 20000.0
-    res_penalty = calculate_fitness(item, cfg_penalty)
-    assert res_penalty["exceed_penalty"] > res_default["exceed_penalty"], \
+    res_penalty = calculate_fitness(item_over, cfg_penalty)
+    assert res_penalty["exceed_penalty"] > res_over_default["exceed_penalty"], \
         "penalty_big 未接入超限惩罚计算"
+
+    # 限值来源留痕：界面收集的配置应标记为 user_input
+    assert all(m["limit_source"] == "user_input" for m in cfg["metrics"]), \
+        "界面配置的 limit_source 应标记为 user_input"
     print("[5/5] 配置影响适应度计算 OK")
 
     widget.close()

@@ -24,17 +24,17 @@ class _ScanWorker(QObject):
     TaskSnapshot 发回主线程。线程本身一直存活，不再反复创建/销毁。
     """
 
-    request = pyqtSignal(str, object)  # task_id, exchange_dir
-    finished = pyqtSignal(object)      # TaskSnapshot
+    request = pyqtSignal(str, object, object)  # task_id, exchange_dir, fitness_config
+    finished = pyqtSignal(object)              # TaskSnapshot
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.request.connect(self.run_scan)
 
-    @pyqtSlot(str, object)
-    def run_scan(self, task_id: str, exchange_dir):
+    @pyqtSlot(str, object, object)
+    def run_scan(self, task_id: str, exchange_dir, fitness_config=None):
         try:
-            snapshot = build_snapshot(task_id, exchange_dir)
+            snapshot = build_snapshot(task_id, exchange_dir, fitness_config)
         except Exception as exc:  # 后台线程绝不把异常抛给界面
             snapshot = TaskSnapshot(task_id=task_id)
             snapshot.warnings.append("扫描失败：{}".format(exc))
@@ -63,6 +63,7 @@ class ProgressPoller(QObject):
         self.interval_ms = interval_ms
         self._task_id: str | None = None
         self._exchange_dir: Path | str | None = None
+        self._fitness_config: dict | None = None
         self._scanning = False
         self._thread: QThread | None = None
         self._worker: _ScanWorker | None = None
@@ -101,11 +102,21 @@ class ProgressPoller(QObject):
             self._thread = None
 
     # ---------------- 对外接口 ----------------
-    def watch(self, task_id: str, exchange_dir: Path | str | None = None):
-        """开始监视某任务；会先停掉旧任务，并立即扫描一次。"""
+    def watch(
+        self,
+        task_id: str,
+        exchange_dir: Path | str | None = None,
+        fitness_config: dict | None = None,
+    ):
+        """开始监视某任务；会先停掉旧任务，并立即扫描一次。
+
+        fitness_config 为用户界面输入的适应度配置，透传给 build_snapshot，
+        保证监控页与求解器用同一份限值/权重计算 score。
+        """
         self.stop()
         self._task_id = task_id
         self._exchange_dir = exchange_dir
+        self._fitness_config = fitness_config
         self._ensure_thread()
         self._timer.start(self.interval_ms)
         self.scan_once()
@@ -124,7 +135,9 @@ class ProgressPoller(QObject):
         if self._worker is None:
             self._ensure_thread()
         self._scanning = True
-        self._worker.request.emit(self._task_id, self._exchange_dir)
+        self._worker.request.emit(
+            self._task_id, self._exchange_dir, self._fitness_config
+        )
 
     @pyqtSlot(object)
     def _on_scan_finished(self, snapshot: TaskSnapshot):
