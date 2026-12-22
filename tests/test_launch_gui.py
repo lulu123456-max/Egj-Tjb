@@ -68,19 +68,6 @@ class TestModelInputs(unittest.TestCase):
                 resolve_model_path("   ")
 
 
-class _FakeEvaluator:
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def preflight(self) -> None:
-        raise RuntimeError("MIDAS 未连接")
-
-
-class _FakeMapiSession:
-    def ensure_connected(self):
-        return object()
-
-
 class TestExecuteM4Preflight(unittest.TestCase):
     def test_preflight_failure_does_not_write_final_response(self):
         payload = _sample_payload()
@@ -92,23 +79,44 @@ class TestExecuteM4Preflight(unittest.TestCase):
             _write_request(exchange / request_filename(task_id), payload)
             model = base / "bridge.mcb"
             model.write_bytes(b"not-a-real-model")
-            runner = Mock()
 
-            with patch.object(launch_gui, "MapiClient", return_value=object()), \
-                    patch.object(launch_gui, "HttpMapiGateway", return_value=object()), \
-                    patch.object(launch_gui, "ModelLaunchProfile") as profile, \
-                    patch.object(launch_gui, "LaunchEvaluator", _FakeEvaluator), \
-                    patch.object(launch_gui, "run_analysis_request", runner):
-                profile.load.return_value = object()
+            with patch.object(
+                launch_gui,
+                "run_request_with_dedicated_workers",
+                side_effect=RuntimeError("MIDAS 未连接"),
+            ):
                 with self.assertRaises(RuntimeError):
-                    execute_m4_task(
-                        task_id, model, exchange, mapi_session=_FakeMapiSession(),
-                    )
+                    execute_m4_task(task_id, model, exchange)
 
-            runner.assert_not_called()
             self.assertFalse(
                 (exchange / response_filename(task_id)).exists()
             )
+
+    def test_execute_passes_worker_count_to_parallel_runner(self):
+        payload = _sample_payload()
+        task_id = payload["task_id"]
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            exchange = base / "exchange"
+            exchange.mkdir()
+            _write_request(exchange / request_filename(task_id), payload)
+            model = base / "bridge.mcb"
+            model.write_bytes(b"not-a-real-model")
+            sentinel = object()
+            with patch.object(
+                launch_gui,
+                "run_request_with_dedicated_workers",
+                return_value=sentinel,
+            ) as runner:
+                outcome = execute_m4_task(
+                    task_id, model, exchange, workers=3,
+                    run_dir=base / "run", save_models=False,
+                )
+
+        self.assertIs(outcome, sentinel)
+        kwargs = runner.call_args.kwargs
+        self.assertEqual(kwargs["workers"], 3)
+        self.assertFalse(kwargs["save_models"])
 
 
 class TestM4RunWorker(unittest.TestCase):
@@ -118,8 +126,11 @@ class TestM4RunWorker(unittest.TestCase):
         failed: list[str] = []
         calls: list[tuple] = []
 
-        def fake_execute(task_id, model_path, exchange_dir, *, run_dir=None, progress=None):
-            calls.append((task_id, model_path, exchange_dir, run_dir))
+        def fake_execute(
+            task_id, model_path, exchange_dir, *,
+            run_dir=None, workers=2, progress=None,
+        ):
+            calls.append((task_id, model_path, exchange_dir, run_dir, workers))
             if progress:
                 progress("[1/1] C1: ok")
             return SimpleNamespace(
@@ -135,7 +146,7 @@ class TestM4RunWorker(unittest.TestCase):
         with patch.object(launch_gui, "execute_m4_task", side_effect=fake_execute):
             worker.run()
 
-        self.assertEqual(calls, [("T1", "bridge.mcb", "exchange", "run-root")])
+        self.assertEqual(calls, [("T1", "bridge.mcb", "exchange", "run-root", 2)])
         self.assertEqual(len(completed), 1)
         self.assertEqual(completed[0].response["status"], "partial_completed")
         self.assertEqual(failed, [])
@@ -201,6 +212,38 @@ class TestMidasSession(unittest.TestCase):
         self.assertEqual(session.ensure_connected(), new)
         launch.assert_called_once()
 
+    def test_launch_dedicated_ignores_existing_connected_client(self):
+        old = MapiConfig(key="old-key")
+        new = MapiConfig(key="new-key")
+        session = MidasSession(
+            config_loader=lambda: old,
+            client_factory=lambda config: _FakeMapiClient(config, {"old-key", "new-key"}),
+        )
+        launch = Mock(return_value=new)
+        session._launch_new_instance = launch
+
+        self.assertEqual(session.launch_dedicated(), new)
+        launch.assert_called_once()
+        self.assertEqual(session.launch_dedicated(), new)
+        self.assertEqual(launch.call_count, 2)
+
+    def test_shutdown_terminates_owned_instance(self):
+        old = MapiConfig(key="old-key")
+        session = MidasSession(
+            config_loader=lambda: old,
+            client_factory=lambda config: _FakeMapiClient(config, {"new-key"}),
+        )
+        process = Mock()
+        process.poll.return_value = None
+        session._process = process
+
+        session.shutdown()
+
+        process.terminate.assert_called_once()
+        process.wait.assert_called_once()
+        self.assertIsNone(session._process)
+        self.assertIsNone(session._config)
+
 
 class TestMidasPrepareWorker(unittest.TestCase):
     def test_worker_prepares_uploaded_model(self):
@@ -243,15 +286,17 @@ class TestJointWindowAutoRun(unittest.TestCase):
             window.ed_model.setText(str(model))
             calls = []
 
-            def fake_start(task_id, exchange_dir, model_path):
-                calls.append((task_id, str(exchange_dir), str(model_path)))
+            def fake_start(task_id, exchange_dir, model_path, workers=2):
+                calls.append(
+                    (task_id, str(exchange_dir), str(model_path), int(workers))
+                )
                 return True
 
             window._controller.start = fake_start
             window._on_population_exported("T-JOINT", directory)
             self.assertEqual(
                 calls,
-                [("T-JOINT", directory, str(model.resolve()))],
+                [("T-JOINT", directory, str(model.resolve()), 2)],
             )
             self.assertIsNone(window._pending_task)
 
@@ -262,12 +307,14 @@ class TestJointWindowAutoRun(unittest.TestCase):
         self.addCleanup(window.monitor_tab._poller.shutdown)
         window._on_busy_changed(True)
         self.assertFalse(window.b_upload_model.isEnabled())
+        self.assertFalse(window.sp_workers.isEnabled())
         self.assertFalse(window.grid_tab.b_ga_init.isEnabled())
         window._on_busy_changed(False)
         self.assertTrue(window.b_upload_model.isEnabled())
+        self.assertTrue(window.sp_workers.isEnabled())
         self.assertTrue(window.grid_tab.b_ga_init.isEnabled())
 
-    def test_choosing_model_starts_background_preparation(self):
+    def test_choosing_model_does_not_open_midas_until_batch_starts(self):
         from src.CoordinateGeneration.main import JointWindow
 
         window = JointWindow()
@@ -278,11 +325,33 @@ class TestJointWindowAutoRun(unittest.TestCase):
             with patch(
                 "src.CoordinateGeneration.main.QFileDialog.getOpenFileName",
                 return_value=(str(model), ""),
-            ), patch.object(window, "_start_midas_preparation") as prepare:
+            ):
                 self.assertTrue(window._choose_model())
 
             self.assertEqual(window.ed_model.text(), str(model.resolve()))
-            prepare.assert_called_once_with(model.resolve())
+            self.assertIn("自动启动 2 个实例", window.lbl_midas.text())
+            self.assertFalse(hasattr(window, "_start_midas_preparation"))
+
+    def test_parallel_worker_count_is_passed_to_runner(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window.sp_workers.setValue(3)
+        self.assertIn("3 个实例", window.lbl_midas.text())
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "bridge.mcb"
+            model.write_bytes(b"not-a-real-model")
+            window.ed_model.setText(str(model))
+            calls = []
+
+            def fake_start(task_id, exchange_dir, model_path, workers=2):
+                calls.append((task_id, workers))
+                return True
+
+            window._controller.start = fake_start
+            window._start_m4("T-JOINT", directory)
+            self.assertEqual(calls, [("T-JOINT", 3)])
 
 
 if __name__ == "__main__":

@@ -21,19 +21,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from midas_opt.config import load_config  # noqa: E402
 from midas_opt.exchange import (  # noqa: E402
     ExchangeError,
     parse_analysis_request,
 )
 from midas_opt.launch_eval import (  # noqa: E402
     LaunchEvalError,
-    LaunchEvaluator,
-    run_analysis_request,
 )
 from midas_opt.launch_geometry import LaunchModelError, ModelLaunchProfile  # noqa: E402
-from midas_opt.mapi_client import MapiClient  # noqa: E402
-from midas_opt.mapi_model import HttpMapiGateway  # noqa: E402
+from midas_opt.launch_parallel import (  # noqa: E402
+    DEFAULT_CASE_ATTEMPTS,
+    DEFAULT_START_ATTEMPTS,
+    DEFAULT_WORKERS,
+    run_request_with_dedicated_workers,
+)
 
 
 def _description() -> str:
@@ -62,6 +63,18 @@ def main(argv: list[str] | None = None) -> int:
         help="每案 BeamStress 导表超时时间（秒）",
     )
     parser.add_argument(
+        "--workers", type=int, default=DEFAULT_WORKERS,
+        help="并行专用 MIDAS 实例数（默认 2）",
+    )
+    parser.add_argument(
+        "--start-attempts", type=int, default=DEFAULT_START_ATTEMPTS,
+        help="单个专用实例启动/预检失败后的最多尝试次数",
+    )
+    parser.add_argument(
+        "--case-attempts", type=int, default=DEFAULT_CASE_ATTEMPTS,
+        help="单个 case 抛异常后的最多尝试次数",
+    )
+    parser.add_argument(
         "--no-save-models", dest="save_models", action="store_false",
         default=True, help="不保存逐案重建的 .mcb（默认保存）",
     )
@@ -76,18 +89,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        client = MapiClient(load_config())
-        gateway = HttpMapiGateway(client)
-        evaluator = LaunchEvaluator(
-            gateway,
-            base_model,
-            profile=profile,
-            run_dir=args.run_dir,
-            save_models=args.save_models,
-            analysis_timeout_s=args.analysis_timeout,
-            table_timeout_s=args.table_timeout,
-        )
-
         def on_progress(index: int, total: int, result) -> None:
             case = request.cases[index - 1]
             state = "ok" if result.ok else (result.error_code or result.status.value)
@@ -97,11 +98,23 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-        outcome = run_analysis_request(
+        def on_log(message: str) -> None:
+            print(message, flush=True)
+
+        outcome = run_request_with_dedicated_workers(
             request,
-            evaluator,
+            base_model,
+            profile=profile,
+            workers=args.workers,
             exchange_dir=args.exchange_dir,
+            run_dir=args.run_dir,
+            save_models=args.save_models,
+            analysis_timeout_s=args.analysis_timeout,
+            table_timeout_s=args.table_timeout,
+            start_attempts=args.start_attempts,
+            case_attempts=args.case_attempts,
             on_progress=on_progress,
+            log=on_log,
         )
     except LaunchEvalError as exc:
         print(f"运行错误：{exc}", file=sys.stderr, flush=True)

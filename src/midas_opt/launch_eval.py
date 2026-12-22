@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import re
+import shutil
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -52,6 +54,8 @@ from .stress_metrics import (
 TABLE_STRESS = "BeamStress"
 LOAD_CASE = "合计(CS)"
 SOLVER_NAME = "MIDAS Civil NX"
+ANALYSIS_RESULT_RETRY_S = 5.0
+ANALYSIS_RESULT_WAIT_S = 300.0
 
 #: 结构组与 AnalysisResponse.mechanics 路径的对应关系。组名必须与模型规范一致。
 BRANCHES: tuple[tuple[str, str], ...] = (
@@ -232,7 +236,10 @@ class LaunchEvaluator:
         self.gateway = gateway
         self.base_model = Path(base_model).expanduser().resolve()
         self.profile = profile
-        self.run_dir = Path(run_dir).expanduser()
+        # MAPI ``/doc/open`` needs an absolute path.  A relative run_dir
+        # would make the copied base model a relative path and MIDAS rejects
+        # it with "The project is not opened".
+        self.run_dir = Path(run_dir).expanduser().resolve()
         self.save_models = bool(save_models)
         self.analysis_timeout_s = float(analysis_timeout_s)
         self.table_timeout_s = float(table_timeout_s)
@@ -252,7 +259,10 @@ class LaunchEvaluator:
                 "M4 只接受 .mcb 基础模型，不接受 .mct",
                 code="MODEL_REBUILD_FAILED", recoverable=True,
             )
-        raw, _geometry = read_api_model(self.gateway, str(self.base_model))
+        raw, _geometry = read_api_model(
+            self.gateway,
+            str(self._isolated_base_copy("preflight")),
+        )
         groups = self._groups_by_name(raw)
         missing = [name for _, name in BRANCHES if not groups.get(name)]
         if missing:
@@ -273,11 +283,14 @@ class LaunchEvaluator:
         solver: str | None = None
 
         try:
+            working_base = self._isolated_base_copy(
+                f"{request.task_id}-{case.case_id}"
+            )
             if self.save_models:
                 model_path.parent.mkdir(parents=True, exist_ok=True)
             result = rebuild_launch_model_via_api(
                 self.gateway,
-                self.base_model,
+                working_base,
                 case.piers,
                 profile=self.profile,
                 launch_direction=request.launch_direction,
@@ -410,6 +423,14 @@ class LaunchEvaluator:
             / "model.mcb"
         )
 
+    def _isolated_base_copy(self, label: str) -> Path:
+        """每次打开 MIDAS 前复制一份基础模型，避免 MIDAS 自动保存污染原文件。"""
+        directory = self.run_dir / "_base_copies"
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"{_safe_component(label)}-{uuid.uuid4().hex}.mcb"
+        shutil.copy2(self.base_model, target)
+        return target
+
     @staticmethod
     def _groups_by_name(raw: MapiRawModel) -> dict[str, list[int]]:
         result: dict[str, list[int]] = {}
@@ -467,7 +488,9 @@ class LaunchEvaluator:
                 "LOAD_CASE_NAMES": [LOAD_CASE],
                 "OPT_CS": True,
             }
-            payload = self.gateway.post_table(argument, timeout=timeout_s)
+            payload = self._post_table_after_analysis(
+                argument, timeout_s=timeout_s
+            )
             rows = beam_stress_rows(payload, TABLE_STRESS)
             stage_rows = [
                 row for row in rows
@@ -500,6 +523,27 @@ class LaunchEvaluator:
             metrics[f"{branch}.shear_stress_max_abs_mpa"] = shear
 
         return metrics, len(stage_names)
+
+    def _post_table_after_analysis(
+        self, argument: Mapping[str, Any], *, timeout_s: float,
+    ) -> Any:
+        """Wait for an asynchronous /doc/Anal result before reading tables."""
+        deadline = time.monotonic() + min(
+            float(timeout_s), ANALYSIS_RESULT_WAIT_S
+        )
+        while True:
+            try:
+                return self.gateway.post_table(
+                    dict(argument), timeout=timeout_s
+                )
+            except MapiError as exc:
+                message = str(exc).lower()
+                if (
+                    "no analysis result" not in message
+                    and "没有分析结果" not in message
+                ) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(ANALYSIS_RESULT_RETRY_S)
 
 
 def _progress_states(request: ParsedRequest) -> list[dict[str, Any]]:
