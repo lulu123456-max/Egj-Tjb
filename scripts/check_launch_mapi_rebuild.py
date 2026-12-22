@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"support states={len(result.support_states)}")
     print(f"new nodes={len(result.new_node_ids)} new elements={len(result.new_element_ids)} "
           f"split elements={len(result.split_elements)}")
-    print(f"removed base support groups={len(result.removed_support_groups)}")
+    print(f"removed temporary support groups={len(result.removed_support_groups)}")
     if result.output_model:
         print(f"saved and stage/boundary read-back verified={result.output_model}")
     elif args.apply:

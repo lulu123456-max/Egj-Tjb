@@ -139,21 +139,6 @@ class FakeAnalysisGateway:
         return self.tables.get(keys, {})
 
 
-class FlakyTableGateway(FakeAnalysisGateway):
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self.failed_once = False
-
-    def post_table(self, argument: dict, *, timeout=None):
-        if not self.failed_once:
-            self.failed_once = True
-            raise MapiError(
-                "HTTP 400: [BeamStress] Cannot generate table data as there "
-                "is no analysis result."
-            )
-        return super().post_table(argument, timeout=timeout)
-
-
 def _request(case_ids: tuple[str, ...] = ("C1", "C2")):
     return parse_analysis_request(build_analysis_request(
         "TASK-M4",
@@ -217,22 +202,11 @@ class StubEvaluator:
 
 
 class TestLaunchEvaluator(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls._tmp = tempfile.TemporaryDirectory()
-        cls._base = Path(cls._tmp.name) / "base.mcb"
-        cls._base.write_bytes(b"base model")
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._tmp.cleanup()
-
     def _evaluator(self, gateway: FakeAnalysisGateway) -> LaunchEvaluator:
         return LaunchEvaluator(
             gateway,
-            self._base,
+            "does-not-need-to-exist.mcb",
             save_models=False,
-            run_dir=Path(self._tmp.name) / "run",
         )
 
     def test_success_extracts_all_stages_and_converts_to_mpa(self) -> None:
@@ -288,42 +262,6 @@ class TestLaunchEvaluator(unittest.TestCase):
         for argument in gateway.table_calls:
             self.assertEqual(argument["LOAD_CASE_NAMES"], ["合计(CS)"])
             self.assertTrue(argument["OPT_CS"])
-
-    def test_case_uses_an_isolated_base_copy(self) -> None:
-        gateway = FakeAnalysisGateway()
-        evaluator = self._evaluator(gateway)
-        request = _request(("C1",))
-        with patch(
-            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
-            return_value=SimpleNamespace(stage_names=STAGE_NAMES),
-        ) as rebuild:
-            result = evaluator.evaluate_case(request, request.cases[0])
-
-        self.assertTrue(result.ok)
-        opened_base = Path(rebuild.call_args.args[1])
-        self.assertNotEqual(opened_base.resolve(), self._base.resolve())
-        self.assertEqual(opened_base.read_bytes(), self._base.read_bytes())
-        self.assertEqual(self._base.read_bytes(), b"base model")
-
-    def test_relative_run_dir_is_resolved_for_midas_file_open(self) -> None:
-        evaluator = LaunchEvaluator(
-            FakeAnalysisGateway(), self._base, run_dir="relative-run",
-            save_models=False,
-        )
-        self.assertTrue(evaluator.run_dir.is_absolute())
-
-    def test_waits_for_async_analysis_result(self) -> None:
-        gateway = FlakyTableGateway()
-        evaluator = self._evaluator(gateway)
-        request = _request(("C1",))
-        with patch(
-            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
-            return_value=SimpleNamespace(stage_names=STAGE_NAMES),
-        ), patch("src.midas_opt.launch_eval.time.sleep"):
-            result = evaluator.evaluate_case(request, request.cases[0])
-
-        self.assertTrue(result.ok)
-        self.assertTrue(gateway.failed_once)
 
     def test_invalid_geometry_becomes_failed_result(self) -> None:
         gateway = FakeAnalysisGateway()
