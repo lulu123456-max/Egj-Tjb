@@ -96,7 +96,7 @@ def execute_m4_task(
     base_model = resolve_model_path(model_path)
     if workers is None:
         if progress is not None:
-            progress("未显式指定并行实例数，先自动进行性能探测...")
+            progress("未显式指定并行实例数，先自动进行快速性能估算...")
         workers = probe_workers_for_run(base_model, progress=progress)
     else:
         workers = int(workers)

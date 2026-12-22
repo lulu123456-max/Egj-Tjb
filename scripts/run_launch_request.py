@@ -78,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--workers", type=_worker_count, default=None,
         metavar="N|auto",
-        help="并行专用 MIDAS 实例数；不传或 auto 时自动做性能探测，"
+        help="并行专用 MIDAS 实例数；不传或 auto 时自动做快速性能估算，"
              "显式传正整数则跳过探测",
     )
     parser.add_argument(
@@ -105,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
 
     workers = args.workers
     if workers is None:
-        print("未显式指定并行实例数，开始自动性能探测...", flush=True)
+        print("未显式指定并行实例数，开始自动快速性能估算...", flush=True)
         try:
             workers = probe_workers_for_run(
                 base_model,
@@ -113,11 +113,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception as exc:  # noqa: BLE001 - 自动探测失败要阻止批处理继续
             print(
-                f"自动性能探测失败：{type(exc).__name__}: {exc}",
+                f"自动性能估算失败：{type(exc).__name__}: {exc}",
                 file=sys.stderr, flush=True,
             )
             return 2
-        print(f"自动性能探测推荐 {workers} 个并行实例", flush=True)
+        print(f"自动性能估算推荐 {workers} 个并行实例", flush=True)
 
     try:
         def on_progress(index: int, total: int, result) -> None:

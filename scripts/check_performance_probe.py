@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""性能探测离线自检：增量并发、轮数、失败记录、清理、取消和推荐值取用。
+"""性能探测离线自检：快速估算、增量并发、轮数、清理、取消和推荐值取用。
 
 不启动真实 MIDAS：
     D:\\python\\python.exe scripts\\check_performance_probe.py
@@ -21,6 +21,7 @@ from midas_opt.performance_probe import (  # noqa: E402
     load_latest_probe_result,
     recommended_workers_from_latest,
     run_performance_probe,
+    run_quick_probe,
 )
 
 
@@ -107,6 +108,20 @@ def main() -> int:
         root = Path(directory)
         base = root / "probe.mcb"
         base.write_bytes(b"base model")
+
+        print("[0] 快速硬件估算（不启动 MIDAS）")
+        quick = run_quick_probe(
+            base, max_workers=4, output_dir=root / "out_quick"
+        )
+        _check(quick["mode"] == "quick", "结果标记为快速估算")
+        _check(quick["recommended_workers"] >= 1, "给出至少 1 个 worker")
+        _check(quick["max_stable_n"] is None, "快速模式不冒充实测最大并发")
+        _check(
+            quick["metrics"]["cpu_physical_cores"] >= 1
+            and quick["metrics"]["memory_total_gb"] is not None,
+            "记录 CPU/内存指标",
+        )
+        _check(quick["levels"] == [], "快速模式没有启动并发实例")
 
         print("[1] 增量启动到第 3 个失败，每层 1 轮")
         env = _Env(fail_launch_at=3)

@@ -9,6 +9,7 @@ from typing import Any
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QAbstractItemView,
+    QComboBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -37,6 +38,7 @@ from .performance_probe import (
     detect_midas_processes,
     load_latest_probe_result,
     run_performance_probe,
+    run_quick_probe,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +55,7 @@ class PerformanceProbeWorker(QThread):
         self,
         model_path: str | Path,
         *,
+        mode: str = "quick",
         max_workers: int = DEFAULT_MAX_WORKERS,
         rounds: int = DEFAULT_ROUNDS,
         launch_timeout_s: float = DEFAULT_LAUNCH_TIMEOUT_S,
@@ -63,6 +66,7 @@ class PerformanceProbeWorker(QThread):
     ) -> None:
         super().__init__(parent)
         self.model_path = str(model_path)
+        self.mode = str(mode)
         self.max_workers = int(max_workers)
         self.rounds = int(rounds)
         self.launch_timeout_s = float(launch_timeout_s)
@@ -76,17 +80,25 @@ class PerformanceProbeWorker(QThread):
 
     def run(self) -> None:  # noqa: D401 - QThread API
         try:
-            result = run_performance_probe(
-                self.model_path,
-                max_workers=self.max_workers,
-                rounds=self.rounds,
-                launch_timeout_s=self.launch_timeout_s,
-                solve_timeout_s=self.solve_timeout_s,
-                output_dir=self.output_dir,
-                run_dir=self.run_dir,
-                cancel_event=self._cancel_event,
-                progress=self.progress.emit,
-            )
+            if self.mode == "deep":
+                result = run_performance_probe(
+                    self.model_path,
+                    max_workers=self.max_workers,
+                    rounds=self.rounds,
+                    launch_timeout_s=self.launch_timeout_s,
+                    solve_timeout_s=self.solve_timeout_s,
+                    output_dir=self.output_dir,
+                    run_dir=self.run_dir,
+                    cancel_event=self._cancel_event,
+                    progress=self.progress.emit,
+                )
+            else:
+                result = run_quick_probe(
+                    self.model_path,
+                    max_workers=self.max_workers,
+                    output_dir=self.output_dir,
+                    progress=self.progress.emit,
+                )
         except Exception as exc:  # noqa: BLE001 - 统一转给界面
             self.failed.emit(str(exc) or type(exc).__name__)
             return
@@ -144,6 +156,12 @@ class PerformanceProbeWindow(QWidget):
         model_row.addWidget(self.b_browse)
         form.addRow("探测模型", model_row)
 
+        self.cb_mode = QComboBox()
+        self.cb_mode.addItem("快速估算（约1秒）", "quick")
+        self.cb_mode.addItem("深度实测（数分钟）", "deep")
+        self.cb_mode.currentIndexChanged.connect(self._on_mode_changed)
+        form.addRow("探测方式", self.cb_mode)
+
         self.sp_max_workers = QSpinBox()
         self.sp_max_workers.setRange(1, MAX_WORKERS_LIMIT)
         self.sp_max_workers.setValue(max(1, min(MAX_WORKERS_LIMIT, int(max_workers))))
@@ -176,7 +194,8 @@ class PerformanceProbeWindow(QWidget):
         hint = QLabel(
             "探测只使用自己启动的专用 MIDAS 实例，不会关闭或复用已有窗口；"
             "每个实例只打开探测模型副本并做一次 /doc/Anal，不跑 50 案。"
-            "程序进程首次 M4 会自动执行这项探测，后续复用推荐值。"
+            "默认快速估算只读取 CPU/内存；程序进程首次 M4 会自动估算，"
+            "后续复用推荐值。"
         )
         hint.setWordWrap(True)
         root.addWidget(hint)
@@ -199,6 +218,10 @@ class PerformanceProbeWindow(QWidget):
         self.lbl_summary.setWordWrap(True)
         root.addWidget(self.lbl_summary)
 
+        self.lbl_metrics = QLabel()
+        self.lbl_metrics.setWordWrap(True)
+        root.addWidget(self.lbl_metrics)
+
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels([
             "并发数", "状态", "成功/尝试", "轮次", "启动(s)",
@@ -216,6 +239,7 @@ class PerformanceProbeWindow(QWidget):
         self.log.setMaximumBlockCount(2000)
         self.log.setPlaceholderText("探测进度会显示在这里")
         root.addWidget(self.log, 1)
+        self._on_mode_changed()
 
     def _browse_model(self) -> None:
         start = self.ed_model.text().strip() or str(PROJECT_ROOT)
@@ -244,10 +268,16 @@ class PerformanceProbeWindow(QWidget):
         self.b_cancel.setEnabled(busy)
         self.b_browse.setEnabled(not busy)
         self.ed_model.setEnabled(not busy)
+        self.cb_mode.setEnabled(not busy)
         self.sp_max_workers.setEnabled(not busy)
-        self.sp_rounds.setEnabled(not busy)
-        self.sp_launch_timeout.setEnabled(not busy)
-        self.sp_solve_timeout.setEnabled(not busy)
+        deep = self.cb_mode.currentData() == "deep"
+        self.sp_rounds.setEnabled(not busy and deep)
+        self.sp_launch_timeout.setEnabled(not busy and deep)
+        self.sp_solve_timeout.setEnabled(not busy and deep)
+
+    def _on_mode_changed(self) -> None:
+        if hasattr(self, "_worker"):
+            self._set_busy(self._worker is not None)
 
     def _append_log(self, message: str) -> None:
         self.log.appendPlainText(message)
@@ -265,6 +295,7 @@ class PerformanceProbeWindow(QWidget):
         self.lbl_existing.setText("正在检查已有 MIDAS 进程...")
         worker = PerformanceProbeWorker(
             model,
+            mode=str(self.cb_mode.currentData()),
             max_workers=self.sp_max_workers.value(),
             rounds=self.sp_rounds.value(),
             launch_timeout_s=self.sp_launch_timeout.value(),
@@ -324,22 +355,52 @@ class PerformanceProbeWindow(QWidget):
         result = load_latest_probe_result(self._output_dir)
         if result is None:
             self.lbl_summary.setText("尚无探测结果；点击“开始探测”生成")
+            self.lbl_metrics.setText("")
             self.table.setRowCount(0)
             return
         self._show_result(result)
 
     def _show_result(self, result: dict[str, Any]) -> None:
         status = str(result.get("status") or "")
+        mode = str(result.get("mode") or "deep")
         status_text = {
             "completed": "完成",
             "failed": "失败",
             "cancelled": "已取消",
         }.get(status, status or "-")
-        self.lbl_summary.setText(
-            f"{status_text} · 最大稳定并发 {result.get('max_stable_n', 0)} · "
-            f"推荐 worker {result.get('recommended_workers', 0)} · "
-            f"结果时间 {result.get('created_at') or '-'}"
-        )
+        if mode == "quick":
+            self.lbl_summary.setText(
+                f"{status_text} · 快速估算 · "
+                f"推荐 worker {result.get('recommended_workers', 0)} · "
+                f"结果时间 {result.get('created_at') or '-'}"
+            )
+            metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
+            self.lbl_metrics.setText(
+                "CPU：物理 {cpu_phys} 核 / 逻辑 {cpu_log} 核 / 当前 {cpu_pct}；"
+                "内存：可用 {mem_avail}GB / 总 {mem_total}GB（已用 {mem_pct}%）；"
+                "已有 MIDAS：{existing} 个".format(
+                    cpu_phys=metrics.get("cpu_physical_cores", "-"),
+                    cpu_log=metrics.get("cpu_logical_cores", "-"),
+                    cpu_pct=(
+                        _display(metrics.get("cpu_percent"), "%")
+                        if metrics.get("cpu_percent") is not None else "-"
+                    ),
+                    mem_avail=metrics.get("memory_available_gb", "-"),
+                    mem_total=metrics.get("memory_total_gb", "-"),
+                    mem_pct=(
+                        _display(metrics.get("memory_percent"))
+                        if metrics.get("memory_percent") is not None else "-"
+                    ),
+                    existing=metrics.get("existing_midas_count", "-"),
+                )
+            )
+        else:
+            self.lbl_summary.setText(
+                f"{status_text} · 最大稳定并发 {result.get('max_stable_n', 0)} · "
+                f"推荐 worker {result.get('recommended_workers', 0)} · "
+                f"结果时间 {result.get('created_at') or '-'}"
+            )
+            self.lbl_metrics.setText("")
         before = result.get("existing_midas_before")
         if isinstance(before, list):
             if before:

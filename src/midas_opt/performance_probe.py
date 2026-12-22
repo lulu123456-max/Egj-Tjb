@@ -36,6 +36,8 @@ MAX_ROUNDS = 5
 DEFAULT_LAUNCH_TIMEOUT_S = 90.0
 DEFAULT_SOLVE_TIMEOUT_S = 900.0
 RESOURCE_INTERVAL_S = 0.5
+QUICK_CPU_CORES_PER_WORKER = 2
+QUICK_MEMORY_GB_PER_WORKER = 6.0
 MIDAS_PROCESS_NAMES = {"cvlw.exe", "cvl.exe", "cvlwnx.exe"}
 
 _AUTO_PROBE_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -295,6 +297,133 @@ def _result_matches_model(result: Mapping[str, Any], model: Path) -> bool:
         return False
 
 
+def _quick_system_metrics() -> dict[str, Any]:
+    """只读硬件指标，不启动 MIDAS。"""
+    logical_default = os.cpu_count() or 1
+    physical = logical_default
+    logical = logical_default
+    cpu_percent: float | None = None
+    memory_total_gb: float | None = None
+    memory_available_gb: float | None = None
+    memory_percent: float | None = None
+    psutil = _psutil()
+    if psutil is not None:
+        try:
+            physical = int(psutil.cpu_count(logical=False) or logical_default)
+            logical = int(psutil.cpu_count(logical=True) or physical)
+            vm = psutil.virtual_memory()
+            memory_total_gb = round(vm.total / (1024 ** 3), 2)
+            memory_available_gb = round(vm.available / (1024 ** 3), 2)
+            memory_percent = _pct(vm.percent)
+            cpu_percent = _pct(psutil.cpu_percent(interval=0.2))
+        except Exception:  # noqa: BLE001 - 快速估算失败时降级为 CPU 核数
+            pass
+    return {
+        "cpu_physical_cores": physical,
+        "cpu_logical_cores": logical,
+        "cpu_percent": cpu_percent,
+        "memory_total_gb": memory_total_gb,
+        "memory_available_gb": memory_available_gb,
+        "memory_percent": memory_percent,
+    }
+
+
+def run_quick_probe(
+    model_path: str | Path = DEFAULT_MODEL_PATH,
+    *,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    reserve_workers: int = 0,
+    output_dir: str | Path = DEFAULT_PROBE_DIR,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """秒级 CPU/内存估算，不启动或分析 MIDAS。
+
+    这是自动 M4 的默认模式；它给出推荐 worker 数，不是实测最大稳定
+    并发。需要真实逐级测试时显式使用 ``run_performance_probe``。
+    """
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+        raise ValueError("max_workers 必须是整数")
+    if not 1 <= max_workers <= MAX_WORKERS_LIMIT:
+        raise ValueError(f"max_workers 必须在 1 到 {MAX_WORKERS_LIMIT} 之间")
+    if reserve_workers < 0:
+        raise ValueError("reserve_workers 不能为负数")
+
+    started = time.perf_counter()
+    created_at = _now()
+    stamp = created_at.strftime("%Y%m%d-%H%M%S")
+    out_dir = Path(output_dir).expanduser().resolve()
+    errors: list[dict[str, Any]] = []
+    existing = _existing_snapshot(
+        detect_midas_processes, errors, "list_existing_quick"
+    )
+    metrics = _quick_system_metrics()
+    metrics["existing_midas_count"] = len(existing)
+    cpu_cap = max(1, int(metrics["cpu_physical_cores"]) // QUICK_CPU_CORES_PER_WORKER)
+    available_gb = metrics.get("memory_available_gb")
+    if isinstance(available_gb, (int, float)):
+        memory_cap = max(1, int(float(available_gb) // QUICK_MEMORY_GB_PER_WORKER))
+    else:
+        memory_cap = max_workers
+    estimated = max(1, min(max_workers, cpu_cap, memory_cap))
+    recommended = max(1, estimated - reserve_workers)
+    finished_at = _now()
+    result: dict[str, Any] = {
+        "schema": RESULT_SCHEMA,
+        "mode": "quick",
+        "task_id": f"PROBE-QUICK-{stamp}",
+        "created_at": created_at.isoformat(timespec="seconds"),
+        "finished_at": finished_at.isoformat(timespec="seconds"),
+        "status": "completed",
+        "model_path": str(Path(model_path).expanduser().resolve()),
+        "max_workers_requested": max_workers,
+        "reserve_workers": reserve_workers,
+        "max_stable_n": None,
+        "recommended_workers": recommended,
+        "source": "cpu_memory_metrics",
+        "metrics": metrics,
+        "recommendation": {
+            "basis": (
+                f"物理核/{QUICK_CPU_CORES_PER_WORKER}、"
+                f"可用内存/{QUICK_MEMORY_GB_PER_WORKER:g}GB，取较小值并受最大并发限制"
+            ),
+            "cpu_cap": cpu_cap,
+            "memory_cap": memory_cap,
+            "max_workers_cap": max_workers,
+            "reserve_workers": reserve_workers,
+        },
+        "existing_midas_before": existing,
+        "existing_midas_after": existing,
+        "levels": [],
+        "cancelled": False,
+        "errors": errors,
+        "cleanup": {
+            "instances_started": 0,
+            "shutdown_errors": [],
+            "leftover_owned_pids": [],
+        },
+        "launch_times_s": [],
+        "duration_s": round(time.perf_counter() - started, 3),
+    }
+    emit = progress or (lambda _message: None)
+    emit(
+        f"快速估算：物理核 {metrics['cpu_physical_cores']}，"
+        f"可用内存 {metrics.get('memory_available_gb')}GB，"
+        f"已有 MIDAS {len(existing)} 个；推荐 {recommended} 个 worker"
+    )
+    dated = out_dir / f"performance_probe_{stamp}.json"
+    latest = out_dir / LATEST_RESULT_NAME
+    result["result_path"] = str(dated)
+    result["latest_path"] = str(latest)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(result, ensure_ascii=False, indent=2)
+        dated.write_text(payload, encoding="utf-8")
+        latest.write_text(payload, encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(_error_record(exc, "write_result"))
+    return result
+
+
 def load_latest_probe_result(
     output_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
@@ -332,15 +461,14 @@ def probe_workers_for_run(
     progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> int:
-    """M4 自动执行前的性能探测；返回可直接使用的 worker 数。
+    """M4 自动执行前的快速性能估算；返回可直接使用的 worker 数。
 
-    与 CLI/独立窗口共用 ``run_performance_probe``。没有测到稳定实例时
-    抛出 RuntimeError，而不是悄悄退回默认值。
+    默认只读取 CPU/内存指标，不启动 MIDAS；需要实际测量时在独立窗口
+    或 CLI 手动选择深度探测。
 
     同一个 Python 进程里，首次自动调用会真正探测；之后相同模型和探测
     参数直接复用结果。若用户手动刷新了更新的探测结果，下一次自动调用
-    会采用更新后的推荐值，而不是重新跑探测。遗传算法多次调用 M4 时
-    不会每个个体都重新探测。
+    会采用更新后的推荐值。遗传算法多次调用 M4 时不会反复估算。
     """
     model = Path(model_path).expanduser().resolve()
     try:
@@ -377,23 +505,21 @@ def probe_workers_for_run(
                         return workers
             if progress is not None:
                 progress(
-                    f"复用本程序已探测的推荐 worker：{cached.get('workers')}"
+                    f"复用本程序已估算的推荐 worker：{cached.get('workers')}"
                 )
             return int(cached["workers"])
 
-    result = run_performance_probe(
+    result = run_quick_probe(
         model_path,
         max_workers=max_workers,
-        rounds=rounds,
         reserve_workers=reserve_workers,
         progress=progress,
-        cancel_event=cancel_event,
     )
     workers = int(result.get("recommended_workers") or 0)
     if workers < 1:
         detail = result.get("result_path") or result.get("latest_path") or ""
         raise RuntimeError(
-            f"自动性能探测未测到可用并发（status={result.get('status')}）"
+            f"自动性能估算未得到可用 worker 数（status={result.get('status')}）"
             + (f"；结果文件：{detail}" if detail else "")
         )
     latest_path_value = result.get("latest_path") or str(
@@ -408,7 +534,7 @@ def probe_workers_for_run(
             }
     if progress is not None:
         progress(
-            f"自动性能探测完成：推荐 {workers} 个 worker"
+            f"自动性能估算完成：推荐 {workers} 个 worker"
             + (f"；结果 {result['latest_path']}" if result.get("latest_path") else "")
         )
     return workers
@@ -472,6 +598,7 @@ def run_performance_probe(
     facts = _system_facts()
     result: dict[str, Any] = {
         "schema": RESULT_SCHEMA,
+        "mode": "deep",
         "task_id": f"PROBE-{stamp}",
         "created_at": started_at.isoformat(timespec="seconds"),
         "finished_at": None,
@@ -802,5 +929,6 @@ __all__ = [
     "probe_workers_for_run",
     "recommended_workers_from_latest",
     "run_performance_probe",
+    "run_quick_probe",
     "sample_resources",
 ]

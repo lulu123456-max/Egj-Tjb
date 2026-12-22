@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CLI: 增量探测本机可稳定并行的 MIDAS 实例数。
+"""CLI: 快速估算或深度探测本机可并行的 MIDAS 实例数。
 
 示例：
     D:\\python\\python.exe scripts\\run_performance_probe.py ^
-        --model models\\tjb_simplify\\TJB_S35_beams.mcb ^
+        --mode quick
+    D:\\python\\python.exe scripts\\run_performance_probe.py ^
+        --mode deep --model models\\tjb_simplify\\TJB_S35_beams.mcb ^
         --max-workers 4 --rounds 1
 
-探测会用当前已连接的 MAPI Key 自动申请临时 Key，只关闭本次启动的
-专用 MIDAS 实例；不会关闭或复用已有 MIDAS 窗口。M4 计算默认会自动
-执行这项探测；本 CLI 用于手动查看/刷新。结果写入
-``runs/probe/performance_probe_latest.json``。
+默认 ``quick`` 只读 CPU/内存指标，秒级完成，不启动 MIDAS；``deep``
+才真实启动实例逐级求解。M4 计算默认会自动做快速估算；本 CLI 用于
+手动查看/刷新。结果写入 ``runs/probe/performance_probe_latest.json``。
 """
 from __future__ import annotations
 
@@ -34,12 +35,17 @@ from midas_opt.performance_probe import (  # noqa: E402
     MAX_ROUNDS,
     MAX_WORKERS_LIMIT,
     run_performance_probe,
+    run_quick_probe,
 )
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="探测本机可稳定并行的 MIDAS 实例数"
+    )
+    parser.add_argument(
+        "--mode", choices=("quick", "deep"), default="quick",
+        help="quick=CPU/内存快速估算（默认，约1秒）；deep=真实启动实例逐级求解",
     )
     parser.add_argument(
         "--model", default=str(DEFAULT_MODEL_PATH),
@@ -89,24 +95,40 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError):
         pass
 
-    print(
-        f"开始性能探测：模型 {args.model}，最大并发 {args.max_workers}，"
-        f"每层 {args.rounds} 轮",
-        flush=True,
-    )
-    try:
-        result = run_performance_probe(
-            args.model,
-            max_workers=args.max_workers,
-            rounds=args.rounds,
-            reserve_workers=args.reserve_workers,
-            launch_timeout_s=args.launch_timeout,
-            solve_timeout_s=args.solve_timeout,
-            output_dir=args.output_dir,
-            run_dir=args.run_dir,
-            cancel_event=cancel_event,
-            progress=lambda message: print(message, flush=True),
+    if args.mode == "quick":
+        print(
+            f"开始快速性能估算：最大并发 {args.max_workers}，"
+            "只读取 CPU/内存指标",
+            flush=True,
         )
+    else:
+        print(
+            f"开始深度性能探测：模型 {args.model}，最大并发 {args.max_workers}，"
+            f"每层 {args.rounds} 轮",
+            flush=True,
+        )
+    try:
+        if args.mode == "quick":
+            result = run_quick_probe(
+                args.model,
+                max_workers=args.max_workers,
+                reserve_workers=args.reserve_workers,
+                output_dir=args.output_dir,
+                progress=lambda message: print(message, flush=True),
+            )
+        else:
+            result = run_performance_probe(
+                args.model,
+                max_workers=args.max_workers,
+                rounds=args.rounds,
+                reserve_workers=args.reserve_workers,
+                launch_timeout_s=args.launch_timeout,
+                solve_timeout_s=args.solve_timeout,
+                output_dir=args.output_dir,
+                run_dir=args.run_dir,
+                cancel_event=cancel_event,
+                progress=lambda message: print(message, flush=True),
+            )
     except KeyboardInterrupt:
         cancel_event.set()
         print("已中断性能探测", file=sys.stderr, flush=True)
@@ -115,15 +137,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"性能探测失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return 1
 
-    print(
-        f"status={result['status']} max_stable_n={result['max_stable_n']} "
-        f"recommended_workers={result['recommended_workers']}",
-        flush=True,
-    )
+    if result.get("mode") == "quick":
+        print(
+            f"status={result['status']} mode=quick "
+            f"recommended_workers={result['recommended_workers']}",
+            flush=True,
+        )
+    else:
+        print(
+            f"status={result['status']} mode=deep "
+            f"max_stable_n={result['max_stable_n']} "
+            f"recommended_workers={result['recommended_workers']}",
+            flush=True,
+        )
     if result.get("result_path"):
         print(f"result={result['result_path']}", flush=True)
         print(f"latest={result['latest_path']}", flush=True)
-        print("M4 默认会自动执行该探测；显式传 --workers N 可跳过", flush=True)
+        print(
+            "M4 默认会自动做快速估算；显式传 --workers N 可跳过",
+            flush=True,
+        )
     if result["status"] == "failed":
         return 1
     return 0

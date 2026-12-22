@@ -18,6 +18,7 @@ from src.midas_opt.performance_probe import (
     probe_workers_for_run,
     recommended_workers_from_latest,
     run_performance_probe,
+    run_quick_probe,
 )
 
 
@@ -265,13 +266,13 @@ class TestPerformanceProbe(unittest.TestCase):
         other.write_bytes(b"other model")
         with patch.object(
             probe_module,
-            "run_performance_probe",
+            "run_quick_probe",
             return_value={"recommended_workers": 2, "latest_path": "latest.json"},
         ):
             self.assertEqual(probe_workers_for_run(self.base), 2)
         with patch.object(
             probe_module,
-            "run_performance_probe",
+            "run_quick_probe",
             return_value={
                 "recommended_workers": 0, "status": "failed",
                 "result_path": "probe.json",
@@ -300,7 +301,7 @@ class TestPerformanceProbe(unittest.TestCase):
             }
 
         with patch.object(
-            probe_module, "run_performance_probe", side_effect=fake_run
+            probe_module, "run_quick_probe", side_effect=fake_run
         ) as run:
             self.assertEqual(probe_workers_for_run(self.base), 2)
             self.assertEqual(probe_workers_for_run(self.base), 2)
@@ -321,6 +322,51 @@ class TestPerformanceProbe(unittest.TestCase):
             )
             self.assertEqual(probe_workers_for_run(self.base), 3)
             self.assertEqual(run.call_count, 1)
+
+    def test_quick_probe_uses_cpu_and_memory_metrics_without_midas(self) -> None:
+        class FakeVM:
+            total = 32 * 1024 ** 3
+            available = 13 * 1024 ** 3
+            percent = 59.4
+
+        class FakePsutil:
+            @staticmethod
+            def cpu_count(logical=True):
+                return 16 if logical else 10
+
+            @staticmethod
+            def virtual_memory():
+                return FakeVM()
+
+            @staticmethod
+            def cpu_percent(interval=None):
+                return 12.3
+
+        output_dir = self.base.parent / "quick-out"
+        progress: list[str] = []
+        with patch.object(probe_module, "_psutil", return_value=FakePsutil()), \
+                patch.object(
+                    probe_module, "detect_midas_processes",
+                    return_value=[{"pid": 123, "name": "CVLw.exe"}],
+                ), patch.object(
+                    probe_module, "run_performance_probe",
+                    side_effect=AssertionError("quick mode must not solve"),
+                ):
+            result = run_quick_probe(
+                self.base, max_workers=4, output_dir=output_dir,
+                progress=progress.append,
+            )
+
+        self.assertEqual(result["mode"], "quick")
+        self.assertEqual(result["metrics"]["cpu_physical_cores"], 10)
+        self.assertEqual(result["metrics"]["cpu_logical_cores"], 16)
+        self.assertAlmostEqual(result["metrics"]["memory_available_gb"], 13.0)
+        self.assertEqual(result["metrics"]["existing_midas_count"], 1)
+        self.assertIsNone(result["max_stable_n"])
+        self.assertEqual(result["recommended_workers"], 2)
+        self.assertEqual(result["levels"], [])
+        self.assertTrue(progress)
+        self.assertTrue((output_dir / LATEST_RESULT_NAME).is_file())
 
 
 if __name__ == "__main__":

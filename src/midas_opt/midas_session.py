@@ -10,7 +10,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import replace
@@ -251,9 +253,12 @@ class MidasSession:
         with self._lock:
             config = self._ensure_connected_locked(timeout_s)
             client = self._client_factory(config)
-            log_event(f"打开基础模型：{path}")
-            read_api_model(HttpMapiGateway(client), str(path))
-            log_event(f"基础模型已打开：{path.name}")
+            clean_dir = Path(tempfile.mkdtemp(prefix="midas_prepare_"))
+            clean_path = clean_dir / path.name
+            shutil.copy2(path, clean_path)
+            log_event(f"打开基础模型干净副本：{clean_path}")
+            read_api_model(HttpMapiGateway(client), str(clean_path))
+            log_event(f"基础模型干净副本已打开：{clean_path.name}")
             return config
 
     def shutdown(self) -> None:

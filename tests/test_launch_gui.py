@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -296,6 +297,33 @@ class TestMidasSession(unittest.TestCase):
         process.wait.assert_called_once()
         self.assertIsNone(session._process)
         self.assertIsNone(session._config)
+
+    @patch("src.midas_opt.midas_session.read_api_model")
+    def test_prepare_model_opens_clean_copy_without_old_results(self, read_api_model):
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / "bridge.mcb"
+            original.write_bytes(b"model-bytes")
+            (Path(directory) / "bridge.CA6").write_bytes(b"old-result")
+            config = MapiConfig(key="old-key")
+            session = MidasSession(
+                config_loader=lambda: config,
+                client_factory=lambda item: _FakeMapiClient(item, {"old-key"}),
+            )
+            session._ensure_connected_locked = Mock(return_value=config)
+
+            returned = session.prepare_model(original)
+
+        self.assertIs(returned, config)
+        read_api_model.assert_called_once()
+        clean_path = Path(read_api_model.call_args.args[1])
+        self.assertNotEqual(clean_path.resolve(), original.resolve())
+        self.assertEqual(clean_path.name, "bridge.mcb")
+        self.assertEqual(clean_path.read_bytes(), b"model-bytes")
+        self.assertEqual(
+            sorted(path.name for path in clean_path.parent.iterdir()),
+            ["bridge.mcb"],
+        )
+        shutil.rmtree(clean_path.parent, ignore_errors=True)
 
 
 class TestMidasPrepareWorker(unittest.TestCase):
