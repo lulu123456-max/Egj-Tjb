@@ -10,10 +10,13 @@ The model is a normal construction-stage model, but the final stage table is:
     拼主拱 -> 拼导梁 -> (M2 launch stages) -> 拆导梁
 
 The two assembly stages and the dismantle stage inherit their structure,
-load and non-temporary boundary-group actions from the base model.  Their
-temporary support boundary groups, and all launch support groups, are
-rebuilt from the candidate B pier coordinates.  The launch stage count is
-whatever M2 returned; it is never hard-coded.
+load and structural-link boundary actions from the base model.  Support
+constraints in boundary groups are removed: it is a superstructure-only
+template for supports.  Boundary groups without constraints carry elastic
+or rigid links and are kept.  All support boundary groups and constraints,
+for both temporary and permanent piers, are rebuilt from B's pier
+coordinates.  The launch stage count is whatever M2 returned; it is never
+hard-coded.
 """
 from __future__ import annotations
 
@@ -689,20 +692,46 @@ def _boundary_name(item: Any) -> str:
     return str(item).strip()
 
 
-def _filter_support_actions(stage: Mapping[str, Any],
-                            temp_groups: set[str]) -> dict[str, Any]:
-    """Copy a base stage, dropping references to old temporary supports."""
+def _support_boundary_group_names(raw: MapiRawModel) -> set[str]:
+    """Boundary groups that contain constraints (external support groups).
+
+    The base model also has boundary groups without any constraint items;
+    those groups carry elastic/rigid links that connect parts of the
+    superstructure.  They are not supports and must be preserved.
+    """
+    names: set[str] = set()
+    for entry in raw.constraints.values():
+        if not isinstance(entry, Mapping):
+            continue
+        for item in entry.get("ITEMS", []):
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("GROUP_NAME", "")).strip()
+            if name:
+                names.add(name)
+    return names
+
+
+def _strip_boundary_actions(
+    stage: Mapping[str, Any],
+    support_groups: set[str],
+) -> dict[str, Any]:
+    """Copy a base stage without actions for external support groups.
+
+    Actions of structural link groups are preserved; the base model is a
+    superstructure template and those links are part of its stiffness.
+    """
     result = deepcopy(dict(stage))
     for key in ("ACT_BNGR", "DACT_BNGR"):
         value = result.get(key)
         if not isinstance(value, list):
             continue
-        filtered = [
+        kept = [
             item for item in value
-            if _boundary_name(item) not in temp_groups
+            if _boundary_name(item) not in support_groups
         ]
-        if filtered:
-            result[key] = filtered
+        if kept:
+            result[key] = kept
         else:
             result.pop(key, None)
     return result
@@ -745,7 +774,7 @@ def _build_stage_assignments(
     guide_name: str,
     dismantle_name: str,
     states: Sequence[StageSupportState],
-    temp_groups: set[str],
+    support_groups: set[str],
 ) -> dict[str, dict[str, Any]]:
     stages = raw.stage_records()
     # A launch stage is only a source of non-action metadata (durations, save
@@ -771,7 +800,7 @@ def _build_stage_assignments(
     previous_group = ""
     for no, (kind, source, name, target_group) in enumerate(specs, start=1):
         if kind == "base" and source is not None:
-            stage = _filter_support_actions(source, temp_groups)
+            stage = _strip_boundary_actions(source, support_groups)
             stage.pop("ID", None)
             stage["NAME"] = name
             stage["NO"] = no
@@ -789,27 +818,13 @@ def _build_stage_assignments(
 
 
 def _build_constraint_assignments(
-    raw: MapiRawModel,
     *,
     states: Sequence[StageSupportState],
-    temp_groups: set[str],
 ) -> dict[str, dict[str, Any]]:
-    table = _constraints_by_node(raw)
-    for node_key, entry in list(table.items()):
-        items = [
-            item for item in entry.get("ITEMS", [])
-            if str(item.get("GROUP_NAME", "")).strip() not in temp_groups
-        ]
-        table[node_key] = {"ITEMS": items}
-
+    # The base model's constraints are intentionally discarded.  Supports
+    # (temporary and permanent) are rebuilt solely from B's pier coordinates.
+    table: dict[str, dict[str, Any]] = {}
     max_item_id = 0
-    for entry in table.values():
-        for item in entry.get("ITEMS", []):
-            try:
-                max_item_id = max(max_item_id, int(item.get("ID", 0) or 0))
-            except (TypeError, ValueError):
-                continue
-
     for state in states:
         for support_id in state.active_supports:
             node_id = state.contact_nodes.get(support_id)
@@ -855,7 +870,16 @@ def plan_launch_mapi_rebuild(
     guide_stage = _find_stage(base_stages, (guide_name,), "拼导梁")
     dismantle_stage = _find_stage(base_stages, DISMANTLE_STAGE_ALIASES, "拆除导梁")
 
-    temp_groups = temporary_support_groups(raw, profile)
+    # The base model is a superstructure-only template.  Boundary groups that
+    # hold constraints are external supports and are removed; boundary groups
+    # without constraints carry structural elastic/rigid links and are kept.
+    # Keep all old names to avoid reusing boundary-group names while rebuilding.
+    base_boundary_groups = {
+        str(item.get("NAME", "")).strip()
+        for item in raw.boundary_groups.values()
+        if str(item.get("NAME", "")).strip()
+    }
+    base_support_groups = _support_boundary_group_names(raw)
     guide_state = _structure_guide_active(base_stages, profile.guide_group)
     planning = plan_launch_stages(
         geometry,
@@ -885,7 +909,7 @@ def plan_launch_mapi_rebuild(
     ]
 
     _group_by_stage, new_boundary_groups, _max_group_id = _assign_support_groups(
-        states, raw, profile, temp_groups
+        states, raw, profile, base_boundary_groups
     )
     contacts = _resolve_contacts(geometry, planning, profile, states)
     (
@@ -915,17 +939,17 @@ def plan_launch_mapi_rebuild(
         guide_name=guide_name,
         dismantle_name=dismantle_name,
         states=states,
-        temp_groups=temp_groups,
+        support_groups=base_support_groups,
     )
     constraint_assignments = _build_constraint_assignments(
-        raw, states=states, temp_groups=temp_groups
+        states=states
     )
 
-    temp_ids = tuple(
+    base_boundary_ids = tuple(
         sorted(
             int(group_id)
             for group_id, item in raw.boundary_groups.items()
-            if str(item.get("NAME", "")).strip() in temp_groups
+            if str(item.get("NAME", "")).strip() in base_support_groups
         )
     )
     support_group_by_stage = {state.name: state.group_name for state in states}
@@ -943,7 +967,7 @@ def plan_launch_mapi_rebuild(
         node_assignments={str(key): value for key, value in node_updates.items()},
         element_assignments={str(key): value for key, value in element_updates.items()},
         group_assignments={str(key): value for key, value in group_updates.items()},
-        boundary_group_deletes=temp_ids,
+        boundary_group_deletes=base_boundary_ids,
         boundary_group_assignments={
             str(key): value for key, value in new_boundary_groups.items()
         },
@@ -953,7 +977,7 @@ def plan_launch_mapi_rebuild(
         new_node_ids=tuple(new_node_ids),
         new_element_ids=tuple(new_element_ids),
         split_elements=tuple(sorted(split_ranges)),
-        removed_support_groups=tuple(sorted(temp_groups)),
+        removed_support_groups=tuple(sorted(base_support_groups)),
     )
 
 
@@ -1019,7 +1043,7 @@ def verify_mapi_rebuild(gateway: MapiGateway, plan: MapiRebuildPlan) -> None:
     leftovers = set(plan.removed_support_groups) & group_names
     if leftovers:
         raise LaunchModelError(
-            "MAPI 写回后仍残留旧临时支墩边界组：" + "、".join(sorted(leftovers)),
+            "MAPI 写回后仍残留基础模型边界组：" + "、".join(sorted(leftovers)),
             code="MODEL_REBUILD_FAILED",
         )
 
@@ -1039,7 +1063,7 @@ def verify_mapi_rebuild(gateway: MapiGateway, plan: MapiRebuildPlan) -> None:
                     constraint_groups.add(name)
     if old_in_constraints := (set(plan.removed_support_groups) & constraint_groups):
         raise LaunchModelError(
-            "MAPI 写回后仍残留旧临时支墩约束：" + "、".join(sorted(old_in_constraints)),
+            "MAPI 写回后仍残留基础模型约束：" + "、".join(sorted(old_in_constraints)),
             code="MODEL_REBUILD_FAILED",
         )
 

@@ -120,6 +120,27 @@ class TestLaunchStagePlan(unittest.TestCase):
         # supports.  At d=120.15 the nearest active pier is P17/P18 at x=180.
         self.assertEqual(self.plan.stages[12].fixed_support, 16)
 
+    def test_permanent_piers_are_included_from_b_coordinates(self):
+        """永久墩不是基础模型旧支座，和临时墩一起由 B 坐标生成支承。"""
+        piers = tuple(
+            Pier(
+                x=pier.x,
+                y=pier.y,
+                pier_type="permanent" if index % 3 == 0 else "temporary",
+            )
+            for index, pier in enumerate(demo_piers())
+        )
+        plan = plan_launch_stages(
+            self.model, piers, self.profile, self.launch_direction
+        )
+        self.assertEqual(len(plan.supports), len(piers))
+        self.assertEqual(
+            [support.x_b for support in plan.supports],
+            [support.x_b for support in self.plan.supports],
+        )
+        self.assertEqual(plan.stages, self.plan.stages)
+        self.assertEqual(plan.events, self.plan.events)
+
     def test_support_y_switches_from_guide_to_tie(self):
         support = self.plan.supports[16]
         self.assertEqual(support.kind, "tie")

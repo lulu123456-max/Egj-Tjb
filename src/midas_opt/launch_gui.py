@@ -14,13 +14,12 @@ from .exchange import (
 )
 from .launch_eval import (
     LaunchEvalError,
-    LaunchEvaluator,
     RequestRunResult,
-    run_analysis_request,
 )
-from .launch_geometry import ModelLaunchProfile
-from .mapi_client import MapiClient
-from .mapi_model import HttpMapiGateway
+from .launch_parallel import (
+    DEFAULT_WORKERS,
+    run_request_with_dedicated_workers,
+)
 from .midas_session import get_midas_session, log_event
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -55,18 +54,20 @@ def execute_m4_task(
     model_path: str | Path,
     exchange_dir: str | Path | None = None,
     *,
-    mapi_session=None,
     run_dir: str | Path | None = None,
     save_models: bool = True,
     analysis_timeout_s: float = 3600.0,
     table_timeout_s: float = 600.0,
+    workers: int = DEFAULT_WORKERS,
+    start_attempts: int = 2,
+    case_attempts: int = 2,
     progress: Callable[[str], None] | None = None,
 ) -> RequestRunResult:
     """对一个交换目录中的任务执行 M4。
 
-    先校验请求/模型和基础模型可读，再调用评估器预检；预检失败不会写出
-    最终失败响应，方便用户修正连接后重试同一任务。预检通过后执行标准
-    ``run_analysis_request``，进度边车和最终响应格式保持不变。
+    批处理会启动 ``workers`` 个独立的专用 MIDAS 实例，结束后只关闭本批
+    启动的实例。所有实例预检失败时不会写出最终失败响应，方便修正连接后
+    重试同一任务；单实例启动失败则由剩余实例继续完成整批。
     """
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -90,24 +91,6 @@ def execute_m4_task(
         )
 
     base_model = resolve_model_path(model_path)
-    profile = ModelLaunchProfile.load(base_model)
-    session = mapi_session or get_midas_session()
-    try:
-        config = session.ensure_connected()
-    except Exception as exc:
-        log_event(f"M4 启动前准备 MIDAS 失败：{exc}")
-        raise
-    client = MapiClient(config)
-    evaluator = LaunchEvaluator(
-        HttpMapiGateway(client),
-        base_model,
-        profile=profile,
-        run_dir=_absolute_path(run_dir) if run_dir else DEFAULT_RUN_DIR,
-        save_models=save_models,
-        analysis_timeout_s=analysis_timeout_s,
-        table_timeout_s=table_timeout_s,
-    )
-    evaluator.preflight()
 
     def on_progress(index: int, total: int, result) -> None:
         if progress is None:
@@ -116,11 +99,23 @@ def execute_m4_task(
         state = "ok" if result.ok else (result.error_code or result.status.value)
         progress(f"[{index}/{total}] {case.case_id}: {state} ({result.elapsed_s:.1f}s)")
 
-    return run_analysis_request(
+    def on_log(message: str) -> None:
+        if progress is not None:
+            progress(message)
+
+    return run_request_with_dedicated_workers(
         request,
-        evaluator,
+        base_model,
+        workers=workers,
         exchange_dir=exchange,
+        run_dir=_absolute_path(run_dir) if run_dir else DEFAULT_RUN_DIR,
+        save_models=save_models,
+        analysis_timeout_s=analysis_timeout_s,
+        table_timeout_s=table_timeout_s,
+        start_attempts=start_attempts,
+        case_attempts=case_attempts,
         on_progress=on_progress,
+        log=on_log,
     )
 
 
@@ -138,6 +133,7 @@ class M4RunWorker(QThread):
         exchange_dir: str | Path,
         *,
         run_dir: str | Path | None = None,
+        workers: int = DEFAULT_WORKERS,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -145,6 +141,7 @@ class M4RunWorker(QThread):
         self.model_path = str(model_path)
         self.exchange_dir = str(exchange_dir)
         self.run_dir = str(run_dir) if run_dir is not None else None
+        self.workers = int(workers)
 
     def run(self) -> None:  # noqa: D401 - QThread API
         self.log.emit(
@@ -156,6 +153,7 @@ class M4RunWorker(QThread):
                 self.model_path,
                 self.exchange_dir,
                 run_dir=self.run_dir,
+                workers=self.workers,
                 progress=self.log.emit,
             )
         except Exception as exc:  # noqa: BLE001 - 任务级错误统一转给界面
@@ -218,6 +216,7 @@ class M4AutoRunner(QObject):
         task_id: str,
         exchange_dir: str | Path,
         model_path: str | Path,
+        workers: int = DEFAULT_WORKERS,
     ) -> bool:
         if self.busy:
             self.failed.emit("上一批 M4 计算尚未结束，请等待完成后再生成。")
@@ -229,7 +228,8 @@ class M4AutoRunner(QObject):
             return False
 
         worker = M4RunWorker(
-            task_id, model, exchange_dir, run_dir=DEFAULT_RUN_DIR, parent=self,
+            task_id, model, exchange_dir, run_dir=DEFAULT_RUN_DIR,
+            workers=workers, parent=self,
         )
         self._worker = worker
         worker.completed.connect(self.completed.emit)
