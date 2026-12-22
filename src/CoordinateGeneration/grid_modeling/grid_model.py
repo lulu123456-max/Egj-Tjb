@@ -241,7 +241,8 @@ class GridModel:
         self.affine = None
         self.push_direction_deg = 0.0
         # 永久墩（既有永久支承）坐标列表，元素为 (x, y) 工程坐标。
-        # 由 UI 标记录入（决策 D12），随栅格约束文件保存，作为双层编码固定点输入。
+        # 由 UI 标记录入（决策 D12），随栅格约束文件保存；按双排 (x, ±y_amp)
+        # 成对录入。永久墩采用外部注入，不进入 GA 编码、不计入适应度（决策 D15）。
         self.permanent_piers: list[tuple[float, float]] = []
 
     # ---------------- 永久墩 ----------------
@@ -259,6 +260,21 @@ class GridModel:
         self.permanent_piers.append((x, y))
         return True
 
+    def add_permanent_pier_pair(self, x, y_amp):
+        """按同一 X 成对新增双排永久墩 (x, +y_amp)、(x, -y_amp)。
+
+        返回实际新增的墩数（0 表示该 X 列已存在，或坐标非有限数）。
+        """
+        x = float(x)
+        y_amp = abs(float(y_amp))
+        if not (math.isfinite(x) and math.isfinite(y_amp)):
+            raise ValueError("永久墩坐标必须是有限数字")
+        added = 0
+        for y in (y_amp, -y_amp):
+            if self.add_permanent_pier(x, y):
+                added += 1
+        return added
+
     def remove_permanent_pier(self, x, y):
         """删除最接近 (x, y) 的永久墩（mm 精度命中），返回是否删除成功。"""
         rx, ry = round(float(x), 3), round(float(y), 3)
@@ -267,6 +283,21 @@ class GridModel:
                 self.permanent_piers.pop(index)
                 return True
         return False
+
+    def remove_permanent_pier_column(self, x, tol=1e-3):
+        """删除与给定 X 相同的整列永久墩（双排成对删除），返回删除个数。"""
+        x = float(x)
+        if not math.isfinite(x):
+            return 0
+        keep = []
+        removed = 0
+        for px, py in self.permanent_piers:
+            if abs(px - x) <= max(float(tol), 1e-9):
+                removed += 1
+            else:
+                keep.append((px, py))
+        self.permanent_piers = keep
+        return removed
 
     def clear_permanent_piers(self):
         self.permanent_piers = []

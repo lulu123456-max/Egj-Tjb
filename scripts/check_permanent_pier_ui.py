@@ -28,7 +28,7 @@ configure_qt_environment()
 
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 from src.CoordinateGeneration.grid_modeling.grid_widget import (  # noqa: E402
-    GridTab, MODE_PERMANENT, PERMANENT_COLOR, CANDIDATE_COLOR,
+    GridTab, MODE_NONE, MODE_PERMANENT, PERMANENT_COLOR, CANDIDATE_COLOR,
 )
 
 _checks = []
@@ -163,6 +163,22 @@ def test_gui_smoke(app):
 
     tab.clear_permanent_piers()
     check(len(tab.permanent_items) == 0, "清除后差异化图元数=0")
+
+    # 双排成对点选、自由坐标（不吸附格栅）与「完成点选」按钮
+    tab.set_mode(MODE_PERMANENT)
+    check(tab.b_finish_permanent.isEnabled(),
+          "永久墩标记模式下「完成点选」按钮可用")
+    tab._add_permanent_pair_at(55.37)
+    check(len(tab.grid.permanent_piers) == 2
+          and len(tab.permanent_items) == 2
+          and all(abs(y) == 15.8 for _, y in tab.grid.permanent_piers),
+          "按 X 成对生成 ±Y 双排永久墩")
+    check(abs(tab.grid.permanent_piers[0][0] - 55.37) < 1e-9,
+          "永久墩 X 为自由坐标，不吸附格栅（10m 栅格下保留 55.37）")
+    tab.finish_permanent_picking()
+    check(tab.mode == MODE_NONE and not tab.b_finish_permanent.isEnabled(),
+          "「完成点选」退出标记模式并恢复按钮禁用")
+    tab.clear_permanent_piers()
 
     # 颜色区分：永久墩色 != 候选点色
     check(PERMANENT_COLOR != CANDIDATE_COLOR,
