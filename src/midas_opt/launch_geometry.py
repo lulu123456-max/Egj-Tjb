@@ -60,7 +60,6 @@ class ModelLaunchProfile:
     transverse_sign: float = 1.0
     tail_origin: tuple[float, float] | None = None
     support_tolerance_m: float = 0.05
-    snap_support_y: bool = True
     station_tolerance_m: float = 0.05
     tail_capture_tolerance_m: float = 0.5
 
@@ -244,17 +243,6 @@ class SupportBeamIndex:
             return None
         return min(candidates, key=lambda line: (abs(t - line.t), line.kind, line.t))
 
-    def nearest_tie(self, t: float) -> SupportLine | None:
-        """Nearest same-side tie-beam support line for an off-line B y."""
-        lines = self.lines.get("tie", [])
-        if not lines:
-            return None
-        same_side = [
-            line for line in lines
-            if (line.t >= 0.0) == (t >= 0.0)
-        ]
-        return min(same_side or lines, key=lambda line: (abs(t - line.t), line.t))
-
 
 def _nearest_same_side_t(lines: Sequence[SupportLine], target_t: float) -> float | None:
     """Return the nearest support-line y on the same transverse side."""
@@ -397,10 +385,6 @@ def locate_supports(piers: Sequence[Pier], model: MctDocument,
         s = float(pier.x)
         t_ground = float(pier.y)
         line = support_index.classify(t_ground, tolerance)
-        if line is None and profile.snap_support_y:
-            # B 的永久/临时墩 y 可能画在系梁支承线之外。按用户约定，
-            # 统一固定到同侧最近的系梁支承线，再沿用原有的导梁 y 映射。
-            line = support_index.nearest_tie(t_ground)
         if line is None:
             raise LaunchModelError(
                 f"第 {index + 1} 根支墩 (x={pier.x:.3f}, y={pier.y:.3f}) "

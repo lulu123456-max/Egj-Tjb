@@ -6,7 +6,6 @@ import json
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,8 +107,7 @@ class TestLaunchGeometry(unittest.TestCase):
     def test_inner_guide_lines_are_ignored(self):
         with self.assertRaises(LaunchModelError) as ctx:
             locate_supports(
-                (Pier(x=200.0, y=9.48),), self.model,
-                replace(self.profile, snap_support_y=False),
+                (Pier(x=200.0, y=9.48),), self.model, self.profile,
                 self.frame, self.index,
             )
         self.assertEqual(ctx.exception.code, "INVALID_COORDINATE")
@@ -117,27 +115,9 @@ class TestLaunchGeometry(unittest.TestCase):
     def test_invalid_transverse_coordinate(self):
         with self.assertRaises(LaunchModelError) as ctx:
             locate_supports(
-                (Pier(x=20.0, y=0.0),), self.model,
-                replace(self.profile, snap_support_y=False),
-                self.frame, self.index,
+                (Pier(x=20.0, y=0.0),), self.model, self.profile, self.frame, self.index
             )
         self.assertEqual(ctx.exception.code, "INVALID_COORDINATE")
-
-    def test_off_line_y_snaps_to_nearest_tie_support_line(self):
-        supports = locate_supports(
-            (
-                Pier(x=20.0, y=17.176, pier_type="permanent"),
-                Pier(x=60.0, y=-16.277, pier_type="permanent"),
-                Pier(x=100.0, y=0.0),
-            ),
-            self.model, self.profile, self.frame, self.index,
-        )
-        self.assertEqual([support.kind for support in supports], ["tie"] * 3)
-        for support, expected in zip(supports, (15.8, -15.8, 15.8)):
-            self.assertAlmostEqual(support.t, expected)
-        self.assertAlmostEqual(supports[0].y_snap, 1.376)
-        self.assertAlmostEqual(supports[0].tie_t, 15.8)
-        self.assertAlmostEqual(supports[0].guide_t, 14.764)
 
     def test_profile_overrides(self):
         with tempfile.TemporaryDirectory() as tmp:
