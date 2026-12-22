@@ -31,7 +31,12 @@
 --------------------------
 1. 所有墩位不得落在禁布栅格 / 越出场地；
 2. y 坐标恰好为一对相反数 ``-a``、``+a``；
-3. x 坐标等间距（相邻差相等，容差内）；列数在 ``[n_min, n_max]`` 可行集内。
+3. x 坐标满足等间距结构：无永久墩时全局等间距（相邻差相等，容差内）；
+   有永久墩时以永久墩 x 列为锚点分段等间距，段间在永久墩处允许跳空；
+   列数在 ``[n_min, n_max]`` 可行集内（不足时自动降列）；
+4. 任意临时墩与任一永久墩的欧氏距离不小于 ``min_spacing``（FP-B-05-02；
+   永久墩不在个体编码内，由外部注入，见 :func:`check_layout` /
+   :func:`permanent_pier_violations`）。
 
 外部评价驱动方式
 ----------------
@@ -42,6 +47,15 @@
 import math
 import random
 
+from ..grid_modeling.grid_model import (
+    anchor_allocations,
+    anchor_bounds,
+    anchor_candidate_xs,
+    anchor_x_columns,
+    available_x_intervals,
+    drop_conflicting_end_columns,
+    permanent_forbidden_x_bands,
+)
 from .config import default_fitness_config
 from .fitness import calculate_fitness
 
@@ -63,7 +77,8 @@ class Individual:
 
     ``genes`` 是纯坐标 ``[(x, y), ...]``；内部以 ``(xs, a)`` 参数化保存，
     其中 ``len(xs)`` 即 x 列数（墩个数的编码），保证任何时刻都满足
-    「x 等间距、y=±a」的结构约束。
+    「y=±a」及等间距结构约束：无永久墩时 x 全局等间距，有永久墩时
+    以永久墩 x 列为锚点分段等间距（段间可在永久墩处跳空）。
     """
 
     __slots__ = ("_xs", "_a", "fitness", "feasible", "indicators",
@@ -82,7 +97,10 @@ class Individual:
     # ---------- 核心属性 ----------
     @property
     def xs(self):
-        """等间距的 x 序列（元组）；长度即 x 列数（个数基因）。"""
+        """临时墩 x 序列（元组）；长度即 x 列数（个数基因）。
+
+        无永久墩时全局等间距；有永久墩时按永久墩锚点分段等间距。
+        """
         return self._xs
 
     @property
@@ -238,11 +256,54 @@ def crowding_distance(points):
     return dist
 
 
-def check_layout(genes, grid, min_spacing=None, tol=1e-4):
-    """检查一套坐标是否满足三项硬约束。
+def _normalize_permanent_piers(permanent_piers):
+    """把永久墩输入统一成 ``[(x, y), ...]``。
+
+    支持 ``(x, y)`` 元组 / 列表，或 ``{"x": .., "y": ..}`` 字典
+    （``GridModel.permanent_piers_dict`` 的输出）。
+    """
+    result = []
+    for item in permanent_piers or []:
+        if isinstance(item, dict):
+            result.append((float(item["x"]), float(item["y"])))
+        else:
+            result.append((float(item[0]), float(item[1])))
+    return result
+
+
+def permanent_pier_violations(grid, permanent_piers, tol=1e-4):
+    """校验永久墩自身合法性（不越界、不落禁布栅格）。
+
+    永久墩为全种群共享固定点，判定不因个体而异，用于“整批不可行”提示。
+    返回违规描述列表；空列表表示全部合法。
+    """
+    violations = []
+    x_lo, x_hi = grid.x0, grid.x0 + grid.width
+    y_lo, y_hi = grid.y0, grid.y0 + grid.height
+    for index, (x, y) in enumerate(
+            _normalize_permanent_piers(permanent_piers), start=1):
+        if not (x_lo - tol <= x <= x_hi + tol
+                and y_lo - tol <= y <= y_hi + tol):
+            violations.append(
+                "永久墩 F{:02d} ({:.3f}, {:.3f}) 越出场地范围 "
+                "[{:.1f}, {:.1f}] × [{:.1f}, {:.1f}]".format(
+                    index, x, y, x_lo, x_hi, y_lo, y_hi))
+        elif grid.is_world_forbidden(x, y):
+            violations.append(
+                "永久墩 F{:02d} ({:.3f}, {:.3f}) 落在禁布栅格".format(
+                    index, x, y))
+    return violations
+
+
+def check_layout(genes, grid, min_spacing=None, tol=1e-4,
+                 permanent_piers=None):
+    """检查一套坐标是否满足硬约束。
 
     返回字典：``valid``、``y_symmetric``、``x_uniform``、``no_forbidden``、
-    ``violations``（违反原因列表）。可独立调用用于验证。
+    ``no_permanent_conflict``、``violations``（违反原因列表）。可独立调用用于验证。
+
+    ``permanent_piers`` 非空且给出 ``min_spacing`` 时，额外校验任意临时墩与
+    任一永久墩的欧氏距离不小于 ``min_spacing``（距离恰等于阈值判可行）。
     """
     genes = [(float(x), float(y)) for x, y in genes]
     violations = []
@@ -257,11 +318,32 @@ def check_layout(genes, grid, min_spacing=None, tol=1e-4):
     if not y_symmetric:
         violations.append("y 不为一对相反数 / 不止两排：{}".format(ys))
 
-    # --- x 等间距：每个 x 应恰好对应两排，且相邻差相等 ---
+    # --- x 等间距：每个 x 应恰好对应两排 ---
+    # 有永久墩时以永久墩 x 列为锚点分段校验（段内等间距，段间允许跳空）；
+    # 无永久墩时保持全局等间距校验。
+    permanents = _normalize_permanent_piers(permanent_piers)
+    perm_x_cols = anchor_x_columns(permanents) if permanents else []
     xs = sorted({round(x, 6) for x, _ in genes})
     if len(genes) != 2 * len(xs):
         violations.append("x 与 y 未构成笛卡尔积（每列应恰好两墩）")
-    if len(xs) >= 2:
+    if perm_x_cols:
+        edges = [-math.inf] + sorted(set(perm_x_cols)) + [math.inf]
+        groups = []
+        for lo, hi in zip(edges, edges[1:]):
+            g = [x for x in xs if lo < x < hi]
+            if g:
+                groups.append(g)
+        seg_steps = [b - a for g in groups for a, b in zip(g, g[1:])]
+        x_uniform = all(
+            (max(b - a for a, b in zip(g, g[1:]))
+             - min(b - a for a, b in zip(g, g[1:]))) <= tol
+            for g in groups if len(g) >= 2)
+        if not x_uniform:
+            violations.append("x 在永久墩分段内间距不等")
+        if seg_steps and min_spacing is not None and min(seg_steps) + tol < min_spacing:
+            violations.append("x 间距 {:.3f} 小于最小间距 {:.3f}".format(
+                min(seg_steps), min_spacing))
+    elif len(xs) >= 2:
         steps = [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]
         x_uniform = (max(steps) - min(steps)) <= tol
         if not x_uniform:
@@ -283,11 +365,31 @@ def check_layout(genes, grid, min_spacing=None, tol=1e-4):
             len(forbidden),
             tuple(round(v, 3) for v in forbidden[0])))
 
+    # --- 临时墩避让永久墩：欧氏距离 >= min_spacing（恰好等于阈值判可行）---
+    no_permanent_conflict = True
+    if permanents and min_spacing is not None:
+        conflict = []
+        for x, y in genes:
+            for px, py in permanents:
+                dist = math.hypot(x - px, y - py)
+                if dist + tol < min_spacing:
+                    conflict.append((x, y, px, py, dist))
+                    break
+        if conflict:
+            no_permanent_conflict = False
+            worst = min(conflict, key=lambda c: c[4])
+            violations.append(
+                "{} 个临时墩与永久墩距离小于最小间距 {:.3f}，例如临时墩 "
+                "({:.3f}, {:.3f}) 距永久墩 ({:.3f}, {:.3f}) 仅 {:.3f} m".format(
+                    len(conflict), min_spacing,
+                    worst[0], worst[1], worst[2], worst[3], worst[4]))
+
     return {
         "valid": not violations,
         "y_symmetric": y_symmetric,
         "x_uniform": x_uniform,
         "no_forbidden": no_forbidden,
+        "no_permanent_conflict": no_permanent_conflict,
         "violations": violations,
     }
 
@@ -307,7 +409,8 @@ class GeneticSolver:
       不传时保留旧行为：在场地允许范围内随机采样并变异 a。
     """
 
-    def __init__(self, grid, ga=None, fitness_config=None):
+    def __init__(self, grid, ga=None, fitness_config=None,
+                 permanent_piers=None):
         self.grid = grid
         self.ga = dict(ga or {})
         self.cfg = fitness_config or default_fitness_config()
@@ -354,13 +457,63 @@ class GeneticSolver:
                     "[{:.2f}, {:.2f}] m，请调整输入值或框选区域".format(
                         self.y_amp, self.a_min, self.a_max))
 
-        # 可行的列数（保证 (n-1)*min_spacing 放得下）
-        self._feasible_n = [
-            n for n in range(self.n_min, self.n_max + 1)
-            if (n - 1) * self.min_spacing <= (self.x_hi - self.x_lo) + EPS
-        ]
-        if not self._feasible_n:
-            raise ValueError("研究区域沿 x 方向过短，容不下最小间距要求的支墩列数")
+        # 永久墩（外部注入固定点，不参与个体编码）：默认取 grid.permanent_piers。
+        # FP-B-05-02：临时墩须与任一永久墩保持不小于 min_spacing 的欧氏距离。
+        if permanent_piers is None:
+            permanent_piers = getattr(grid, "permanent_piers", [])
+        self.permanent_piers = _normalize_permanent_piers(permanent_piers)
+        self.permanent_violations = permanent_pier_violations(
+            grid, self.permanent_piers)
+        self.permanent_piers_valid = not self.permanent_violations
+
+        # 永久墩 x 列作为固定锚点：每段按整数等分向两侧延拓临时墩。
+        self.permanent_x_cols = (anchor_x_columns(self.permanent_piers)
+                                 if self.permanent_piers_valid else [])
+        self.anchor_xs = (anchor_bounds(self.x_lo, self.x_hi,
+                                        self.permanent_x_cols)
+                          if self.permanent_x_cols else None)
+        self.anchor_allocations = []
+        self.best_allocation = None
+
+        # 永久墩避让后的可用 x 区间（无永久墩时的主采样域）
+        self.available_x = self._available_x_intervals(
+            self.y_amp if self.fixed_yamp else (self.a_min + self.a_max) / 2.0)
+        self._main_segment = (max(self.available_x, key=lambda s: s[1] - s[0])
+                              if self.available_x else None)
+
+        if self.anchor_xs is not None:
+            # 在 [n_min, n_max] 内自动寻优目标间距，使各段间距极差最小
+            self.anchor_allocations, adjusted = anchor_allocations(
+                self.anchor_xs, self.min_spacing, self.n_min, self.n_max,
+                max_candidates=200)
+            if not self.anchor_allocations:
+                raise ValueError(
+                    "有效区域不足：扣除永久墩避让范围（最小间距 {:.2f} m）后，"
+                    "无法容纳任何临时墩列".format(self.min_spacing))
+            self.best_allocation = self.anchor_allocations[0]
+            self._feasible_n = sorted({c["total"] for c in self.anchor_allocations})
+            self.effective_n_min = min(self._feasible_n)
+            self.effective_n_max = max(self._feasible_n)
+            self.n_min_adjusted = bool(adjusted or self.effective_n_min < self.n_min)
+        else:
+            # 可行列数按主可用段决定；有效区域不足时自动降列（允许低于 n_min）
+            self._feasible_n = self._feasible_n_for(self._main_segment)
+            if not self._feasible_n:
+                raise ValueError(
+                    "有效区域不足：扣除永久墩避让范围（最小间距 {:.2f} m）后，"
+                    "无法容纳任何临时墩列".format(self.min_spacing))
+            self.effective_n_min = min(self._feasible_n)
+            self.effective_n_max = max(self._feasible_n)
+            self.n_min_adjusted = self.effective_n_min < self.n_min
+
+        self.column_hint = ""
+        if self.n_min_adjusted:
+            self.column_hint = (
+                "有效区域不足：因永久墩避让与最小间距 {:.2f} m 限制，"
+                "最少列数由 {} 自动降为 {}（最多 {} 列）".format(
+                    self.min_spacing, self.n_min,
+                    self.effective_n_min, self.effective_n_max))
+        self.repair_failures = 0
 
         self.pop = []
         self.gen = 0
@@ -373,69 +526,168 @@ class GeneticSolver:
         self.init_population()
 
     # ---------------- 初始化 ----------------
-    def _sample_xs(self, n=None):
-        """按等间距采样 n 个 x（起点、间距均在合法域内）。"""
-        n = n or self.rng.choice(self._feasible_n)
-        span = self.x_hi - self.x_lo
-        max_step = span / (n - 1) if n > 1 else span
-        step = self.rng.uniform(self.min_spacing, max_step)
+    def _available_x_intervals(self, a):
+        """按当前幅值 a 计算可用 x 区间（剔除永久墩避让投影）。"""
+        bands = permanent_forbidden_x_bands(
+            (-float(a), float(a)), self.min_spacing, self.permanent_piers)
+        return available_x_intervals(self.x_lo, self.x_hi, bands)
+
+    def _main_x_segment(self, a):
+        """取最宽的可用连续区间作为主采样段。"""
+        avail = self._available_x_intervals(a)
+        return max(avail, key=lambda s: s[1] - s[0]) if avail else None
+
+    def _feasible_n_for(self, segment):
+        """按可用段宽度给出可行列数；仅当区域不足容下 n_min 时才自动降列。"""
+        if not segment:
+            return []
+        lo, hi = segment
+        n_cap = max(1, int(math.floor((hi - lo) / self.min_spacing + 1e-9)) + 1)
+        start = self.n_min if n_cap >= self.n_min else 1
+        return list(range(start, min(self.n_max, n_cap) + 1))
+
+    def _allocations_for_n(self, n=None):
+        """按目标列数筛选锚点分配候选（无精确匹配时取最接近者）。"""
+        if n is None:
+            return list(self.anchor_allocations)
+        n = int(n)
+        exact = [c for c in self.anchor_allocations if c["total"] == n]
+        if exact:
+            return exact
+        return sorted(self.anchor_allocations,
+                      key=lambda c: abs(c["total"] - n))[:1]
+
+    def _sample_xs(self, n=None, a=None, segment=None):
+        """采样临时墩 x 序列。
+
+        有永久墩时按锚点分段等分分配（自动寻优目标间距，使各段间距接近）；
+        无永久墩时沿用单段等间距随机采样。
+        """
+        if self.anchor_xs is not None:
+            cand = self.rng.choice(self._allocations_for_n(n))
+            return anchor_candidate_xs(self.anchor_xs, cand["counts"])
+        if segment is None:
+            a = self.y_amp if self.fixed_yamp else a
+            if a is None:
+                a = self.rng.uniform(self.a_min, self.a_max)
+            segment = self._main_x_segment(a) or self._main_segment
+        if segment is None:
+            raise ValueError("有效区域不足：没有可用于布置临时墩的 x 区间")
+        lo, hi = segment
+        n_cap = max(1, int(math.floor((hi - lo) / self.min_spacing + 1e-9)) + 1)
+        n = min(n or self.rng.choice(self._feasible_n), n_cap, self.n_max)
+        n = max(1, n)
         if n == 1:
-            return [self.rng.uniform(self.x_lo, self.x_hi)]
-        x_start = self.rng.uniform(self.x_lo, self.x_hi - (n - 1) * step)
+            return [self.rng.uniform(lo, hi)]
+        max_step = (hi - lo) / (n - 1)
+        step = min(max(self.min_spacing, max_step * self.rng.uniform(0.35, 1.0)),
+                   max_step)
+        x_start = self.rng.uniform(lo, max(lo, hi - (n - 1) * step))
         return [x_start + k * step for k in range(n)]
 
-    def _raw_individual(self):
+    def _raw_individual(self, a=None, segment=None):
         a = (self.y_amp if self.fixed_yamp
-             else self.rng.uniform(self.a_min, self.a_max))
-        return Individual(self._sample_xs(), a)
+             else (a if a is not None else self.rng.uniform(self.a_min, self.a_max)))
+        return Individual(self._sample_xs(a=a, segment=segment), a)
 
     def _no_forbidden(self, genes):
         return all(not self.grid.is_world_forbidden(x, y) for x, y in genes)
 
-    def _repair(self, ind, max_try=200):
-        """把个体修复到满足全部硬约束：先钳位参数，再处理禁区冲突。"""
-        # 1) 参数钳位：保证 a、x 起点/终点、间距都在合法域内
-        a = self.y_amp if self.fixed_yamp else min(max(ind.a, self.a_min), self.a_max)
-        xs = list(ind.xs)
-        n = len(xs)
-        if n not in self._feasible_n:
-            n = self.rng.choice(self._feasible_n)
-            xs = self._sample_xs(n)
-        if n == 1:
-            xs = [min(max(xs[0], self.x_lo), self.x_hi)]
-        else:
-            step = min(max(ind.step if ind.step > 0 else self.min_spacing,
-                           self.min_spacing),
-                       (self.x_hi - self.x_lo) / (n - 1))
-            x_start = min(max(xs[0], self.x_lo),
-                          self.x_hi - (n - 1) * step)
-            xs = [x_start + k * step for k in range(n)]
-        ind._set_xs(xs)
+    def _clearance_ok(self, genes):
+        """任意临时墩与任一永久墩的欧氏距离是否均 >= min_spacing。"""
+        if not self.permanent_piers:
+            return True
+        for x, y in genes:
+            for px, py in self.permanent_piers:
+                if math.hypot(x - px, y - py) + 1e-4 < self.min_spacing:
+                    return False
+        return True
+
+    def _repair_anchor(self, ind, max_try=200):
+        """锚点模式修复：在寻优得到的分配候选中选取无禁区冲突的方案。"""
+        a = (self.y_amp if self.fixed_yamp
+             else min(max(ind.a, self.a_min), self.a_max))
         ind._set_a(a)
-
-        # 2) 禁区冲突：a 固定时只重采样 x；否则仍交替调整 a / x
-        for attempt in range(max_try):
-            if self._no_forbidden(ind.genes):
+        primary = self._allocations_for_n(ind.n_x)
+        ordered = primary + [c for c in self.anchor_allocations
+                             if c not in primary]
+        for cand in ordered[:max_try]:
+            ind._set_xs(anchor_candidate_xs(self.anchor_xs, cand["counts"]))
+            if self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes):
                 return True
-            if self.fixed_yamp:
-                ind._set_xs(self._sample_xs(n))
-            elif attempt % 2 == 0:
-                ind._set_a(self.rng.uniform(self.a_min, self.a_max))
-            else:
-                ind._set_xs(self._sample_xs(n))
 
-        # 3) 兜底：整体重采样
-        fresh = self._raw_individual()
+        # 兜底：剔除与禁区冲突的首列或末列
+        trimmed = drop_conflicting_end_columns(
+            ind.xs, (-a, a), self.grid, self.permanent_piers, self.min_spacing)
+        if trimmed and len(trimmed) < len(ind.xs):
+            ind._set_xs(trimmed)
+            if self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes):
+                return True
+
+        best = self.anchor_allocations[0]
+        ind._set_xs(anchor_candidate_xs(self.anchor_xs, best["counts"]))
+        return self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes)
+
+    def _repair(self, ind, max_try=200):
+        """把个体修复到满足全部硬约束。
+
+        - 有永久墩：以永久墩为锚点，在自动寻优的分段等分分配候选中修复；
+        - 无永久墩：按可用区间重采样等间距 xs，必要时剔除冲突端列。
+        """
+        if self.anchor_xs is not None:
+            return self._repair_anchor(ind, max_try=max_try)
+        a = (self.y_amp if self.fixed_yamp
+             else min(max(ind.a, self.a_min), self.a_max))
+        ind._set_a(a)
+        segment = self._main_x_segment(a)
+        if segment is None:
+            return False
+        feasible_n = self._feasible_n_for(segment)
+        n = min(max(len(ind.xs), feasible_n[0]), feasible_n[-1])
+
+        # 方案 B：在可用区间内重采样，优先保持原列数
+        for attempt in range(max_try):
+            ind._set_xs(self._sample_xs(n, a=a, segment=segment))
+            if self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes):
+                return True
+            if not self.fixed_yamp and attempt % 3 == 2:
+                a = self.rng.uniform(self.a_min, self.a_max)
+                segment = self._main_x_segment(a)
+                if segment is None:
+                    continue
+                feasible_n = self._feasible_n_for(segment)
+                n = min(n, feasible_n[-1])
+                ind._set_a(a)
+
+        # 方案 A 兜底：剔除冲突端列，其余列保持原间距
+        trimmed = drop_conflicting_end_columns(
+            ind.xs, (-a, a), self.grid, self.permanent_piers, self.min_spacing)
+        if len(trimmed) < len(ind.xs) and trimmed:
+            ind._set_xs(trimmed)
+            if self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes):
+                return True
+
+        # 最后兜底：换列数 / 换幅值整体重采样
+        for _ in range(max_try):
+            fresh = self._raw_individual(a=a, segment=segment)
+            if (self._no_forbidden(fresh.genes)
+                    and self._clearance_ok(fresh.genes)):
+                ind._set_xs(fresh.xs)
+                ind._set_a(fresh.a)
+                return True
+        fresh = self._raw_individual(a=a, segment=segment)
         ind._set_xs(fresh.xs)
         ind._set_a(fresh.a)
-        return self._no_forbidden(ind.genes)
+        return self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes)
 
     def init_population(self):
         """生成初始种群（每个个体均为合法布局，适应度待外部分析回填）。"""
         self.pop = []
+        self.repair_failures = 0
         for _ in range(self.pop_size):
             ind = self._raw_individual()
-            self._repair(ind)
+            if not self._repair(ind):
+                self.repair_failures += 1
             ind.case_base = "G0000"
             ind.index = len(self.pop) + 1
             self.pop.append(ind)
@@ -465,21 +717,40 @@ class GeneticSolver:
         ``path`` 非空时写盘；无论如何都返回 request 字典。
         ``permanent_piers`` 为可选永久墩 dict 列表（含 pier_type=permanent），
         作为固定点注入每个 case；不传则行为与旧版一致（仅临时墩）。
+
+        导出前校验（FP-B-05-02）：永久墩不越界、不落禁区；每个 case 的临时墩
+        与任一永久墩的欧氏距离不小于 ``min_spacing``。违反时抛 ``ValueError``。
         """
         gen = self.gen if generation is None else int(generation)
         permanent_piers = list(permanent_piers or [])
+        perm_violations = permanent_pier_violations(
+            self.grid, permanent_piers)
+        if perm_violations:
+            raise ValueError(
+                "导出校验失败：永久墩不合法：" + "；".join(perm_violations))
+        permanents = _normalize_permanent_piers(permanent_piers)
         cases = []
         for i, ind in enumerate(self.pop):
             ind.case_base = "G{:04d}".format(gen)
             ind.index = i + 1
+            if permanents:
+                for x, y in ind.genes:
+                    for px, py in permanents:
+                        dist = math.hypot(x - px, y - py)
+                        if dist + 1e-4 < self.min_spacing:
+                            raise ValueError(
+                                "导出校验失败：case {} 临时墩 ({:.3f}, {:.3f}) "
+                                "与永久墩 ({:.3f}, {:.3f}) 距离 {:.3f} m 小于"
+                                "最小间距 {:.3f} m".format(
+                                    self._case_id(ind), x, y, px, py,
+                                    dist, self.min_spacing))
             # 临时墩：仅坐标（不含 section_id / 钢筋用料编码），显式标 temporary
             piers = [
                 {"x": round(x, 6), "y": round(y, 6), "pier_type": "temporary"}
                 for x, y in ind.genes
             ]
-            # 永久墩固定点（FP-U-05-01 标记，Spec v1.1 契约）；
-            # 与 FP-B-05-01 双层编码的衔接点：届时 permanent_piers 改由
-            # 个体编码层提供，本导出接口保持不变。
+            # 永久墩固定点（FP-U-05-01 标记，Spec v1.1 契约；外部注入、
+            # 不进入个体编码——FP-B-05-01 双层编码已取消）
             for perm_index, perm in enumerate(permanent_piers, start=1):
                 piers.append(dict(perm, pier_id="F{:02d}".format(perm_index)))
             cases.append({
@@ -657,6 +928,9 @@ class GeneticSolver:
         if not options:
             return
         new_n = self.rng.choice(options)
+        if self.anchor_xs is not None:
+            ind._set_xs(self._sample_xs(new_n))
+            return
         if n >= 2 and new_n >= 2:
             # 尽量沿用原起点与间距；放不下时压缩间距 / 平移起点
             max_step = (self.x_hi - self.x_lo) / (new_n - 1)
@@ -686,6 +960,16 @@ class GeneticSolver:
         # 个数变异（列数 ±1）
         if len(self._feasible_n) > 1 and self.rng.random() < self.p_count:
             self._mutate_count(ind)
+            return
+
+        if self.anchor_xs is not None:
+            # 锚点模式：切换分段等分分配（等价于调整目标间距 / 各段等分数）
+            pool = self._allocations_for_n(ind.n_x)
+            if len(pool) > 1:
+                cand = self.rng.choice(pool)
+                ind._set_xs(anchor_candidate_xs(self.anchor_xs, cand["counts"]))
+            else:
+                self._mutate_count(ind)
             return
 
         # x 位置变异：改最小 x / 最大 x / 间距三者之一，再重建等间距序列
@@ -813,6 +1097,9 @@ class GeneticSolver:
         self.best_history = list(ck.get("best_history", []))
         self.front_history = list(ck.get("front_history", []))
         self.archive = [Individual.from_dict(d) for d in ck.get("archive", [])]
+        # 仅修复真正违规的个体：checkpoint 中已合法的坐标必须原样恢复
         for ind in self.pop:
-            self._repair(ind)
+            if not (self._no_forbidden(ind.genes)
+                    and self._clearance_ok(ind.genes)):
+                self._repair(ind)
         self._rebuild_case_index()
