@@ -271,6 +271,15 @@ class MidasSession:
                 log_event(f"已关闭专用 MIDAS 实例（PID {process.pid}）")
 
     # -- internal -----------------------------------------------------------
+    @property
+    def pid(self) -> int | None:
+        """本会话启动的专用实例 PID；未启动或使用外部实例时为 None。"""
+        process = self._process
+        if process is None:
+            return None
+        value = getattr(process, "pid", None)
+        return int(value) if value is not None else None
+
     def _is_connected(self, config: MapiConfig) -> bool:
         try:
             self._client_factory(config).call("Get", "/config/ver", {})

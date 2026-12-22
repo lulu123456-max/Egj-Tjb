@@ -35,10 +35,27 @@ from midas_opt.launch_parallel import (  # noqa: E402
     DEFAULT_WORKERS,
     run_request_with_dedicated_workers,
 )
+from midas_opt.performance_probe import recommended_workers_from_latest  # noqa: E402
 
 
 def _description() -> str:
     return """A 侧 M4 批处理：逐案重建模型、MIDAS 求解并回填六项应力。"""
+
+
+def _worker_count(value: str) -> int:
+    text = str(value).strip().lower()
+    if text == "auto":
+        try:
+            return recommended_workers_from_latest()
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+    try:
+        count = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("workers 必须是正整数或 auto") from exc
+    if count < 1:
+        raise argparse.ArgumentTypeError("workers 必须大于 0")
+    return count
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -63,8 +80,9 @@ def main(argv: list[str] | None = None) -> int:
         help="每案 BeamStress 导表超时时间（秒）",
     )
     parser.add_argument(
-        "--workers", type=int, default=DEFAULT_WORKERS,
-        help="并行专用 MIDAS 实例数（默认 2）",
+        "--workers", type=_worker_count, default=DEFAULT_WORKERS,
+        metavar="N|auto",
+        help="并行专用 MIDAS 实例数（默认 2；auto 使用最新性能探测推荐值）",
     )
     parser.add_argument(
         "--start-attempts", type=int, default=DEFAULT_START_ATTEMPTS,
