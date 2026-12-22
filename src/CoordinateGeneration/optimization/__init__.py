@@ -14,6 +14,7 @@ from .ga import (
     crowding_distance,
     dominates,
     fast_non_dominated_sort,
+    permanent_pier_violations,
 )
 
 __all__ = [
@@ -27,4 +28,5 @@ __all__ = [
     "crowding_distance",
     "dominates",
     "fast_non_dominated_sort",
+    "permanent_pier_violations",
 ]

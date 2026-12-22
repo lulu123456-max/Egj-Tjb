@@ -35,7 +35,7 @@ from ..optimization.exchange_bridge import (
 )
 from ..monitoring.progress_model import default_exchange_dir
 from ..optimization.config import default_fitness_config
-from ..optimization.ga import GeneticSolver
+from ..optimization.ga import GeneticSolver, permanent_pier_violations
 from .affine import AffineTransformer
 from .grid_model import GridModel
 
@@ -136,6 +136,8 @@ class GridTab(QWidget):
         self.candidate_points = []
         self.candidate_items = []
         self.permanent_items = []    # 永久墩图元（差异化显示）
+        self._candidate_variant_index = 0  # 重复点击生成候选点位时的方案轮换游标
+        self._candidate_config_key_cache = None  # 上一次生成点位的配置指纹
 
         self._setup_ui()
 
@@ -263,7 +265,7 @@ class GridTab(QWidget):
         tool_layout.addWidget(permanent_group)
 
         self.b_clear = add_button("清空禁布标记", self.clear_marks)
-        self.b_random = add_button("生成候选点位（X等间距×2行）", self.random_points)
+        self.b_random = add_button("生成候选点位（分段等距×2行）", self.random_points)
         # 导出栅格约束 JSON / 导出 MIDAS 坐标 JSON 按钮已按需求移除；
         # 栅格与坐标导出改由「生成初始种群」按钮统一完成。
         self.b_load_grid = add_button("载入栅格约束 JSON", self.import_grid)
@@ -681,6 +683,11 @@ class GridTab(QWidget):
         if not self.affine:
             QMessageBox.warning(self, "提示", "请先完成 2 个控制点的仿射标定")
             return
+        if not self.affine.is_valid():
+            QMessageBox.warning(
+                self, "标定无效",
+                "仿射参数无效（比例尺为 0），无法反算图像坐标，请重新完成 2 个控制点标定")
+            return
         if self.region_img is None:
             QMessageBox.warning(self, "提示", "请先框选研究区域")
             return
@@ -691,6 +698,11 @@ class GridTab(QWidget):
             self.region_img.right(), self.region_img.bottom())
         x0, x1 = sorted((top_left[0], bottom_right[0]))
         y0, y1 = sorted((top_left[1], bottom_right[1]))
+        if x1 - x0 <= 1e-9 or y1 - y0 <= 1e-9:
+            QMessageBox.warning(
+                self, "区域无效",
+                "框选区域换算后的工程尺寸为 0，请重新框选或检查标定输入")
+            return
 
         self.grid = GridModel(x0, y0, x1 - x0, y1 - y0, self.sp_grid.value())
         self.grid.affine = self.affine
@@ -834,8 +846,15 @@ class GridTab(QWidget):
         return True
 
     def _add_permanent_at(self, x, y):
-        """按工程坐标新增永久墩并刷新差异化显示。"""
+        """按工程坐标新增永久墩并刷新差异化显示（录入前校验越界/禁区）。"""
         if not self._require_grid():
+            return
+        violations = permanent_pier_violations(self.grid, [(x, y)])
+        if violations:
+            self.status("永久墩位置不合法：{}".format(violations[0]))
+            QMessageBox.warning(
+                self, "永久墩位置不合法",
+                violations[0] + "\n永久墩不得越出场地或落在禁布栅格，请重新标记。")
             return
         added = self.grid.add_permanent_pier(x, y)
         if added:
@@ -900,11 +919,40 @@ class GridTab(QWidget):
             self.permanent_items.append(item)
 
     # ---------------- 候选点位 ----------------
-    def _generate_combination_points(self):
-        """按“X 等间距 × Y 两排固定对称值”规则生成候选点位。"""
+    def _candidate_config_key(self):
+        """候选点位的配置指纹：任一影响布点的输入变化后，方案轮换应从最优解重新开始。
+
+        禁布栅格只计入 ±y_amp 两排所在行：其他 y 位置的禁区不参与临时墩
+        点位校验，也不应重置方案轮换游标。
+        """
+        if not self.grid:
+            return None
+        y_amp = abs(self.sp_y_amp.value())
+        forbidden_rows = []
+        for y in (-y_amp, y_amp):
+            _, j = self.grid.world_to_cell(self.grid.x0, y)
+            forbidden_rows.append(
+                tuple(i for i in range(self.grid.ncols)
+                      if self.grid.is_forbidden(i, j)))
+        return (
+            self.grid.x0, self.grid.y0, self.grid.width, self.grid.height,
+            self.grid.grid_size,
+            self.sp_y_amp.value(), self.sp_min_spacing.value(),
+            self.sp_nmin.value(), self.sp_nmax.value(),
+            tuple(self.grid.permanent_piers),
+            tuple(forbidden_rows),
+        )
+
+    def _generate_combination_points(self, out=None, variant_index=0):
+        """按“分段等距 × Y 两排固定对称值”规则生成候选点位（避让永久墩）。"""
         points = self.grid.combination_candidate_points(
             y_amp=self.sp_y_amp.value(),
             min_spacing=self.sp_min_spacing.value(),
+            min_x_count=self.sp_nmin.value(),
+            max_x_count=self.sp_nmax.value(),
+            permanent_piers=self.grid.permanent_piers,
+            out=out,
+            variant_index=variant_index,
         )
         return points or None
 
@@ -916,21 +964,36 @@ class GridTab(QWidget):
         return xs, ys
 
     def random_points(self):
-        """生成候选点位：X 方向等间距若干点，Y 方向两个值，笛卡尔积组合。"""
+        """生成候选点位：X 方向分段等距 × Y 两排，重复点击轮换其他可行方案。"""
         if not self.grid:
             QMessageBox.warning(self, "提示", "请先生成栅格")
             return
 
-        points = self._generate_combination_points()
+        config_key = self._candidate_config_key()
+        if config_key != self._candidate_config_key_cache:
+            self._candidate_variant_index = 0
+            self._candidate_config_key_cache = config_key
+
+        info = {}
+        points = self._generate_combination_points(
+            out=info, variant_index=self._candidate_variant_index)
         if points is None:
             QMessageBox.warning(
                 self,
                 "无法生成候选点位",
-                "当前最小间距 {:.2f} m 与禁区条件下，无法生成组合点位。\n"
-                "请减小最小墩间距，或调整禁区标记。".format(
-                    self.sp_min_spacing.value()),
+                "当前最小间距 {:.2f} m 与禁区、永久墩避让条件下，无法生成组合点位。\n"
+                "{}请减小最小墩间距，或调整禁区 / 永久墩位置。".format(
+                    self.sp_min_spacing.value(),
+                    (info.get("reason", "") + "\n") if info.get("reason") else ""),
             )
             return
+        if info.get("column_adjusted"):
+            QMessageBox.information(
+                self, "有效区域不足，已自动降列",
+                "因永久墩避让与最小间距限制，候选点位列数已由至少 {} 列"
+                "自动降为 {} 列；如需更多列，请减小最小间距或调整永久墩位置。".format(
+                    info.get("requested_min_count", self.sp_nmin.value()),
+                    info.get("actual_min_count", 0)))
 
         self._clear_candidate_items()
         self.candidate_points = points
@@ -949,11 +1012,32 @@ class GridTab(QWidget):
             self.scene.addItem(item)
             self.candidate_items.append(item)
 
-        self.status(
-            "已生成 {} 个候选点位 = {} 个 X × {} 个 Y；X 间距 {:.2f} m".format(
-                len(points), len(xs), len(ys),
-                xs[1] - xs[0] if len(xs) > 1 else 0.0)
-        )
+        variant_count = info.get("variant_count", 0)
+        if variant_count > 1:
+            variant_hint = "；可行方案 {}/{}，重复点击可轮换".format(
+                info.get("variant_index", 0) + 1, variant_count)
+        else:
+            variant_hint = ""
+        self._candidate_variant_index = (
+            (info.get("variant_index", 0) + 1) % variant_count
+            if variant_count > 1 else 0)
+
+        if info.get("anchor_xs"):
+            self.status(
+                "已生成 {} 个候选点位 = {} 个 X × {} 个 Y（以 {} 个永久墩列为锚点"
+                "向两侧等分延拓，各段间距 {:.2f}~{:.2f} m，极差 {:.2f} m{}）；"
+                "X 列：{}".format(
+                    len(points), len(xs), len(ys),
+                    max(0, len(info["anchor_xs"]) - 2),
+                    info.get("spacing_min", 0.0), info.get("spacing_max", 0.0),
+                    info.get("spacing_spread", 0.0), variant_hint,
+                    [round(x, 2) for x in xs]))
+        else:
+            self.status(
+                "已生成 {} 个候选点位 = {} 个 X × {} 个 Y；X 间距 {:.2f} m".format(
+                    len(points), len(xs), len(ys),
+                    xs[1] - xs[0] if len(xs) > 1 else 0.0)
+            )
 
     # ---------------- 适应度参数 ----------------
     def _on_weight_changed(self, *_args):
@@ -1026,6 +1110,19 @@ class GridTab(QWidget):
             QMessageBox.warning(self, "无法生成初始种群", str(error))
             return
 
+        # 永久墩为全种群共享固定点：不合法即整批不可行，导出前明确提示
+        if not solver.permanent_piers_valid:
+            QMessageBox.warning(
+                self, "永久墩位置不合法",
+                "存在不合法的永久墩，整批不可行，无法生成初始种群：\n"
+                + "\n".join(solver.permanent_violations))
+            return
+
+        # 有效区域不足时自动降列，并明确提示用户
+        if solver.n_min_adjusted:
+            QMessageBox.information(
+                self, "有效区域不足，已自动降列", solver.column_hint)
+
         path, _ = QFileDialog.getSaveFileName(
             self,
             "导出初始种群坐标 JSON",
@@ -1037,14 +1134,21 @@ class GridTab(QWidget):
 
         # 任务号唯一化：避免多次生成互相覆盖，监控也能区分不同批次
         task_id = "TASK-GA-INIT-" + datetime.now().strftime("%Y%m%d-%H%M%S")
-        request = solver.export_population(
-            generation=0,
-            task_id=task_id,
-            project_id="TiedArchBridge_Push_01",
-            launch_direction=(1.0, 0.0),
-            path=path,
-            permanent_piers=self.grid.permanent_piers_dict(),
-        )
+        try:
+            request = solver.export_population(
+                generation=0,
+                task_id=task_id,
+                project_id="TiedArchBridge_Push_01",
+                launch_direction=(1.0, 0.0),
+                path=path,
+                permanent_piers=self.grid.permanent_piers_dict(),
+            )
+        except ValueError as error:
+            QMessageBox.warning(
+                self, "无法导出初始种群",
+                "导出校验失败，未写出文件：\n{}\n"
+                "请调整最小间距、禁区或永久墩位置后重试。".format(error))
+            return
         self.solver = solver
 
         # 在交换目录留一份规范命名副本，供监控界面扫描与 A 侧回填
@@ -1075,15 +1179,24 @@ class GridTab(QWidget):
                 self.scene.addItem(item)
                 self.candidate_items.append(item)
 
+        if solver.anchor_xs is not None:
+            active = [s for s, k in zip(solver.best_allocation["spacings"],
+                                        solver.best_allocation["counts"]) if k > 1]
+            spacing_text = "锚点等分，最优间距 {:.2f}~{:.2f} m（极差 {:.2f} m）".format(
+                min(active) if active else 0.0,
+                max(active) if active else 0.0,
+                solver.best_allocation["spread"])
+        else:
+            spacing_text = "x {:.2f}".format(solver.pop[0].step)
         self.status(
             "初始种群已生成：{} 个方案（每方案 {} 个临时墩，{} 列 × 2 排，"
-            "Y 固定 {}, x {}；固定永久墩 {} 个），已导出 {}。A 侧 M4 将使用"
+            "Y 固定 {}, {}；固定永久墩 {} 个），已导出 {}。A 侧 M4 将使用"
             "上传的 .mcb 模型自动开始计算，结果回填后按六指标计算适应度。".format(
                 len(request["cases"]),
                 solver.pop[0].n_x * 2,
                 solver.pop[0].n_x,
                 "±{:.2f}".format(solver.pop[0].a),
-                "{:.2f}".format(solver.pop[0].step),
+                spacing_text,
                 len(self.grid.permanent_piers),
                 os.path.basename(path),
             )
@@ -1118,8 +1231,14 @@ class GridTab(QWidget):
             self._clear_candidate_items()
 
             if self.affine and self.pixmap_item:
-                self._draw_grid()
-                self._redraw_permanent()
+                if self.affine.is_valid():
+                    self._draw_grid()
+                    self._redraw_permanent()
+                else:
+                    QMessageBox.warning(
+                        self, "标定无效",
+                        "约束文件中的仿射参数无效，已载入栅格数据但跳过重绘，"
+                        "请重新完成 2 个控制点标定")
             stats = self.grid.stats()
             self.status(
                 "约束文件已载入：{}，总栅格 {}，禁布 {}，永久墩 {}".format(

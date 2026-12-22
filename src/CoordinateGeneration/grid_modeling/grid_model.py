@@ -15,6 +15,213 @@ import random
 from .affine import AffineTransformer
 
 
+def normalize_permanent_piers(permanent_piers):
+    """把永久墩坐标统一成 ``[(x, y), ...]``（支持 dict 与二元组）。"""
+    result = []
+    for item in permanent_piers or []:
+        if isinstance(item, dict):
+            result.append((float(item["x"]), float(item["y"])))
+        else:
+            result.append((float(item[0]), float(item[1])))
+    return result
+
+
+def permanent_forbidden_x_bands(ys, min_spacing, permanent_piers,
+                                tol=1e-4, safety=1e-3):
+    """计算给定 y 排上永久墩导致的禁用 x 区间（合并重叠）。
+
+    对某排 y 与永久墩 (px, py)，欧氏距离 < min_spacing 等价于
+    ``|x - px| < sqrt(min_spacing^2 - (y - py)^2)``（仅当
+    ``|y - py| < min_spacing`` 时存在禁用区间）。禁用区间向外放宽
+    ``safety``（1 mm），使可用端点与永久墩的距离略大于阈值，避免
+    浮点误差导致端点在 ``check_layout`` / 导出校验中被误判冲突。
+    """
+    min_spacing = float(min_spacing)
+    bands = []
+    for y in ys:
+        for px, py in normalize_permanent_piers(permanent_piers):
+            dy = float(y) - py
+            if abs(dy) >= min_spacing - tol:
+                continue
+            half = math.sqrt(max(0.0, min_spacing ** 2 - dy ** 2)) + safety
+            if half > 0:
+                bands.append((px - half, px + half))
+    merged = []
+    for lo, hi in sorted(bands):
+        if merged and lo <= merged[-1][1] + tol:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def available_x_intervals(x_lo, x_hi, forbidden_bands, tol=1e-4):
+    """从 ``[x_lo, x_hi]`` 中剔除禁用区间，返回可用 x 区间列表。"""
+    x_lo, x_hi = float(x_lo), float(x_hi)
+    if x_hi <= x_lo + tol:
+        return []
+    result = []
+    cursor = x_lo
+    for lo, hi in sorted(forbidden_bands):
+        if hi <= cursor + tol or lo >= x_hi - tol:
+            continue
+        seg_end = min(x_hi, max(cursor, lo))
+        if seg_end - cursor > tol:
+            result.append((cursor, seg_end))
+        cursor = max(cursor, min(x_hi, hi))
+        if cursor >= x_hi - tol:
+            return result
+    if x_hi - cursor > tol:
+        result.append((cursor, x_hi))
+    return result
+
+
+def anchor_x_columns(permanent_piers, tol=1e-6):
+    """把永久墩按 x 聚合成「墩列」，返回排序去重后的锚点 x 列表。
+
+    同一 x 上不同 y 的多个永久墩属于同一列，在顶推方向（x 轴）上
+    共享同一个支承锚点；其全部 y 坐标仍参与欧氏最小间距校验。
+    """
+    xs = sorted(x for x, _ in normalize_permanent_piers(permanent_piers))
+    cols = []
+    for x in xs:
+        if not cols or abs(x - cols[-1]) > tol:
+            cols.append(x)
+    return cols
+
+
+def anchor_bounds(x_lo, x_hi, perm_x_cols, tol=1e-6):
+    """构造锚点序列 ``[x_lo] + 永久墩列 + [x_hi]``。
+
+    边界与永久墩重合时去重，避免零宽段。
+    """
+    anchors = [float(x_lo)]
+    for x in perm_x_cols:
+        x = float(x)
+        if x > anchors[-1] + tol and x < float(x_hi) - tol:
+            anchors.append(x)
+    anchors.append(float(x_hi))
+    return anchors
+
+
+def anchor_segment_counts(anchors, d_target, min_spacing, tol=1e-9):
+    """按目标间距 ``d_target`` 计算每个锚点段的整数等分数与段内间距。
+
+    对段宽 ``w = hi - lo``，取 ``k = round(w / d_target)``；若段内间距
+    ``w / k < min_spacing`` 则递减 ``k``，直到满足最小间距或 ``k = 1``
+    （该段过窄，不布临时墩）。
+    """
+    counts, spacings = [], []
+    d_target = float(d_target)
+    min_spacing = float(min_spacing)
+    for lo, hi in zip(anchors, anchors[1:]):
+        w = float(hi) - float(lo)
+        if w <= tol:
+            counts.append(1)
+            spacings.append(0.0)
+            continue
+        k = max(1, int(round(w / d_target)))
+        while k > 1 and w / k + tol < min_spacing:
+            k -= 1
+        counts.append(k)
+        spacings.append(w / k)
+    return counts, spacings
+
+
+def anchor_candidate_xs(anchors, counts):
+    """按各段等分数生成临时墩 x 序列（不含锚点本身）。
+
+    段内点为 ``lo + j * (hi - lo) / k, j = 1..k-1``，因此锚点（永久墩）
+    与相邻临时墩的纵向间距恰好等于该段间距，全线支承间距连续均匀。
+    """
+    xs = []
+    for (lo, hi), k in zip(zip(anchors, anchors[1:]), counts):
+        if k <= 1:
+            continue
+        step = (float(hi) - float(lo)) / k
+        xs.extend(lo + j * step for j in range(1, k))
+    return xs
+
+
+def anchor_allocations(anchors, min_spacing, n_min, n_max,
+                       d_step=0.05, max_candidates=12):
+    """在列数范围 ``[n_min, n_max]`` 内自动寻优目标间距，返回分配候选。
+
+    扫描 ``d_target`` 得到所有不同的段等分数向量 ``counts``，按
+    「段内间距极差最小 → 最大间距最小 → 变异系数最小」排序，保留前
+    ``max_candidates`` 个供 GA 采样以维持种群多样性。找不到满足
+    ``n_min`` 的分配时自动降列（``[1, n_max]``）并置 ``adjusted=True``。
+
+    返回 ``(candidates, adjusted)``；候选元素含 ``d_target``、``counts``、
+    ``spacings``、``total``、``spread``、``max_gap``、``cv``。
+    """
+    if len(anchors) < 2:
+        return [], False
+    min_spacing = float(min_spacing)
+    n_min, n_max = max(1, int(n_min)), max(1, int(n_max))
+    n_max = max(n_min, n_max)
+    span = float(anchors[-1]) - float(anchors[0])
+    d_hi = max(min_spacing, span / max(1, n_min) * 1.05)
+
+    def _scan(low_n):
+        seen = set()
+        found = []
+        d = min_spacing
+        while d <= d_hi + 1e-9:
+            counts, spacings = anchor_segment_counts(anchors, d, min_spacing)
+            key = tuple(counts)
+            if key not in seen:
+                seen.add(key)
+                total = sum(k - 1 for k in counts)
+                if low_n <= total <= n_max:
+                    active = [s for s, k in zip(spacings, counts) if k > 1]
+                    if active:
+                        mean = sum(active) / len(active)
+                        cv = (sum((s - mean) ** 2 for s in active)
+                              / len(active)) ** 0.5 / mean
+                        found.append({
+                            "d_target": d,
+                            "counts": counts,
+                            "spacings": spacings,
+                            "total": total,
+                            "spread": max(active) - min(active),
+                            "max_gap": max(active),
+                            "cv": cv,
+                        })
+            d += max(0.01, float(d_step))
+        found.sort(key=lambda c: (c["spread"], c["max_gap"], c["cv"], c["total"]))
+        return found
+
+    cands = _scan(n_min)
+    adjusted = False
+    if not cands:
+        cands = _scan(1)
+        adjusted = bool(cands)
+    return cands[:max_candidates], adjusted
+
+
+def drop_conflicting_end_columns(xs, ys, grid, permanent_piers, min_spacing,
+                                 tol=1e-4):
+    """兜底策略 A：反复剔除与禁区/永久墩冲突的首列或末列，其余列保持原间距。"""
+    xs = list(xs)
+    permanents = normalize_permanent_piers(permanent_piers)
+    changed = True
+    while len(xs) > 1 and changed:
+        changed = False
+        for end in (0, -1):
+            x = xs[end]
+            bad = any(grid.is_world_forbidden(x, y) for y in ys)
+            if not bad:
+                bad = any(
+                    math.hypot(x - px, y - py) + tol < min_spacing
+                    for y in ys for px, py in permanents)
+            if bad:
+                xs.pop(end)
+                changed = True
+                break
+    return xs
+
+
 class GridModel:
     """施工场地栅格模型。"""
 
@@ -181,36 +388,39 @@ class GridModel:
     # ---------------- 组合候选点位 ----------------
     def combination_candidate_points(
             self, y_amp=15.8, min_spacing=None, min_x_count=3,
-            max_x_count=8, max_try=500):
+            max_x_count=8, max_try=500, permanent_piers=None, out=None,
+            variant_index=0):
         """按“X 等间距点 × Y 两个相反数”组合生成临时墩坐标。
 
-        生成步骤：
-        1. x 方向随机生成若干个点，相邻点的 x 间距完全相同；
-        2. y 方向取输入幅值 a，生成一对互为相反数的值 ±a
-           （关于 y=0 对称，桥轴居中），两排临时墩分列桥梁两侧；
-        3. x、y 做笛卡尔积，得到临时墩坐标。
+        避让策略：
+        - **有永久墩（FP-B-05-02 锚点延拓）**：将永久墩按 x 聚合为固定
+          锚点，锚点序列 ``[x_min] + 永久墩列 + [x_max]`` 的每一段按整数
+          等分，段内点布临时墩（不含锚点）；在列数范围内自动寻优目标间距，
+          使各段间距极差最小，两列永久墩之间稳定有临时墩；
+        - **无永久墩（旧行为）**：在场地内按列数等间距均布，若与禁区冲突
+          则剔除冲突的首列或末列。
 
         参数：
         - y_amp：用户输入的输出 y 幅值（m），默认 15.8，生成 ±y_amp；
-          不再随机生成，由界面输入框传入。
-
-        约束：
-        - x 等间距不小于 min_spacing（通过限制点数保证）；
-        - y 两值为 -a 与 +a，间距为 2a，须不小于 min_spacing，
-          即 a >= min_spacing / 2；
-        - ±a 必须都落在场地的 y 取值范围内，因此场地须横跨 y=0，
-          且可用半宽不小于 y_amp；
-        - 所有组合点均避开禁布栅格，否则整体重试。
+        - permanent_piers：可选永久墩坐标列表（(x, y) 或 {"x","y"} 字典）；
+        - out：可选 dict，回传 ``available_intervals``、``column_adjusted``、
+          ``requested_min_count``、``actual_min_count``、``reason``、
+          ``variant_index``、``variant_count`` 等诊断信息；
+        - variant_index：锚点模式下第几组可行分配（0 为间距最均匀的最优解），
+          UI 重复点击时据此轮换其他可行方案。
 
         返回点列表 [(x, y), ...]，先按 x、再按 y 排序；
         y_amp 不满足约束、场地不横跨 y=0 或可用半宽不足时返回 []。
         """
+        info = {} if out is None else out
+        info.clear()
         y_amp = abs(float(y_amp))
         min_spacing = float(
             min_spacing if min_spacing is not None else self.grid_size * 4)
         min_x_count = max(2, int(min_x_count))
         max_x_count = max(min_x_count, int(max_x_count))
         max_try = max(1, int(max_try))
+        permanents = normalize_permanent_piers(permanent_piers)
 
         # 内缩半个栅格，避免边界点落到栅格外被误判为禁区。
         margin = self.grid_size * 0.5
@@ -220,35 +430,111 @@ class GridModel:
         y_max = self.y0 + self.height - margin
 
         # y 两值互为相反数 ±a，故场地须横跨 y=0。
-        # 可用半宽 a 的上限：正负两侧都不能越出 [y_min, y_max]。
         a_limit = min(-y_min, y_max)
         a_min = min_spacing / 2.0  # 保证两值间距 2a >= min_spacing
         if x_max <= x_min or a_limit < a_min - 1e-9:
+            info["reason"] = "场地宽度或横向幅值不足"
             return []
-        # 用户输入的幅值须同时满足：2a >= min_spacing 且 ±a 落在场地内。
         if y_amp < a_min - 1e-9 or y_amp > a_limit + 1e-9:
+            info["reason"] = "Y 幅值超出场地允许范围"
             return []
 
-        # 等间距覆盖 [x_min, x_max]；间距须不小于 min_spacing。
+        ys = [-y_amp, y_amp]
+        bands = permanent_forbidden_x_bands(ys, min_spacing, permanents)
+        avail = available_x_intervals(x_min, x_max, bands)
+        info["available_intervals"] = avail
+        if not avail:
+            info["reason"] = "有效区域不足：全部 x 均落在永久墩避让范围内"
+            return []
+
+        # 方案 B：取最宽连续可用区间，尽量均布；有效宽度不足时自动降列
+        seg_lo, seg_hi = max(avail, key=lambda seg: seg[1] - seg[0])
+        seg_w = seg_hi - seg_lo
+        n_cap = max(1, int(math.floor(seg_w / min_spacing + 1e-9)) + 1)
         feasible_counts = [
-            n for n in range(min_x_count, max_x_count + 1)
-            if (x_max - x_min) / (n - 1) >= min_spacing - 1e-9
+            n for n in range(min_x_count, min(max_x_count, n_cap) + 1)
+            if (seg_w / max(1, n - 1)) >= min_spacing - 1e-9
         ]
         if not feasible_counts:
-            return []
+            feasible_counts = [max(1, min(n_cap, max_x_count))]
+        if min(feasible_counts) < min_x_count:
+            info["column_adjusted"] = True
+            info["requested_min_count"] = min_x_count
+            info["actual_min_count"] = min(feasible_counts)
+
+        def _valid(xs):
+            points = [(x, y) for x in xs for y in ys]
+            if not all(not self.is_world_forbidden(px, py)
+                       for px, py in points):
+                return False
+            if permanents and any(
+                    math.hypot(px - qx, py - qy) + 1e-4 < min_spacing
+                    for px, py in points for qx, qy in permanents):
+                return False
+            return True
+
+        # 永久墩锚点模式：以永久墩 x 列为固定锚点，向两侧等分延拓临时墩；
+        # 在 [min_x_count, max_x_count] 内自动寻优目标间距，使各段间距尽量接近。
+        perm_x_cols = anchor_x_columns(permanents)
+        if perm_x_cols:
+            anchors = anchor_bounds(x_min, x_max, perm_x_cols)
+            cands, adjusted = anchor_allocations(
+                anchors, min_spacing, min_x_count, max_x_count)
+            if not cands:
+                info["reason"] = (
+                    "有效区域不足：以永久墩为锚点等分后，"
+                    "无法在列数范围内布置临时墩")
+                return []
+            info["anchor_xs"] = anchors
+            info["column_adjusted"] = adjusted
+            if adjusted:
+                info["requested_min_count"] = min_x_count
+                info["actual_min_count"] = min(c["total"] for c in cands)
+            valid_cands = [
+                (cand, anchor_candidate_xs(anchors, cand["counts"]))
+                for cand in cands
+            ]
+            valid_cands = [(cand, xs) for cand, xs in valid_cands
+                           if _valid(xs)]
+            if not valid_cands:
+                info["reason"] = "有效区域不足：锚点等分点位与禁区冲突"
+                return []
+            idx = max(0, int(variant_index)) % len(valid_cands)
+            cand, xs = valid_cands[idx]
+            active = [s for s, k in zip(cand["spacings"], cand["counts"])
+                      if k > 1]
+            info.update({
+                "variant_index": idx,
+                "variant_count": len(valid_cands),
+                "d_target": cand["d_target"],
+                "segment_counts": cand["counts"],
+                "spacing_min": min(active) if active else 0.0,
+                "spacing_max": max(active) if active else 0.0,
+                "spacing_cv": cand["cv"],
+                "spacing_spread": cand["spread"],
+                "total_columns": cand["total"],
+            })
+            return [(x, y) for x in xs for y in ys]
 
         for _ in range(max_try):
             x_count = random.choice(feasible_counts)
-            step = (x_max - x_min) / (x_count - 1)
-            xs = [x_min + k * step for k in range(x_count)]
+            step = seg_w / (x_count - 1) if x_count > 1 else 0.0
+            xs = ([seg_lo] if x_count == 1
+                  else [seg_lo + k * step for k in range(x_count)])
+            if _valid(xs):
+                return [(x, y) for x in xs for y in ys]
 
-            # 直接使用用户输入的幅值 y_amp，得到对称的两个 y 值 ±a。
-            ys = [-y_amp, y_amp]
+            # 方案 A 兜底：剔除冲突的首列或末列，其余列保持原间距
+            trimmed = drop_conflicting_end_columns(
+                xs, ys, self, permanents, min_spacing)
+            if len(trimmed) < len(xs) and _valid(trimmed):
+                info["column_adjusted"] = True
+                info["requested_min_count"] = min(
+                    info.get("requested_min_count", min_x_count), x_count)
+                info["actual_min_count"] = len(trimmed)
+                return [(x, y) for x in trimmed for y in ys]
 
-            points = [(x, y) for x in xs for y in ys]
-            if all(not self.is_world_forbidden(px, py) for px, py in points):
-                return points
-
+        info["reason"] = "有效区域不足：可用区间内无法避开禁区"
         return []
 
     # ---------------- 顶推方向 ----------------

@@ -33,6 +33,9 @@ class AffineTransformer:
         (x1, y1), (x2, y2) = world_pts
         if abs(u2 - u1) < 1e-9 or abs(v2 - v1) < 1e-9:
             raise ValueError("两个控制点在图像上不能处于同一行或同一列")
+        if abs(x2 - x1) < 1e-9 or abs(y2 - y1) < 1e-9:
+            raise ValueError(
+                "两个控制点的工程坐标 X、Y 均不能相同，否则仿射变换不可逆")
 
         sx = (x2 - x1) / (u2 - u1)
         sy = (y2 - y1) / (v2 - v1)
