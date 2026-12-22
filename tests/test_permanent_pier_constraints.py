@@ -586,5 +586,193 @@ class TestGridTabCandidateRotation(unittest.TestCase):
             tab.close()
 
 
+class TestPermanentPierPairModel(unittest.TestCase):
+    """永久墩双排成对录入 / 按 X 列删除（模型层）。"""
+
+    def test_add_pair_and_remove_column(self):
+        grid = GridModel(0.0, -30.0, 100.0, 60.0, grid_size=1.0)
+        self.assertEqual(grid.add_permanent_pier_pair(30.37, 15.8), 2)
+        self.assertEqual(
+            sorted(grid.permanent_piers),
+            [(30.37, -15.8), (30.37, 15.8)])
+        # 同一 X 列重复录入不新增（mm 精度去重）
+        self.assertEqual(grid.add_permanent_pier_pair(30.37, 15.8), 0)
+
+        self.assertEqual(grid.add_permanent_pier_pair(60.0, 15.8), 2)
+        self.assertEqual(grid.remove_permanent_pier_column(30.37), 2)
+        self.assertEqual(
+            sorted(grid.permanent_piers),
+            [(60.0, -15.8), (60.0, 15.8)])
+        self.assertEqual(grid.remove_permanent_pier_column(30.37), 0)
+
+
+class TestPermanentPairPickingUI(unittest.TestCase):
+    """UI：永久墩点选按 X 成对生成 ±Y、坐标与格栅解绑、完成点选按钮。"""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            from PyQt5.QtWidgets import QApplication
+            from src.CoordinateGeneration.qt_runtime import configure_qt_environment
+            configure_qt_environment()
+            cls.app = QApplication.instance() or QApplication([])
+        except ImportError:
+            raise unittest.SkipTest("PyQt5 不可用")
+
+    def _make_tab(self):
+        from src.CoordinateGeneration.grid_modeling import grid_widget
+        from src.CoordinateGeneration.grid_modeling.affine import AffineTransformer
+
+        grid = GridModel(0.0, -30.0, 100.0, 60.0, grid_size=1.0)
+        grid.affine = AffineTransformer(sx=1.0, sy=1.0, dx=0.0, dy=0.0)
+        tab = grid_widget.GridTab()
+        tab.grid = grid
+        tab.affine = grid.affine
+        tab.scene.addItem(tab.hover_item)
+        tab.sp_y_amp.setValue(15.8)
+        return grid_widget, grid, tab
+
+    def test_point_pick_pair_free_x_and_finish(self):
+        from PyQt5.QtCore import QPointF
+
+        grid_widget, grid, tab = self._make_tab()
+        warnings = []
+        orig_warning = grid_widget.QMessageBox.warning
+        grid_widget.QMessageBox.warning = staticmethod(
+            lambda *a, **k: warnings.append(a))
+        try:
+            tab.set_mode(grid_widget.MODE_PERMANENT)
+            self.assertTrue(tab.b_finish_permanent.isEnabled())
+
+            # 与格栅解绑：grid_size=1.0 时 X=30.37 仍按自由坐标保留，不吸附格栅节点
+            tab._add_permanent_pair_at(30.37)
+            self.assertEqual(
+                sorted(grid.permanent_piers),
+                [(30.37, -15.8), (30.37, 15.8)])
+            self.assertEqual(len(tab.permanent_items), 2)
+            self.assertIn("已添加双排永久墩", tab.lbl_info.text())
+            self.assertIn("30.370", tab.lbl_info.text())
+
+            # 同一 X 列重复点选不重复生成
+            tab._add_permanent_pair_at(30.37)
+            self.assertEqual(len(grid.permanent_piers), 2)
+
+            # 任一排落禁区 -> 整列拒绝并弹窗
+            grid.mark_world_point(50.5, 15.8, True)
+            tab._add_permanent_pair_at(50.5)
+            self.assertEqual(len(grid.permanent_piers), 2)
+            self.assertTrue(warnings)
+            self.assertIn("永久墩位置不合法", tab.lbl_info.text())
+
+            # 右键按图面像素命中删除整列（点在 -Y 墩附近即可成对删两排）
+            img = grid.affine.to_image(30.37, -15.8)
+            tab._remove_permanent_pair_near(
+                QPointF(img[0] + 2.0, img[1] - 2.0))
+            self.assertEqual(grid.permanent_piers, [])
+            self.assertEqual(len(tab.permanent_items), 0)
+
+            # 完成点选：退出模式、按钮恢复禁用并汇总列数/个数
+            tab._add_permanent_pair_at(60.0)
+            tab.finish_permanent_picking()
+            self.assertEqual(tab.mode, grid_widget.MODE_NONE)
+            self.assertFalse(tab.b_mark_permanent.isChecked())
+            self.assertFalse(tab.b_finish_permanent.isEnabled())
+            self.assertIn("已完成永久墩点选", tab.lbl_info.text())
+            self.assertIn("1 列 / 2 个", tab.lbl_info.text())
+        finally:
+            grid_widget.QMessageBox.warning = orig_warning
+            tab.close()
+
+    def test_grid_frozen_during_permanent_picking(self):
+        """进入永久墩标记模式时隐藏格栅线与禁布阴影，退出后恢复。"""
+        grid_widget, grid, tab = self._make_tab()
+        try:
+            tab._draw_grid()
+            self.assertTrue(tab.grid_path_item.isVisible())
+            self.assertTrue(tab.forbid_path_item.isVisible())
+
+            # 进入永久墩点选：格栅冻结（隐藏），栅格数据本身不变
+            tab.b_mark_permanent.setChecked(True)
+            tab.set_mode(grid_widget.MODE_PERMANENT)
+            self.assertFalse(tab.grid_path_item.isVisible())
+            self.assertFalse(tab.forbid_path_item.isVisible())
+            self.assertIn("格栅已临时隐藏", tab.lbl_info.text())
+            self.assertEqual(len(grid.permission), 100 * 60)
+
+            # 标记模式下重绘格栅，新图元仍保持隐藏
+            tab._draw_grid()
+            self.assertFalse(tab.grid_path_item.isVisible())
+            self.assertFalse(tab.forbid_path_item.isVisible())
+
+            # 完成点选退出模式：格栅恢复显示
+            tab.finish_permanent_picking()
+            self.assertEqual(tab.mode, grid_widget.MODE_NONE)
+            self.assertTrue(tab.grid_path_item.isVisible())
+            self.assertTrue(tab.forbid_path_item.isVisible())
+
+            # 再次进入后通过取消按钮退出同样恢复
+            tab.b_mark_permanent.setChecked(True)
+            tab.set_mode(grid_widget.MODE_PERMANENT)
+            self.assertFalse(tab.grid_path_item.isVisible())
+            tab.b_mark_permanent.setChecked(False)
+            tab.set_mode(grid_widget.MODE_NONE)
+            self.assertTrue(tab.grid_path_item.isVisible())
+        finally:
+            tab.close()
+
+    def test_cursor_tracks_free_mouse_position_in_permanent_mode(self):
+        """永久墩模式下不显示吸附格栅的方格，光标直接跟随鼠标自由坐标。"""
+        from PyQt5.QtCore import QPointF, Qt
+        from PyQt5.QtGui import QPixmap
+        from PyQt5.QtWidgets import QGraphicsPixmapItem
+
+        grid_widget, grid, tab = self._make_tab()
+        tab.pixmap_item = QGraphicsPixmapItem(QPixmap(120, 90))
+        tab.scene.addItem(tab.pixmap_item)
+
+        class _Event:
+            def __init__(self, x, y):
+                self._q = QPointF(x, y)
+
+            def pos(self):
+                return self._q
+
+            def buttons(self):
+                return Qt.NoButton
+
+        # 场景坐标直接等于图像坐标（affine 为恒等映射）
+        tab._scene_pos = lambda ev: QPointF(ev.pos().x(), ev.pos().y())
+        try:
+            tab._draw_grid()
+            tab.b_mark_permanent.setChecked(True)
+            tab.set_mode(grid_widget.MODE_PERMANENT)
+            # 鼠标位于 X=30.37、非格栅节点处
+            tab.on_view_move(_Event(30.37, 20.0))
+            self.assertFalse(tab.hover_item.isVisible())
+            self.assertTrue(tab.permanent_cursor_item.isVisible())
+            rect = tab.permanent_cursor_item.path().boundingRect()
+            # 竖线与两个预瞄圆点以 30.37 为中轴，不吸附到 30.0 格栅节点
+            self.assertAlmostEqual((rect.left() + rect.right()) / 2.0, 30.37, places=6)
+            self.assertAlmostEqual(rect.width(), 12.0, places=6)
+            self.assertIn("30.370", tab.lbl_info.text())
+            self.assertIn("不吸附格栅", tab.lbl_info.text())
+
+            # 移到另一自由位置，光标随之更新
+            tab.on_view_move(_Event(45.283, 5.0))
+            self.assertIn("45.283", tab.lbl_info.text())
+            rect2 = tab.permanent_cursor_item.path().boundingRect()
+            self.assertAlmostEqual((rect2.left() + rect2.right()) / 2.0, 45.283, places=6)
+
+            # 退出永久墩模式后恢复方格高亮、隐藏自由光标
+            tab.set_mode(grid_widget.MODE_NONE)
+            self.assertFalse(tab.permanent_cursor_item.isVisible())
+            tab.on_view_move(_Event(30.37, 20.0))
+            self.assertTrue(tab.hover_item.isVisible())
+            self.assertFalse(tab.permanent_cursor_item.isVisible())
+        finally:
+            tab.close()
+
+
 if __name__ == "__main__":
     unittest.main()

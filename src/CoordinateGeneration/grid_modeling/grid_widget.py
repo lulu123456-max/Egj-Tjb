@@ -10,6 +10,7 @@
 6. B -> A AnalysisRequest 坐标 JSON 导出。
 """
 
+import math
 import os
 from datetime import datetime
 
@@ -46,6 +47,8 @@ PERMANENT_COLOR = QColor(138, 43, 226)
 PERMANENT_FILL = QColor(138, 43, 226, 170)
 CANDIDATE_COLOR = QColor(200, 0, 0)
 CANDIDATE_FILL = QColor(200, 0, 0, 150)
+# 右键删除永久墩时的命中半径（图像像素），避免要求毫米级精确点击
+PERMANENT_PICK_PX = 12.0
 
 
 class GridGraphicsView(QGraphicsView):
@@ -247,19 +250,28 @@ class GridTab(QWidget):
         permanent_layout.setSpacing(4)
         self.b_mark_permanent = QPushButton("进入永久墩标记模式")
         self.b_mark_permanent.setCheckable(True)
+        self.b_mark_permanent.setToolTip(
+            "在图上点选永久墩的 X 位置，自动成对生成 ±Y 双排永久墩（自由坐标，不吸附格栅）")
         self.b_mark_permanent.clicked.connect(
             lambda: self.set_mode(
                 MODE_PERMANENT if self.b_mark_permanent.isChecked() else MODE_NONE)
         )
-        self.b_input_permanent = QPushButton("录入坐标…")
-        self.b_input_permanent.setToolTip("手动输入工程坐标 X,Y 添加永久墩")
+        self.b_finish_permanent = QPushButton("完成点选")
+        self.b_finish_permanent.setToolTip("结束永久墩点选并确认已录入的永久墩")
+        self.b_finish_permanent.clicked.connect(self.finish_permanent_picking)
+        self.b_finish_permanent.setEnabled(False)
+        self.b_input_permanent = QPushButton("按 X 录入…")
+        self.b_input_permanent.setToolTip(
+            "手动输入工程坐标 X，自动成对生成 ±Y 双排永久墩")
         self.b_input_permanent.clicked.connect(self.input_permanent_pier)
         self.b_clear_permanent = QPushButton("清除全部永久墩")
         self.b_clear_permanent.clicked.connect(self.clear_permanent_piers)
         permanent_layout.addWidget(self.b_mark_permanent)
+        permanent_layout.addWidget(self.b_finish_permanent)
         permanent_layout.addWidget(self.b_input_permanent)
         permanent_layout.addWidget(self.b_clear_permanent)
-        legend = QLabel("图例：● 红圆=临时候选点　■ 紫方块=永久墩")
+        legend = QLabel(
+            "图例：● 红圆=临时候选点　■ 紫方块=永久墩（双排 ±Y 成对）")
         legend.setWordWrap(True)
         permanent_layout.addWidget(legend)
         tool_layout.addWidget(permanent_group)
@@ -428,6 +440,14 @@ class GridTab(QWidget):
         self.hover_item.setBrush(QBrush(QColor(255, 140, 0, 60)))
         self.hover_item.hide()
 
+        # 永久墩点选时的自由坐标光标：竖线 + 鼠标 X 处 ±Y 成对预瞄点
+        self.permanent_cursor_item = QGraphicsPathItem()
+        self.permanent_cursor_item.setPen(
+            QPen(QColor(138, 43, 226), 1.5, Qt.DashLine))
+        self.permanent_cursor_item.setZValue(25)
+        self.permanent_cursor_item.hide()
+        self.scene.addItem(self.permanent_cursor_item)
+
         self.rect_item = QGraphicsRectItem()
         self.rect_item.setPen(QPen(QColor(0, 120, 215), 2, Qt.DashLine))
         self.rect_item.setZValue(20)
@@ -469,8 +489,32 @@ class GridTab(QWidget):
         elif mode == MODE_PERMANENT:
             self.b_mark_permanent.setChecked(True)
             self.status(
-                "永久墩标记模式：左键拾取坐标添加，右键删除最近永久墩；"
-                "或用「录入坐标」手动输入")
+                "永久墩点选：左键按 X 成对添加 ±{:.2f} 双排永久墩（自由坐标，"
+                "不吸附格栅），右键删除整列；格栅已临时隐藏，完成后点「完成点选」"
+                "恢复显示".format(abs(self.sp_y_amp.value())))
+        self.b_finish_permanent.setEnabled(mode == MODE_PERMANENT)
+        # 永久墩点选期间冻结（隐藏）格栅线与禁布阴影，避免干扰看图；
+        # 栅格数据本身不变，退出标记模式后自动恢复显示。
+        self._set_grid_visible(mode != MODE_PERMANENT)
+        if mode == MODE_PERMANENT:
+            # 点选永久墩不吸附格栅：收起方格高亮，改用自由坐标光标
+            if self.hover_item is not None:
+                self.hover_item.hide()
+            self.view.setCursor(Qt.CrossCursor)
+        else:
+            if getattr(self, "permanent_cursor_item", None) is not None:
+                self.permanent_cursor_item.hide()
+            self.view.setCursor(Qt.ArrowCursor)
+
+    def _set_grid_visible(self, visible):
+        """切换格栅线与禁布阴影的可见性（仅视觉冻结，不影响栅格数据）。"""
+        for item in (self.grid_path_item, self.forbid_path_item):
+            if item is None:
+                continue
+            try:
+                item.setVisible(bool(visible))
+            except RuntimeError:
+                pass
 
     def status(self, message):
         self.lbl_info.setText(message)
@@ -531,6 +575,13 @@ class GridTab(QWidget):
         self.hover_item.hide()
         self.scene.addItem(self.hover_item)
 
+        self.permanent_cursor_item = QGraphicsPathItem()
+        self.permanent_cursor_item.setPen(
+            QPen(QColor(138, 43, 226), 1.5, Qt.DashLine))
+        self.permanent_cursor_item.setZValue(25)
+        self.permanent_cursor_item.hide()
+        self.scene.addItem(self.permanent_cursor_item)
+
         self.grid = None
         self.affine = None
         self.region_img = None
@@ -580,9 +631,11 @@ class GridTab(QWidget):
         if self.mode == MODE_PERMANENT and self.affine:
             world = self.affine.to_world(pos.x(), pos.y())
             if event.button() == Qt.LeftButton:
-                self._add_permanent_at(world[0], world[1])
+                # 与格栅解绑：直接采用仿射变换得到的连续 X（mm 精度取整），
+                # 不吸附格栅节点，避免栅格步长放大坐标偏差；Y 由系统按 ±Y 幅值成对生成。
+                self._add_permanent_pair_at(world[0])
             elif event.button() == Qt.RightButton:
-                self._remove_permanent_at(world[0], world[1])
+                self._remove_permanent_pair_near(pos)
 
     def on_view_move(self, event):
         if not self.pixmap_item:
@@ -597,6 +650,19 @@ class GridTab(QWidget):
         if not self.grid or not self.affine:
             return
 
+        # 永久墩点选：直接捕捉鼠标自由坐标（不吸附格栅方格），
+        # 用竖向虚线与 ±Y 预瞄圆点提示即将成对添加的位置。
+        if self.mode == MODE_PERMANENT:
+            if self.hover_item is not None:
+                self.hover_item.hide()
+            world_x, _ = self.affine.to_world(pos.x(), pos.y())
+            self._update_permanent_cursor(pos.x(), world_x)
+            self.status(
+                "永久墩点选：鼠标 X = {:.3f} m（自由坐标，不吸附格栅；"
+                "左键成对添加 ±{:.2f}）".format(
+                    world_x, abs(float(self.sp_y_amp.value()))))
+            return
+
         cell = self._cell_from_image(pos)
         if cell:
             _, _, rect = cell
@@ -609,6 +675,27 @@ class GridTab(QWidget):
                 and event.buttons() & Qt.LeftButton
                 and self.press_cell is not None):
             self._mark_at(pos, self.mode == MODE_MARK)
+
+    def _update_permanent_cursor(self, scene_x, world_x):
+        """绘制永久墩自由光标：鼠标 X 处竖线 + (X, ±Y) 两个预瞄点。"""
+        item = getattr(self, "permanent_cursor_item", None)
+        if item is None or not self.affine:
+            return
+        if self.scene.sceneRect().height() > 0:
+            scene_h = self.scene.sceneRect().height()
+        elif self.pixmap_item is not None:
+            scene_h = self.pixmap_item.boundingRect().height()
+        else:
+            scene_h = 0.0
+        y_amp = abs(float(self.sp_y_amp.value()))
+        path = QPainterPath()
+        path.moveTo(scene_x, 0.0)
+        path.lineTo(scene_x, scene_h)
+        for sign in (1.0, -1.0):
+            img = self.affine.to_image(world_x, sign * y_amp)
+            path.addEllipse(QPointF(img[0], img[1]), 6.0, 6.0)
+        item.setPath(path)
+        item.show()
 
     def on_view_release(self, event):
         # 无论是否提交成功，本次拖拽的原点都要清掉；
@@ -782,6 +869,8 @@ class GridTab(QWidget):
         self.forbid_path_item.setBrush(QBrush(QColor(0, 0, 0, 140)))
         self.scene.addItem(self.forbid_path_item)
         self._redraw_forbidden()
+        # 若当前处于永久墩点选模式，重绘后的格栅仍保持隐藏
+        self._set_grid_visible(self.mode != MODE_PERMANENT)
 
     def _redraw_forbidden(self):
         if not self.forbid_path_item or not self.grid or not self.affine:
@@ -864,6 +953,70 @@ class GridTab(QWidget):
         else:
             self.status("该位置已有永久墩（mm 精度去重），未重复添加")
 
+    def _add_permanent_pair_at(self, x):
+        """按 X 成对添加双排永久墩 (x, +Y)、(x, -Y)。
+
+        坐标与格栅解绑：X 取仿射变换的连续坐标（mm 精度），不吸附栅格节点；
+        Y 强制取界面「支墩 Y 幅值 (±)」，不受鼠标纵坐标影响。
+        """
+        if not self._require_grid():
+            return
+        x = round(float(x), 3)
+        y_amp = abs(float(self.sp_y_amp.value()))
+        points = [(x, y_amp), (x, -y_amp)]
+        violations = permanent_pier_violations(self.grid, points)
+        if violations:
+            self.status("永久墩位置不合法：{}".format(violations[0]))
+            QMessageBox.warning(
+                self, "永久墩位置不合法",
+                violations[0] + "\n永久墩按双排 ±{:.2f} 成对录入，任一点越界或落在"
+                "禁布栅格即整体拒绝，请重新点选。".format(y_amp))
+            return
+        added = self.grid.add_permanent_pier_pair(x, y_amp)
+        if added:
+            self._redraw_permanent()
+            columns = len({round(px, 3) for px, _ in self.grid.permanent_piers})
+            self.status(
+                "已添加双排永久墩：X={:.3f}（Y=±{:.2f}），共 {} 列 / {} 个"
+                "（自由坐标，不吸附格栅）".format(
+                    x, y_amp, columns, len(self.grid.permanent_piers)))
+        else:
+            self.status("该 X 列已有永久墩（mm 精度去重），未重复添加")
+
+    def _remove_permanent_pair_near(self, scene_pos):
+        """按图面像素距离命中最近永久墩，成对删除其所在 X 列。"""
+        if not self._require_grid() or not self.affine:
+            return
+        best_x = None
+        best_dist = PERMANENT_PICK_PX
+        for px, py in self.grid.permanent_piers:
+            img = self.affine.to_image(px, py)
+            dist = math.hypot(
+                float(scene_pos.x()) - img[0], float(scene_pos.y()) - img[1])
+            if dist <= best_dist:
+                best_dist = dist
+                best_x = px
+        if best_x is None:
+            self.status("该位置附近没有永久墩")
+            return
+        removed = self.grid.remove_permanent_pier_column(best_x, tol=1e-3)
+        if removed:
+            self._redraw_permanent()
+            self.status(
+                "已删除 X={:.3f} 整列永久墩（{} 个，剩余 {} 个）".format(
+                    float(best_x), removed, len(self.grid.permanent_piers)))
+
+    def finish_permanent_picking(self):
+        """「完成点选」按钮：退出永久墩标记模式并汇总已录入结果。"""
+        if self.mode != MODE_PERMANENT:
+            return
+        pairs = (self.grid.permanent_piers if self.grid else [])
+        columns = len({round(px, 3) for px, _ in pairs})
+        self.set_mode(MODE_NONE)
+        self.status(
+            "已完成永久墩点选：{} 列 / {} 个（Y=±{:.2f}，自由坐标）".format(
+                columns, len(pairs), abs(float(self.sp_y_amp.value()))))
+
     def _remove_permanent_at(self, x, y):
         """删除最近的永久墩（mm 精度命中）。"""
         if not self._require_grid():
@@ -876,18 +1029,14 @@ class GridTab(QWidget):
             self.status("该位置附近没有永久墩")
 
     def input_permanent_pier(self):
-        """手动输入工程坐标 X,Y 添加永久墩。"""
+        """手动输入工程坐标 X，成对添加 ±Y 双排永久墩。"""
         if not self._require_grid():
             return
         x, ok_x = QInputDialog.getDouble(
-            self, "录入永久墩坐标", "工程坐标 X (m)：", 0.0, -1e6, 1e6, 3)
+            self, "按 X 录入永久墩", "工程坐标 X (m)：", 0.0, -1e6, 1e6, 3)
         if not ok_x:
             return
-        y, ok_y = QInputDialog.getDouble(
-            self, "录入永久墩坐标", "工程坐标 Y (m)：", 0.0, -1e6, 1e6, 3)
-        if not ok_y:
-            return
-        self._add_permanent_at(x, y)
+        self._add_permanent_pair_at(x)
 
     def clear_permanent_piers(self):
         if not self._require_grid():
@@ -914,7 +1063,7 @@ class GridTab(QWidget):
             item.setPen(QPen(PERMANENT_COLOR, 2))
             item.setBrush(QBrush(PERMANENT_FILL))
             item.setZValue(30)
-            item.setToolTip("永久墩 P{}: X={:.2f}, Y={:.2f}".format(index, x, y))
+            item.setToolTip("永久墩 P{}: X={:.3f}, Y={:.2f}".format(index, x, y))
             self.scene.addItem(item)
             self.permanent_items.append(item)
 
