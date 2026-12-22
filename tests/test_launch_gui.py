@@ -7,6 +7,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -203,6 +205,37 @@ class TestM4RunWorker(unittest.TestCase):
         self.assertEqual(completed, [])
         self.assertEqual(failed, ["模型不可读"])
         self.assertIn("模型不可读", "\n".join(logs))
+
+
+class TestModelPreparationGate(unittest.TestCase):
+    def test_m4_waits_until_model_preparation_ends(self) -> None:
+        prepare = MidasPrepareWorker("bridge.mcb")
+        self.assertFalse(launch_gui._PREPARATION_DONE.is_set())
+        started: list[bool] = []
+        worker = M4RunWorker("T1", "bridge.mcb", "exchange")
+        result = SimpleNamespace(
+            response={"status": "completed"},
+            response_path=Path("AnalysisResponse_T1.json"),
+            progress_path=Path("AnalysisResponse_T1.progress.json"),
+        )
+
+        def fake_execute(*_args, **_kwargs):
+            started.append(True)
+            return result
+
+        with patch.object(launch_gui, "execute_m4_task", side_effect=fake_execute):
+            thread = threading.Thread(target=worker.run, daemon=True)
+            thread.start()
+            time.sleep(0.05)
+            self.assertEqual(started, [])
+            with patch.object(
+                launch_gui, "get_midas_session", return_value=Mock()
+            ):
+                prepare.run()
+            thread.join(5)
+
+        self.assertTrue(started)
+        self.assertTrue(launch_gui._PREPARATION_DONE.is_set())
 
 
 class TestM4AutoRunner(unittest.TestCase):

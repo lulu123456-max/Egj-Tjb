@@ -2,6 +2,7 @@
 """A/B 联调界面使用的模型校验和后台 M4 执行器。"""
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -25,6 +26,28 @@ from .performance_probe import probe_workers_for_run
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EXCHANGE_DIR = PROJECT_ROOT / "runs" / "exchange"
 DEFAULT_RUN_DIR = PROJECT_ROOT / "runs" / "launch_eval"
+PREPARATION_WAIT_S = 180.0
+
+_PREPARATION_LOCK = threading.Lock()
+_PREPARATION_ACTIVE = 0
+_PREPARATION_DONE = threading.Event()
+_PREPARATION_DONE.set()
+
+
+def _begin_preparation() -> None:
+    """标记一次模型准备开始；M4 需等准备完成后才能启动专用实例。"""
+    global _PREPARATION_ACTIVE
+    with _PREPARATION_LOCK:
+        _PREPARATION_ACTIVE += 1
+        _PREPARATION_DONE.clear()
+
+
+def _end_preparation() -> None:
+    global _PREPARATION_ACTIVE
+    with _PREPARATION_LOCK:
+        _PREPARATION_ACTIVE = max(0, _PREPARATION_ACTIVE - 1)
+        if _PREPARATION_ACTIVE == 0:
+            _PREPARATION_DONE.set()
 
 
 def _absolute_path(value: str | Path, base: Path = PROJECT_ROOT) -> Path:
@@ -155,6 +178,12 @@ class M4RunWorker(QThread):
         self.workers = None if workers is None else int(workers)
 
     def run(self) -> None:  # noqa: D401 - QThread API
+        if not _PREPARATION_DONE.is_set():
+            self.log.emit("等待 MIDAS 模型准备完成后再开始 M4...")
+            if not _PREPARATION_DONE.wait(timeout=PREPARATION_WAIT_S):
+                self.log.emit("等待 MIDAS 模型准备超时，继续 M4")
+            else:
+                self.log.emit("MIDAS 模型准备完成，开始 M4")
         self.log.emit(
             f"开始 M4 计算：任务 {self.task_id}，模型 {Path(self.model_path).name}"
         )
@@ -191,6 +220,7 @@ class MidasPrepareWorker(QThread):
     def __init__(self, model_path: str | Path, *, parent=None) -> None:
         super().__init__(parent)
         self.model_path = str(model_path)
+        _begin_preparation()
 
     def run(self) -> None:  # noqa: D401 - QThread API
         self.log.emit("正在准备 MIDAS 并打开模型...")
@@ -204,6 +234,8 @@ class MidasPrepareWorker(QThread):
         else:
             self.log.emit("MIDAS 已就绪，模型已打开")
             self.completed.emit(self.model_path)
+        finally:
+            _end_preparation()
 
 
 class M4AutoRunner(QObject):
