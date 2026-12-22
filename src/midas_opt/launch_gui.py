@@ -17,10 +17,10 @@ from .launch_eval import (
     RequestRunResult,
 )
 from .launch_parallel import (
-    DEFAULT_WORKERS,
     run_request_with_dedicated_workers,
 )
 from .midas_session import get_midas_session, log_event
+from .performance_probe import probe_workers_for_run
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EXCHANGE_DIR = PROJECT_ROOT / "runs" / "exchange"
@@ -58,7 +58,7 @@ def execute_m4_task(
     save_models: bool = True,
     analysis_timeout_s: float = 3600.0,
     table_timeout_s: float = 600.0,
-    workers: int = DEFAULT_WORKERS,
+    workers: int | None = None,
     start_attempts: int = 2,
     case_attempts: int = 2,
     progress: Callable[[str], None] | None = None,
@@ -68,6 +68,9 @@ def execute_m4_task(
     批处理会启动 ``workers`` 个独立的专用 MIDAS 实例，结束后只关闭本批
     启动的实例。所有实例预检失败时不会写出最终失败响应，方便修正连接后
     重试同一任务；单实例启动失败则由剩余实例继续完成整批。
+
+    ``workers=None`` 时先自动做一次性能探测，再使用探测推荐值；传入
+    正整数则跳过探测，直接按该数值执行。
     """
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -91,6 +94,14 @@ def execute_m4_task(
         )
 
     base_model = resolve_model_path(model_path)
+    if workers is None:
+        if progress is not None:
+            progress("未显式指定并行实例数，先自动进行性能探测...")
+        workers = probe_workers_for_run(base_model, progress=progress)
+    else:
+        workers = int(workers)
+        if workers < 1:
+            raise ValueError("并行实例数必须大于 0")
 
     def on_progress(index: int, total: int, result) -> None:
         if progress is None:
@@ -133,7 +144,7 @@ class M4RunWorker(QThread):
         exchange_dir: str | Path,
         *,
         run_dir: str | Path | None = None,
-        workers: int = DEFAULT_WORKERS,
+        workers: int | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -141,7 +152,7 @@ class M4RunWorker(QThread):
         self.model_path = str(model_path)
         self.exchange_dir = str(exchange_dir)
         self.run_dir = str(run_dir) if run_dir is not None else None
-        self.workers = int(workers)
+        self.workers = None if workers is None else int(workers)
 
     def run(self) -> None:  # noqa: D401 - QThread API
         self.log.emit(
@@ -216,7 +227,7 @@ class M4AutoRunner(QObject):
         task_id: str,
         exchange_dir: str | Path,
         model_path: str | Path,
-        workers: int = DEFAULT_WORKERS,
+        workers: int | None = None,
     ) -> bool:
         if self.busy:
             self.failed.emit("上一批 M4 计算尚未结束，请等待完成后再生成。")

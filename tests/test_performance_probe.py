@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import argparse
+import json
+import os
 import tempfile
 import threading
 import time
@@ -9,8 +11,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from src.midas_opt import performance_probe as probe_module
 from src.midas_opt.performance_probe import (
+    LATEST_RESULT_NAME,
     load_latest_probe_result,
+    probe_workers_for_run,
     recommended_workers_from_latest,
     run_performance_probe,
 )
@@ -253,8 +258,69 @@ class TestPerformanceProbe(unittest.TestCase):
         self.assertEqual(module._worker_count("3"), 3)
         with self.assertRaises(argparse.ArgumentTypeError):
             module._worker_count("0")
-        with patch.object(module, "recommended_workers_from_latest", return_value=2):
-            self.assertEqual(module._worker_count("auto"), 2)
+        self.assertIsNone(module._worker_count("auto"))
+
+    def test_probe_workers_for_run_returns_or_raises(self) -> None:
+        other = self.base.with_name("other.mcb")
+        other.write_bytes(b"other model")
+        with patch.object(
+            probe_module,
+            "run_performance_probe",
+            return_value={"recommended_workers": 2, "latest_path": "latest.json"},
+        ):
+            self.assertEqual(probe_workers_for_run(self.base), 2)
+        with patch.object(
+            probe_module,
+            "run_performance_probe",
+            return_value={
+                "recommended_workers": 0, "status": "failed",
+                "result_path": "probe.json",
+            },
+        ):
+            with self.assertRaises(RuntimeError):
+                probe_workers_for_run(other)
+
+    def test_probe_worker_cache_reused_and_manual_result_adopted(self) -> None:
+        latest = self.base.parent / LATEST_RESULT_NAME
+        resolved = self.base.resolve()
+
+        def fake_run(*_args, **_kwargs):
+            latest.write_text(
+                json.dumps({
+                    "model_path": str(resolved),
+                    "recommended_workers": 2,
+                    "latest_path": str(latest),
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            return {
+                "model_path": str(resolved),
+                "recommended_workers": 2,
+                "latest_path": str(latest),
+            }
+
+        with patch.object(
+            probe_module, "run_performance_probe", side_effect=fake_run
+        ) as run:
+            self.assertEqual(probe_workers_for_run(self.base), 2)
+            self.assertEqual(probe_workers_for_run(self.base), 2)
+            self.assertEqual(run.call_count, 1)
+
+            latest.write_text(
+                json.dumps({
+                    "model_path": str(resolved),
+                    "recommended_workers": 3,
+                    "latest_path": str(latest),
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            info = latest.stat()
+            os.utime(
+                latest,
+                ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000),
+            )
+            self.assertEqual(probe_workers_for_run(self.base), 3)
+            self.assertEqual(run.call_count, 1)
 
 
 if __name__ == "__main__":

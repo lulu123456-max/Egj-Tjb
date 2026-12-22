@@ -8,10 +8,9 @@
         --max-workers 4 --rounds 1
 
 探测会用当前已连接的 MAPI Key 自动申请临时 Key，只关闭本次启动的
-专用 MIDAS 实例；不会关闭或复用已有 MIDAS 窗口。结果写入
-``runs/probe/performance_probe_latest.json``，可被：
-    scripts/run_launch_request.py --workers auto
-直接使用。
+专用 MIDAS 实例；不会关闭或复用已有 MIDAS 窗口。M4 计算默认会自动
+执行这项探测；本 CLI 用于手动查看/刷新。结果写入
+``runs/probe/performance_probe_latest.json``。
 """
 from __future__ import annotations
 
@@ -124,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     if result.get("result_path"):
         print(f"result={result['result_path']}", flush=True)
         print(f"latest={result['latest_path']}", flush=True)
-        print("M4 可直接使用：--workers auto", flush=True)
+        print("M4 默认会自动执行该探测；显式传 --workers N 可跳过", flush=True)
     if result["status"] == "failed":
         return 1
     return 0

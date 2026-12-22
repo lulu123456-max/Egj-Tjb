@@ -38,6 +38,9 @@ DEFAULT_SOLVE_TIMEOUT_S = 900.0
 RESOURCE_INTERVAL_S = 0.5
 MIDAS_PROCESS_NAMES = {"cvlw.exe", "cvl.exe", "cvlwnx.exe"}
 
+_AUTO_PROBE_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
+_AUTO_PROBE_CACHE_LOCK = threading.Lock()
+
 
 def _now() -> datetime:
     return datetime.now().astimezone()
@@ -267,6 +270,31 @@ def _existing_snapshot(
         return []
 
 
+def _mtime_ns(path: str | Path) -> int:
+    try:
+        return int(Path(path).stat().st_mtime_ns)
+    except OSError:
+        return 0
+
+
+def _load_probe_file(path: str | Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _result_matches_model(result: Mapping[str, Any], model: Path) -> bool:
+    raw = result.get("model_path")
+    if not raw:
+        return False
+    try:
+        return Path(str(raw)).expanduser().resolve() == model
+    except OSError:
+        return False
+
+
 def load_latest_probe_result(
     output_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
@@ -283,7 +311,7 @@ def load_latest_probe_result(
 def recommended_workers_from_latest(
     output_dir: str | Path | None = None,
 ) -> int:
-    """给 #39 直接取用；没有有效探测结果时抛出 ValueError。"""
+    """读取最近一次探测的推荐值；自动 M4 路径会现场探测，本函数供手动复用。"""
     result = load_latest_probe_result(output_dir)
     if result is None:
         raise ValueError(
@@ -293,6 +321,97 @@ def recommended_workers_from_latest(
     if not isinstance(value, (int, float)) or int(value) < 1:
         raise ValueError("最新性能探测结果没有可用的推荐 worker 数")
     return int(value)
+
+
+def probe_workers_for_run(
+    model_path: str | Path = DEFAULT_MODEL_PATH,
+    *,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    rounds: int = DEFAULT_ROUNDS,
+    reserve_workers: int = 0,
+    progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    """M4 自动执行前的性能探测；返回可直接使用的 worker 数。
+
+    与 CLI/独立窗口共用 ``run_performance_probe``。没有测到稳定实例时
+    抛出 RuntimeError，而不是悄悄退回默认值。
+
+    同一个 Python 进程里，首次自动调用会真正探测；之后相同模型和探测
+    参数直接复用结果。若用户手动刷新了更新的探测结果，下一次自动调用
+    会采用更新后的推荐值，而不是重新跑探测。遗传算法多次调用 M4 时
+    不会每个个体都重新探测。
+    """
+    model = Path(model_path).expanduser().resolve()
+    try:
+        model_stat = model.stat()
+    except OSError:
+        model_identity = None
+    else:
+        model_identity = (str(model), model_stat.st_mtime_ns, model_stat.st_size)
+    cache_key = (
+        (model_identity, int(max_workers), int(rounds), int(reserve_workers))
+        if model_identity is not None else None
+    )
+    if cache_key is not None:
+        with _AUTO_PROBE_CACHE_LOCK:
+            cached = _AUTO_PROBE_CACHE.get(cache_key)
+            cached = dict(cached) if cached is not None else None
+        if cached is not None:
+            latest_path = Path(cached.get("latest_path") or "")
+            latest_mtime = _mtime_ns(latest_path)
+            if latest_mtime > int(cached.get("latest_mtime_ns") or 0):
+                latest = _load_probe_file(latest_path)
+                if latest is not None and _result_matches_model(latest, model):
+                    value = latest.get("recommended_workers")
+                    if isinstance(value, (int, float)) and int(value) >= 1:
+                        workers = int(value)
+                        cached["workers"] = workers
+                        cached["latest_mtime_ns"] = latest_mtime
+                        with _AUTO_PROBE_CACHE_LOCK:
+                            _AUTO_PROBE_CACHE[cache_key] = cached
+                        if progress is not None:
+                            progress(
+                                f"检测到更新的性能探测结果，采用推荐 {workers} 个 worker"
+                            )
+                        return workers
+            if progress is not None:
+                progress(
+                    f"复用本程序已探测的推荐 worker：{cached.get('workers')}"
+                )
+            return int(cached["workers"])
+
+    result = run_performance_probe(
+        model_path,
+        max_workers=max_workers,
+        rounds=rounds,
+        reserve_workers=reserve_workers,
+        progress=progress,
+        cancel_event=cancel_event,
+    )
+    workers = int(result.get("recommended_workers") or 0)
+    if workers < 1:
+        detail = result.get("result_path") or result.get("latest_path") or ""
+        raise RuntimeError(
+            f"自动性能探测未测到可用并发（status={result.get('status')}）"
+            + (f"；结果文件：{detail}" if detail else "")
+        )
+    latest_path_value = result.get("latest_path") or str(
+        DEFAULT_PROBE_DIR / LATEST_RESULT_NAME
+    )
+    if cache_key is not None:
+        with _AUTO_PROBE_CACHE_LOCK:
+            _AUTO_PROBE_CACHE[cache_key] = {
+                "workers": workers,
+                "latest_path": latest_path_value,
+                "latest_mtime_ns": _mtime_ns(Path(latest_path_value)),
+            }
+    if progress is not None:
+        progress(
+            f"自动性能探测完成：推荐 {workers} 个 worker"
+            + (f"；结果 {result['latest_path']}" if result.get("latest_path") else "")
+        )
+    return workers
 
 
 def run_performance_probe(
@@ -680,6 +799,7 @@ __all__ = [
     "SystemResourceMonitor",
     "detect_midas_processes",
     "load_latest_probe_result",
+    "probe_workers_for_run",
     "recommended_workers_from_latest",
     "run_performance_probe",
     "sample_resources",

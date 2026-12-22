@@ -81,6 +81,8 @@ class TestExecuteM4Preflight(unittest.TestCase):
             model.write_bytes(b"not-a-real-model")
 
             with patch.object(
+                launch_gui, "probe_workers_for_run", return_value=2
+            ), patch.object(
                 launch_gui,
                 "run_request_with_dedicated_workers",
                 side_effect=RuntimeError("MIDAS 未连接"),
@@ -104,6 +106,8 @@ class TestExecuteM4Preflight(unittest.TestCase):
             model.write_bytes(b"not-a-real-model")
             sentinel = object()
             with patch.object(
+                launch_gui, "probe_workers_for_run"
+            ) as probe, patch.object(
                 launch_gui,
                 "run_request_with_dedicated_workers",
                 return_value=sentinel,
@@ -117,6 +121,35 @@ class TestExecuteM4Preflight(unittest.TestCase):
         kwargs = runner.call_args.kwargs
         self.assertEqual(kwargs["workers"], 3)
         self.assertFalse(kwargs["save_models"])
+        probe.assert_not_called()
+
+    def test_execute_auto_probes_when_workers_not_given(self):
+        payload = _sample_payload()
+        task_id = payload["task_id"]
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            exchange = base / "exchange"
+            exchange.mkdir()
+            _write_request(exchange / request_filename(task_id), payload)
+            model = base / "bridge.mcb"
+            model.write_bytes(b"not-a-real-model")
+            sentinel = object()
+            with patch.object(
+                launch_gui, "probe_workers_for_run", return_value=2
+            ) as probe, patch.object(
+                launch_gui,
+                "run_request_with_dedicated_workers",
+                return_value=sentinel,
+            ) as runner:
+                outcome = execute_m4_task(
+                    task_id, model, exchange,
+                    run_dir=base / "run", save_models=False,
+                )
+
+        self.assertIs(outcome, sentinel)
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[0], model.resolve())
+        self.assertEqual(runner.call_args.kwargs["workers"], 2)
 
 
 class TestM4RunWorker(unittest.TestCase):
@@ -128,7 +161,7 @@ class TestM4RunWorker(unittest.TestCase):
 
         def fake_execute(
             task_id, model_path, exchange_dir, *,
-            run_dir=None, workers=2, progress=None,
+            run_dir=None, workers=None, progress=None,
         ):
             calls.append((task_id, model_path, exchange_dir, run_dir, workers))
             if progress:
@@ -146,7 +179,7 @@ class TestM4RunWorker(unittest.TestCase):
         with patch.object(launch_gui, "execute_m4_task", side_effect=fake_execute):
             worker.run()
 
-        self.assertEqual(calls, [("T1", "bridge.mcb", "exchange", "run-root", 2)])
+        self.assertEqual(calls, [("T1", "bridge.mcb", "exchange", "run-root", None)])
         self.assertEqual(len(completed), 1)
         self.assertEqual(completed[0].response["status"], "partial_completed")
         self.assertEqual(failed, [])
@@ -169,6 +202,26 @@ class TestM4RunWorker(unittest.TestCase):
         self.assertEqual(completed, [])
         self.assertEqual(failed, ["模型不可读"])
         self.assertIn("模型不可读", "\n".join(logs))
+
+
+class TestM4AutoRunner(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_default_start_requests_auto_workers(self) -> None:
+        runner = launch_gui.M4AutoRunner()
+        fake_worker = Mock()
+        with patch.object(
+            launch_gui, "M4RunWorker", return_value=fake_worker
+        ) as worker_cls, patch.object(
+            launch_gui, "resolve_model_path",
+            return_value=Path("C:/models/bridge.mcb"),
+        ):
+            self.assertTrue(runner.start("T1", "exchange", "bridge.mcb"))
+
+        self.assertIsNone(worker_cls.call_args.kwargs["workers"])
+        fake_worker.start.assert_called_once()
 
 
 class _FakeMapiClient:

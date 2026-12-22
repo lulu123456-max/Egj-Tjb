@@ -176,6 +176,7 @@ class PerformanceProbeWindow(QWidget):
         hint = QLabel(
             "探测只使用自己启动的专用 MIDAS 实例，不会关闭或复用已有窗口；"
             "每个实例只打开探测模型副本并做一次 /doc/Anal，不跑 50 案。"
+            "程序进程首次 M4 会自动执行这项探测，后续复用推荐值。"
         )
         hint.setWordWrap(True)
         root.addWidget(hint)

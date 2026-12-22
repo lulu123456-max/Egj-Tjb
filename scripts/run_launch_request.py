@@ -32,23 +32,19 @@ from midas_opt.launch_geometry import LaunchModelError, ModelLaunchProfile  # no
 from midas_opt.launch_parallel import (  # noqa: E402
     DEFAULT_CASE_ATTEMPTS,
     DEFAULT_START_ATTEMPTS,
-    DEFAULT_WORKERS,
     run_request_with_dedicated_workers,
 )
-from midas_opt.performance_probe import recommended_workers_from_latest  # noqa: E402
+from midas_opt.performance_probe import probe_workers_for_run  # noqa: E402
 
 
 def _description() -> str:
     return """A 侧 M4 批处理：逐案重建模型、MIDAS 求解并回填六项应力。"""
 
 
-def _worker_count(value: str) -> int:
+def _worker_count(value: str) -> int | None:
     text = str(value).strip().lower()
     if text == "auto":
-        try:
-            return recommended_workers_from_latest()
-        except ValueError as exc:
-            raise argparse.ArgumentTypeError(str(exc)) from exc
+        return None
     try:
         count = int(text)
     except ValueError as exc:
@@ -80,9 +76,10 @@ def main(argv: list[str] | None = None) -> int:
         help="每案 BeamStress 导表超时时间（秒）",
     )
     parser.add_argument(
-        "--workers", type=_worker_count, default=DEFAULT_WORKERS,
+        "--workers", type=_worker_count, default=None,
         metavar="N|auto",
-        help="并行专用 MIDAS 实例数（默认 2；auto 使用最新性能探测推荐值）",
+        help="并行专用 MIDAS 实例数；不传或 auto 时自动做性能探测，"
+             "显式传正整数则跳过探测",
     )
     parser.add_argument(
         "--start-attempts", type=int, default=DEFAULT_START_ATTEMPTS,
@@ -106,6 +103,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"请求/模型配置错误：{exc}", file=sys.stderr, flush=True)
         return 2
 
+    workers = args.workers
+    if workers is None:
+        print("未显式指定并行实例数，开始自动性能探测...", flush=True)
+        try:
+            workers = probe_workers_for_run(
+                base_model,
+                progress=lambda message: print(message, flush=True),
+            )
+        except Exception as exc:  # noqa: BLE001 - 自动探测失败要阻止批处理继续
+            print(
+                f"自动性能探测失败：{type(exc).__name__}: {exc}",
+                file=sys.stderr, flush=True,
+            )
+            return 2
+        print(f"自动性能探测推荐 {workers} 个并行实例", flush=True)
+
     try:
         def on_progress(index: int, total: int, result) -> None:
             case = request.cases[index - 1]
@@ -123,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             request,
             base_model,
             profile=profile,
-            workers=args.workers,
+            workers=workers,
             exchange_dir=args.exchange_dir,
             run_dir=args.run_dir,
             save_models=args.save_models,
