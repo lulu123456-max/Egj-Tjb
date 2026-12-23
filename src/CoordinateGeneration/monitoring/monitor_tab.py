@@ -6,7 +6,7 @@ import math
 import os
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QRectF
+from PyQt5.QtCore import Qt, QRectF, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPen
 from PyQt5.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QGroupBox, QHBoxLayout,
@@ -80,6 +80,8 @@ class FitnessBarWidget(QWidget):
 
 class MonitorTab(QWidget):
     """监控页：显示一个任务的数据交换链路与 MIDAS 计算进度。"""
+
+    snapshot_ready = pyqtSignal(object)  # TaskSnapshot，供自动优化编排器接管
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -160,6 +162,24 @@ class MonitorTab(QWidget):
         chart_layout.addWidget(self.chart)
         root.addWidget(chart_group)
 
+        # ---- 自动优化推荐方案（三方案） ----
+        self.reco_group = QGroupBox("推荐方案（力学好且墩最少 / 力学最优 / 支墩最少）")
+        reco_layout = QVBoxLayout(self.reco_group)
+        self.lbl_reco_reason = QLabel("")
+        self.lbl_reco_reason.setWordWrap(True)
+        reco_layout.addWidget(self.lbl_reco_reason)
+        self.reco_table = QTableWidget(0, 6)
+        self.reco_table.setHorizontalHeaderLabels([
+            "类型", "临时墩数", "适应度", "导梁组合", "主拱组合", "间距极差(m)",
+        ])
+        self.reco_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.reco_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.reco_table.verticalHeader().setVisible(False)
+        self.reco_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        reco_layout.addWidget(self.reco_table)
+        self.reco_group.setVisible(False)
+        root.addWidget(self.reco_group)
+
         footer = QHBoxLayout()
         self.lbl_warn = QLabel("")
         self.lbl_warn.setWordWrap(True)
@@ -217,6 +237,7 @@ class MonitorTab(QWidget):
 
     def on_snapshot(self, snapshot: TaskSnapshot):
         self._snapshot = snapshot
+        self.snapshot_ready.emit(snapshot)
         self.lbl_status.setText("{} · {}".format(snapshot.task_id, snapshot.overall_status))
         self.lbl_counts.setText(
             "总计 {} · 完成 {} · 失败 {} · 计算中 {} · 排队 {}".format(
@@ -273,6 +294,47 @@ class MonitorTab(QWidget):
     @staticmethod
     def _fmt_metric(case: CaseSnapshot, key: str) -> str:
         value = case.metrics.get(key)
+        if value is None:
+            return "—"
+        if isinstance(value, dict):
+            value = value.get("value")
+        try:
+            return "{:.1f}".format(float(value))
+        except (TypeError, ValueError):
+            return str(value)
+
+    def set_recommendation(self, payload: dict):
+        """展示自动优化结束后的三方案推荐结果。"""
+        if not payload:
+            self.reco_group.setVisible(False)
+            return
+        schemes = payload.get("schemes", [])
+        main_reason = (schemes[0].get("reason") if schemes else "")
+        self.lbl_reco_reason.setText(
+            "共迭代 {} 代，终止原因：{}；{}；推荐方案已写入 {}".format(
+                payload.get("generations", 0),
+                payload.get("stop_reason", "—"),
+                main_reason,
+                payload.get("recommendation_path", "推荐方案 JSON"),
+            )
+        )
+        self.reco_table.setRowCount(len(schemes))
+        for row, scheme in enumerate(schemes):
+            indicators = scheme.get("indicators", {})
+            values = [
+                scheme.get("label", ""),
+                str(scheme.get("pier_count", "—")),
+                "{:.4f}".format(scheme.get("fitness", float("inf"))),
+                self._fmt_value(indicators.get("guide_combined")),
+                self._fmt_value(indicators.get("arch_combined")),
+                "{:.2f}".format(scheme.get("spacing_spread", 0.0)),
+            ]
+            for column, value in enumerate(values):
+                self.reco_table.setItem(row, column, QTableWidgetItem(value))
+        self.reco_group.setVisible(True)
+
+    @staticmethod
+    def _fmt_value(value):
         if value is None:
             return "—"
         if isinstance(value, dict):
