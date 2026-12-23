@@ -2,6 +2,7 @@
 """A/B 联调界面使用的模型校验和后台 M4 执行器。"""
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -17,14 +18,36 @@ from .launch_eval import (
     RequestRunResult,
 )
 from .launch_parallel import (
-    DEFAULT_WORKERS,
     run_request_with_dedicated_workers,
 )
 from .midas_session import get_midas_session, log_event
+from .performance_probe import probe_workers_for_run
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EXCHANGE_DIR = PROJECT_ROOT / "runs" / "exchange"
 DEFAULT_RUN_DIR = PROJECT_ROOT / "runs" / "launch_eval"
+PREPARATION_WAIT_S = 180.0
+
+_PREPARATION_LOCK = threading.Lock()
+_PREPARATION_ACTIVE = 0
+_PREPARATION_DONE = threading.Event()
+_PREPARATION_DONE.set()
+
+
+def _begin_preparation() -> None:
+    """标记一次模型准备开始；M4 需等准备完成后才能启动专用实例。"""
+    global _PREPARATION_ACTIVE
+    with _PREPARATION_LOCK:
+        _PREPARATION_ACTIVE += 1
+        _PREPARATION_DONE.clear()
+
+
+def _end_preparation() -> None:
+    global _PREPARATION_ACTIVE
+    with _PREPARATION_LOCK:
+        _PREPARATION_ACTIVE = max(0, _PREPARATION_ACTIVE - 1)
+        if _PREPARATION_ACTIVE == 0:
+            _PREPARATION_DONE.set()
 
 
 def _absolute_path(value: str | Path, base: Path = PROJECT_ROOT) -> Path:
@@ -58,7 +81,7 @@ def execute_m4_task(
     save_models: bool = True,
     analysis_timeout_s: float = 3600.0,
     table_timeout_s: float = 600.0,
-    workers: int = DEFAULT_WORKERS,
+    workers: int | None = None,
     start_attempts: int = 2,
     case_attempts: int = 2,
     progress: Callable[[str], None] | None = None,
@@ -68,6 +91,9 @@ def execute_m4_task(
     批处理会启动 ``workers`` 个独立的专用 MIDAS 实例，结束后只关闭本批
     启动的实例。所有实例预检失败时不会写出最终失败响应，方便修正连接后
     重试同一任务；单实例启动失败则由剩余实例继续完成整批。
+
+    ``workers=None`` 时先自动做一次性能探测，再使用探测推荐值；传入
+    正整数则跳过探测，直接按该数值执行。
     """
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -91,6 +117,14 @@ def execute_m4_task(
         )
 
     base_model = resolve_model_path(model_path)
+    if workers is None:
+        if progress is not None:
+            progress("未显式指定并行实例数，先自动进行快速性能估算...")
+        workers = probe_workers_for_run(base_model, progress=progress)
+    else:
+        workers = int(workers)
+        if workers < 1:
+            raise ValueError("并行实例数必须大于 0")
 
     def on_progress(index: int, total: int, result) -> None:
         if progress is None:
@@ -133,7 +167,7 @@ class M4RunWorker(QThread):
         exchange_dir: str | Path,
         *,
         run_dir: str | Path | None = None,
-        workers: int = DEFAULT_WORKERS,
+        workers: int | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -141,9 +175,15 @@ class M4RunWorker(QThread):
         self.model_path = str(model_path)
         self.exchange_dir = str(exchange_dir)
         self.run_dir = str(run_dir) if run_dir is not None else None
-        self.workers = int(workers)
+        self.workers = None if workers is None else int(workers)
 
     def run(self) -> None:  # noqa: D401 - QThread API
+        if not _PREPARATION_DONE.is_set():
+            self.log.emit("等待 MIDAS 模型准备完成后再开始 M4...")
+            if not _PREPARATION_DONE.wait(timeout=PREPARATION_WAIT_S):
+                self.log.emit("等待 MIDAS 模型准备超时，继续 M4")
+            else:
+                self.log.emit("MIDAS 模型准备完成，开始 M4")
         self.log.emit(
             f"开始 M4 计算：任务 {self.task_id}，模型 {Path(self.model_path).name}"
         )
@@ -180,6 +220,7 @@ class MidasPrepareWorker(QThread):
     def __init__(self, model_path: str | Path, *, parent=None) -> None:
         super().__init__(parent)
         self.model_path = str(model_path)
+        _begin_preparation()
 
     def run(self) -> None:  # noqa: D401 - QThread API
         self.log.emit("正在准备 MIDAS 并打开模型...")
@@ -193,6 +234,8 @@ class MidasPrepareWorker(QThread):
         else:
             self.log.emit("MIDAS 已就绪，模型已打开")
             self.completed.emit(self.model_path)
+        finally:
+            _end_preparation()
 
 
 class M4AutoRunner(QObject):
@@ -216,7 +259,7 @@ class M4AutoRunner(QObject):
         task_id: str,
         exchange_dir: str | Path,
         model_path: str | Path,
-        workers: int = DEFAULT_WORKERS,
+        workers: int | None = None,
     ) -> bool:
         if self.busy:
             self.failed.emit("上一批 M4 计算尚未结束，请等待完成后再生成。")

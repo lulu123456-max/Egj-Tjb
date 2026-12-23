@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,6 +84,8 @@ class TestExecuteM4Preflight(unittest.TestCase):
             model.write_bytes(b"not-a-real-model")
 
             with patch.object(
+                launch_gui, "probe_workers_for_run", return_value=2
+            ), patch.object(
                 launch_gui,
                 "run_request_with_dedicated_workers",
                 side_effect=RuntimeError("MIDAS 未连接"),
@@ -104,6 +109,8 @@ class TestExecuteM4Preflight(unittest.TestCase):
             model.write_bytes(b"not-a-real-model")
             sentinel = object()
             with patch.object(
+                launch_gui, "probe_workers_for_run"
+            ) as probe, patch.object(
                 launch_gui,
                 "run_request_with_dedicated_workers",
                 return_value=sentinel,
@@ -117,6 +124,35 @@ class TestExecuteM4Preflight(unittest.TestCase):
         kwargs = runner.call_args.kwargs
         self.assertEqual(kwargs["workers"], 3)
         self.assertFalse(kwargs["save_models"])
+        probe.assert_not_called()
+
+    def test_execute_auto_probes_when_workers_not_given(self):
+        payload = _sample_payload()
+        task_id = payload["task_id"]
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            exchange = base / "exchange"
+            exchange.mkdir()
+            _write_request(exchange / request_filename(task_id), payload)
+            model = base / "bridge.mcb"
+            model.write_bytes(b"not-a-real-model")
+            sentinel = object()
+            with patch.object(
+                launch_gui, "probe_workers_for_run", return_value=2
+            ) as probe, patch.object(
+                launch_gui,
+                "run_request_with_dedicated_workers",
+                return_value=sentinel,
+            ) as runner:
+                outcome = execute_m4_task(
+                    task_id, model, exchange,
+                    run_dir=base / "run", save_models=False,
+                )
+
+        self.assertIs(outcome, sentinel)
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[0], model.resolve())
+        self.assertEqual(runner.call_args.kwargs["workers"], 2)
 
 
 class TestM4RunWorker(unittest.TestCase):
@@ -128,7 +164,7 @@ class TestM4RunWorker(unittest.TestCase):
 
         def fake_execute(
             task_id, model_path, exchange_dir, *,
-            run_dir=None, workers=2, progress=None,
+            run_dir=None, workers=None, progress=None,
         ):
             calls.append((task_id, model_path, exchange_dir, run_dir, workers))
             if progress:
@@ -146,7 +182,7 @@ class TestM4RunWorker(unittest.TestCase):
         with patch.object(launch_gui, "execute_m4_task", side_effect=fake_execute):
             worker.run()
 
-        self.assertEqual(calls, [("T1", "bridge.mcb", "exchange", "run-root", 2)])
+        self.assertEqual(calls, [("T1", "bridge.mcb", "exchange", "run-root", None)])
         self.assertEqual(len(completed), 1)
         self.assertEqual(completed[0].response["status"], "partial_completed")
         self.assertEqual(failed, [])
@@ -169,6 +205,57 @@ class TestM4RunWorker(unittest.TestCase):
         self.assertEqual(completed, [])
         self.assertEqual(failed, ["模型不可读"])
         self.assertIn("模型不可读", "\n".join(logs))
+
+
+class TestModelPreparationGate(unittest.TestCase):
+    def test_m4_waits_until_model_preparation_ends(self) -> None:
+        prepare = MidasPrepareWorker("bridge.mcb")
+        self.assertFalse(launch_gui._PREPARATION_DONE.is_set())
+        started: list[bool] = []
+        worker = M4RunWorker("T1", "bridge.mcb", "exchange")
+        result = SimpleNamespace(
+            response={"status": "completed"},
+            response_path=Path("AnalysisResponse_T1.json"),
+            progress_path=Path("AnalysisResponse_T1.progress.json"),
+        )
+
+        def fake_execute(*_args, **_kwargs):
+            started.append(True)
+            return result
+
+        with patch.object(launch_gui, "execute_m4_task", side_effect=fake_execute):
+            thread = threading.Thread(target=worker.run, daemon=True)
+            thread.start()
+            time.sleep(0.05)
+            self.assertEqual(started, [])
+            with patch.object(
+                launch_gui, "get_midas_session", return_value=Mock()
+            ):
+                prepare.run()
+            thread.join(5)
+
+        self.assertTrue(started)
+        self.assertTrue(launch_gui._PREPARATION_DONE.is_set())
+
+
+class TestM4AutoRunner(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_default_start_requests_auto_workers(self) -> None:
+        runner = launch_gui.M4AutoRunner()
+        fake_worker = Mock()
+        with patch.object(
+            launch_gui, "M4RunWorker", return_value=fake_worker
+        ) as worker_cls, patch.object(
+            launch_gui, "resolve_model_path",
+            return_value=Path("C:/models/bridge.mcb"),
+        ):
+            self.assertTrue(runner.start("T1", "exchange", "bridge.mcb"))
+
+        self.assertIsNone(worker_cls.call_args.kwargs["workers"])
+        fake_worker.start.assert_called_once()
 
 
 class _FakeMapiClient:
@@ -243,6 +330,33 @@ class TestMidasSession(unittest.TestCase):
         process.wait.assert_called_once()
         self.assertIsNone(session._process)
         self.assertIsNone(session._config)
+
+    @patch("src.midas_opt.midas_session.read_api_model")
+    def test_prepare_model_opens_clean_copy_without_old_results(self, read_api_model):
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / "bridge.mcb"
+            original.write_bytes(b"model-bytes")
+            (Path(directory) / "bridge.CA6").write_bytes(b"old-result")
+            config = MapiConfig(key="old-key")
+            session = MidasSession(
+                config_loader=lambda: config,
+                client_factory=lambda item: _FakeMapiClient(item, {"old-key"}),
+            )
+            session._ensure_connected_locked = Mock(return_value=config)
+
+            returned = session.prepare_model(original)
+
+        self.assertIs(returned, config)
+        read_api_model.assert_called_once()
+        clean_path = Path(read_api_model.call_args.args[1])
+        self.assertNotEqual(clean_path.resolve(), original.resolve())
+        self.assertEqual(clean_path.name, "bridge.mcb")
+        self.assertEqual(clean_path.read_bytes(), b"model-bytes")
+        self.assertEqual(
+            sorted(path.name for path in clean_path.parent.iterdir()),
+            ["bridge.mcb"],
+        )
+        shutil.rmtree(clean_path.parent, ignore_errors=True)
 
 
 class TestMidasPrepareWorker(unittest.TestCase):
