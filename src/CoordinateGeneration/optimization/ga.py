@@ -51,10 +51,15 @@ from ..grid_modeling.grid_model import (
     anchor_allocations,
     anchor_bounds,
     anchor_candidate_xs,
+    anchor_feasible_allocations,
+    anchor_segment_counts,
+    anchor_segment_table,
     anchor_x_columns,
     available_x_intervals,
+    decode_anchor_counts,
     drop_conflicting_end_columns,
     permanent_forbidden_x_bands,
+    support_spacing_stats,
 )
 from .config import default_fitness_config
 from .fitness import calculate_fitness
@@ -403,6 +408,9 @@ class GeneticSolver:
     - ``p_count`` 变异中“改变墩个数（x 列数 ±1）”所占比例，默认 0.25；
     - ``n_min`` / ``n_max`` x 方向列数上下限（个数基因的取值范围）；
     - ``sigma_y`` y 变异步长（m）；``sigma_x`` x 变异步长（m）；
+    - ``spacing_tol`` 临时墩间距差容许值（m，默认 2.0）：有永久墩的
+      锚点模式下，全线相邻支承间距极差不超过该值；无满足方案时自动
+      放宽为极差最小的方案并在 ``column_hint`` 提示；
     - ``seed`` 随机种子；``min_spacing`` 最小墩间距（m）；
     - ``y_amp`` 固定的横向幅值（m）。传入后初始种群、修复、交叉、变异
       全程保持 y = ±y_amp（与 GridModel.combination_candidate_points 一致）；
@@ -472,6 +480,14 @@ class GeneticSolver:
         self.anchor_xs = (anchor_bounds(self.x_lo, self.x_hi,
                                         self.permanent_x_cols)
                           if self.permanent_x_cols else None)
+        # 「临时墩间距差容许值」（m）：全线相邻支承间距极差上限
+        self.spacing_tol = max(0.0, float(self.ga.get("spacing_tol", 2.0)))
+        # 段基因可行池（锚点模式）：段级可行表 + 全部合法 counts 向量
+        self.segment_table = None
+        self.feasible_allocations = []
+        self.spacing_tol_relaxed = False
+        self._pool_key = None
+        self._pool_meta = {}
         self.anchor_allocations = []
         self.best_allocation = None
 
@@ -482,19 +498,20 @@ class GeneticSolver:
                               if self.available_x else None)
 
         if self.anchor_xs is not None:
-            # 在 [n_min, n_max] 内自动寻优目标间距，使各段间距极差最小
-            self.anchor_allocations, adjusted = anchor_allocations(
-                self.anchor_xs, self.min_spacing, self.n_min, self.n_max,
-                max_candidates=200)
-            if not self.anchor_allocations:
+            # 段级可行表枚举全部合法 counts（含禁区 / 欧氏距离 / 间距差容许值）
+            pool = self._segment_pool()
+            if not pool:
                 raise ValueError(
                     "有效区域不足：扣除永久墩避让范围（最小间距 {:.2f} m）后，"
                     "无法容纳任何临时墩列".format(self.min_spacing))
+            self.anchor_allocations = list(pool)
             self.best_allocation = self.anchor_allocations[0]
-            self._feasible_n = sorted({c["total"] for c in self.anchor_allocations})
+            self._feasible_n = sorted({c["total"] for c in pool})
             self.effective_n_min = min(self._feasible_n)
             self.effective_n_max = max(self._feasible_n)
-            self.n_min_adjusted = bool(adjusted or self.effective_n_min < self.n_min)
+            adjusted = bool(self._pool_meta.get("adjusted")
+                            or self.effective_n_min < self.n_min)
+            self.n_min_adjusted = adjusted
         else:
             # 可行列数按主可用段决定；有效区域不足时自动降列（允许低于 n_min）
             self._feasible_n = self._feasible_n_for(self._main_segment)
@@ -513,6 +530,12 @@ class GeneticSolver:
                 "最少列数由 {} 自动降为 {}（最多 {} 列）".format(
                     self.min_spacing, self.n_min,
                     self.effective_n_min, self.effective_n_max))
+        if self.anchor_xs is not None and self.spacing_tol_relaxed:
+            note = (
+                "相邻支承间距极差容许值 {:.2f} m 无可行解，已自动放宽并取"
+                "极差最小的方案".format(self.spacing_tol))
+            self.column_hint = (self.column_hint + "；" + note
+                                if self.column_hint else note)
         self.repair_failures = 0
 
         self.pop = []
@@ -524,6 +547,114 @@ class GeneticSolver:
         self._case_to_index = {}        # case_id -> 种群下标
 
         self.init_population()
+
+    # ---------------- 段基因 / 段级可行池（锚点模式） ----------------
+    def _segment_pool(self, a=None):
+        """返回锚点模式的段级可行池（按幅值缓存，a 变化时才重建）。
+
+        池中每个候选是一组 ``counts`` 段基因向量，已由段级可行表保证
+        禁区、永久墩欧氏距离、最小间距与间距差容许值全部满足。
+        """
+        if self.anchor_xs is None:
+            return []
+        a = (self.y_amp if self.fixed_yamp else
+             (float(a) if a is not None else (self.a_min + self.a_max) / 2.0))
+        key = round(a, 6)
+        if self._pool_key != key:
+            self.segment_table = anchor_segment_table(
+                self.grid, self.anchor_xs, a, self.min_spacing,
+                self.permanent_piers)
+            pool, meta = anchor_feasible_allocations(
+                self.anchor_xs, self.segment_table, self.n_min, self.n_max,
+                spacing_tol=self.spacing_tol, max_candidates=200)
+            self.feasible_allocations = pool
+            self.spacing_tol_relaxed = bool(meta.get("tol_relaxed"))
+            self._pool_meta = meta
+            self._pool_key = key
+        return self.feasible_allocations
+
+    def _exploration_prob(self):
+        """全局重采样（强探索）概率：随代数从 0.20 线性退火到 0.05。"""
+        ratio = min(1.0, float(self.gen) / max(1, self.max_gen))
+        return 0.20 - 0.15 * ratio
+
+    def _counts_of(self, ind):
+        """由个体 xs 无损反推段基因 ``counts``。"""
+        if self.anchor_xs is None:
+            return None
+        return decode_anchor_counts(ind.xs, self.anchor_xs)
+
+    def _is_valid_counts(self, counts):
+        """段级可行表 + 总列数范围 + 间距差容许值是否均满足。"""
+        if self.anchor_xs is None or self.segment_table is None:
+            return False
+        if len(counts) != len(self.segment_table):
+            return False
+        for i, k in enumerate(counts):
+            if not self.segment_table[i].get(int(k), False):
+                return False
+        total = sum(int(k) - 1 for k in counts)
+        if not (min(self.n_min, self.effective_n_min) <= total <= self.n_max):
+            return False
+        if self.spacing_tol_relaxed:
+            # 容许值本身无可行解：已放宽为「取极差最小的方案」，不再拦极差
+            return True
+        xs = anchor_candidate_xs(self.anchor_xs, counts)
+        spread = support_spacing_stats(xs, self.anchor_xs)["spread"]
+        return spread <= self.spacing_tol + 1e-4
+
+    def _apply_counts(self, ind, counts):
+        """把段基因 ``counts`` 写回个体（非法时返回 False）。"""
+        counts = tuple(int(k) for k in counts)
+        if not self._is_valid_counts(counts):
+            return False
+        ind._set_xs(anchor_candidate_xs(self.anchor_xs, counts))
+        return True
+
+    def _nearest_feasible_counts(self, counts, pool=None):
+        """把 ``counts`` 修正为可行向量。
+
+        优先「保持其余段不变、只改一段到最近的可行 k」（Hamming 距离
+        最小）；单段无可修时在可行池中找 Hamming 距离最小者。
+        """
+        counts = tuple(int(k) for k in counts)
+        if self._is_valid_counts(counts):
+            return counts
+        nseg = len(counts)
+        best = None
+        for i in range(nseg):
+            row = self.segment_table[i]
+            for k, ok in sorted(row.items()):
+                if not ok:
+                    continue
+                cand = counts[:i] + (int(k),) + counts[i + 1:]
+                if not self._is_valid_counts(cand):
+                    continue
+                key = (abs(int(k) - counts[i]), i)
+                if best is None or key < best[0]:
+                    best = (key, cand)
+        if best is not None:
+            return best[1]
+        pool = self.feasible_allocations if pool is None else pool
+        best = None
+        for cand in pool:
+            c = cand["counts"]
+            if len(c) != nseg:
+                continue
+            key = (sum(1 for x, y in zip(counts, c) if x != y),
+                   sum(abs(x - y) for x, y in zip(counts, c)))
+            if best is None or key < best[0]:
+                best = (key, c)
+        return best[1] if best else None
+
+    def _assign_counts(self, ind, counts, pool=None):
+        """把段基因写回个体：先按段级可行表修正，再落到 xs（失败返回 False）。"""
+        fixed = self._nearest_feasible_counts(
+            tuple(int(k) for k in counts), pool=pool)
+        if fixed is None:
+            return False
+        ind._set_xs(anchor_candidate_xs(self.anchor_xs, fixed))
+        return True
 
     # ---------------- 初始化 ----------------
     def _available_x_intervals(self, a):
@@ -604,28 +735,32 @@ class GeneticSolver:
         return True
 
     def _repair_anchor(self, ind, max_try=200):
-        """锚点模式修复：在寻优得到的分配候选中选取无禁区冲突的方案。"""
+        """锚点模式修复：把个体映射到段级可行表内的合法 counts 向量。
+
+        - 由 ``xs`` 无损反推 counts，再用 :meth:`_nearest_feasible_counts`
+          修正（优先「只改一段」的最小改动，保留其余段的父代布局）；
+        - 不再使用会破坏分段等距结构的「剔除端列」兜底，也不无条件
+          回落到最优分配；确实无法修复时返回 False，由调用方回退父本。
+        """
         a = (self.y_amp if self.fixed_yamp
              else min(max(ind.a, self.a_min), self.a_max))
         ind._set_a(a)
-        primary = self._allocations_for_n(ind.n_x)
-        ordered = primary + [c for c in self.anchor_allocations
-                             if c not in primary]
-        for cand in ordered[:max_try]:
-            ind._set_xs(anchor_candidate_xs(self.anchor_xs, cand["counts"]))
-            if self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes):
-                return True
-
-        # 兜底：剔除与禁区冲突的首列或末列
-        trimmed = drop_conflicting_end_columns(
-            ind.xs, (-a, a), self.grid, self.permanent_piers, self.min_spacing)
-        if trimmed and len(trimmed) < len(ind.xs):
-            ind._set_xs(trimmed)
-            if self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes):
-                return True
-
-        best = self.anchor_allocations[0]
-        ind._set_xs(anchor_candidate_xs(self.anchor_xs, best["counts"]))
+        pool = self._segment_pool(a=a)
+        if not pool:
+            return False
+        # 已在可行域内（含相位微移产生的段内平移）则原样保留
+        layout = check_layout(ind.genes, self.grid, self.min_spacing,
+                              permanent_piers=self.permanent_piers)
+        if layout["valid"] and (
+                self.spacing_tol_relaxed
+                or support_spacing_stats(ind.xs, self.anchor_xs)["spread"]
+                <= self.spacing_tol + 1e-4):
+            return True
+        counts = self._counts_of(ind)
+        fixed = self._nearest_feasible_counts(counts, pool=pool)
+        if fixed is None:
+            return False
+        ind._set_xs(anchor_candidate_xs(self.anchor_xs, fixed))
         return self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes)
 
     def _repair(self, ind, max_try=200):
@@ -733,17 +868,20 @@ class GeneticSolver:
         for i, ind in enumerate(self.pop):
             ind.case_base = "G{:04d}".format(gen)
             ind.index = i + 1
-            if permanents:
-                for x, y in ind.genes:
-                    for px, py in permanents:
-                        dist = math.hypot(x - px, y - py)
-                        if dist + 1e-4 < self.min_spacing:
-                            raise ValueError(
-                                "导出校验失败：case {} 临时墩 ({:.3f}, {:.3f}) "
-                                "与永久墩 ({:.3f}, {:.3f}) 距离 {:.3f} m 小于"
-                                "最小间距 {:.3f} m".format(
-                                    self._case_id(ind), x, y, px, py,
-                                    dist, self.min_spacing))
+            for x, y in ind.genes:
+                if self.grid.is_world_forbidden(x, y):
+                    raise ValueError(
+                        "导出校验失败：case {} 临时墩 ({:.3f}, {:.3f}) "
+                        "落在禁区 / 越界".format(self._case_id(ind), x, y))
+                for px, py in permanents:
+                    dist = math.hypot(x - px, y - py)
+                    if dist + 1e-4 < self.min_spacing:
+                        raise ValueError(
+                            "导出校验失败：case {} 临时墩 ({:.3f}, {:.3f}) "
+                            "与永久墩 ({:.3f}, {:.3f}) 距离 {:.3f} m 小于"
+                            "最小间距 {:.3f} m".format(
+                                self._case_id(ind), x, y, px, py,
+                                dist, self.min_spacing))
             # 临时墩：仅坐标（不含 section_id / 钢筋用料编码），显式标 temporary
             piers = [
                 {"x": round(x, 6), "y": round(y, 6), "pier_type": "temporary"}
@@ -898,14 +1036,69 @@ class GeneticSolver:
         return pool[a] if key_a <= key_b else pool[b]
 
     # ---------------- 交叉 / 变异 ----------------
-    def _crossover(self, p1, p2):
-        """参数级交叉：交换幅值 a 或等间距 x 序列（含列数/个数基因）。
+    def _uniform_segment_crossover(self, k1, k2):
+        """段级均匀交叉：每段独立以 0.5 概率取自父本 1 或 2，两子代互补。"""
+        c1, c2 = [], []
+        for a, b in zip(k1, k2):
+            if self.rng.random() < 0.5:
+                c1.append(a)
+                c2.append(b)
+            else:
+                c1.append(b)
+                c2.append(a)
+        return tuple(c1), tuple(c2)
 
-        两个父本的 x 序列长度可以不同：交换整段 xs 即同时交换了 x 坐标与
-        支墩个数，子代天然满足等间距与对称约束。
+    def _two_point_segment_crossover(self, k1, k2):
+        """段级两点交叉：一个连续段区间来自一方，其余来自另一方。"""
+        n = len(k1)
+        if n < 2:
+            return tuple(k1), tuple(k2)
+        i = self.rng.randrange(n - 1)
+        j = self.rng.randrange(i + 1, n)
+        c1 = tuple(k2[:i]) + tuple(k1[i:j]) + tuple(k2[j:])
+        c2 = tuple(k1[:i]) + tuple(k2[i:j]) + tuple(k1[j:])
+        return c1, c2
+
+    def _blend_segment_crossover(self, k1, k2):
+        """段级算术插值交叉：按 alpha∈[0.2,0.8] 对双亲等分数取整混合。"""
+        alpha = self.rng.uniform(0.2, 0.8)
+        c1 = tuple(int(round(alpha * a + (1.0 - alpha) * b))
+                   for a, b in zip(k1, k2))
+        c2 = tuple(int(round((1.0 - alpha) * a + alpha * b))
+                   for a, b in zip(k1, k2))
+        return c1, c2
+
+    def _crossover(self, p1, p2):
+        """交叉：有永久墩时按段基因重组；无永久墩保持参数交换。
+
+        段级交叉（FP-B-04 后续算子）三种方式按 0.6 / 0.2 / 0.2 选择：
+        均匀交叉（逐段继承父代优点）、两点交叉（保留连续块）、
+        算术插值（取双亲目标间距的折中）；子代组合后查段级可行表
+        修正，仍不可行则回退到较优父本副本。
         """
         c1 = Individual(p1.xs, p1.a)
         c2 = Individual(p2.xs, p2.a)
+        if self.anchor_xs is not None:
+            if self.rng.random() <= self.pc:
+                pool = self._segment_pool()
+                k1 = self._counts_of(p1)
+                k2 = self._counts_of(p2)
+                roll = self.rng.random()
+                if roll < 0.6:
+                    cc1, cc2 = self._uniform_segment_crossover(k1, k2)
+                elif roll < 0.8:
+                    cc1, cc2 = self._two_point_segment_crossover(k1, k2)
+                else:
+                    cc1, cc2 = self._blend_segment_crossover(k1, k2)
+                fallback = (p1 if (p1.fitness, p1.pier_count)
+                            <= (p2.fitness, p2.pier_count) else p2)
+                for child, cc in ((c1, cc1), (c2, cc2)):
+                    if not self._assign_counts(child, cc, pool):
+                        child._set_xs(fallback.xs)
+                        if not self.fixed_yamp:
+                            child._set_a(fallback.a)
+            return c1, c2
+
         if self.rng.random() <= self.pc:
             # a 固定时只交换 x，避免改变 y 幅值
             if self.fixed_yamp:
@@ -941,12 +1134,184 @@ class GeneticSolver:
         else:
             ind._set_xs(self._sample_xs(new_n))
 
-    def _mutate(self, ind):
-        """按约定变异：y 只改 |a| 再取 ±a；x 改起点/终点/间距并保持等间距。
+    # ---------- 段级变异（有永久墩的锚点模式：保优 + 探索分级） ----------
+    def _mutate_count_segment(self, ind, pool=None):
+        """段等分数 ±1：随机选一段使 ``k_i ± 1``（查段级可行表）。
 
-        FP-B-04-01 起 x 变异事件中以 ``p_count`` 比例触发“个数变异”
-        （列数 ±1），使支墩个数成为可遗传、可变的编码基因。
+        其余段完全继承父本，是最保优的局部变异；减少列数（k-1）略加权
+        （0.55），服务「临时支墩数目」第二目标。
         """
+        pool = pool or self._segment_pool()
+        counts = list(self._counts_of(ind))
+        order = list(range(len(counts)))
+        self.rng.shuffle(order)
+        for i in order:
+            k = counts[i]
+            row = self.segment_table[i]
+            opts = []
+            if row.get(k - 1, False):
+                opts.append((k - 1, 0.55))
+            if row.get(k + 1, False):
+                opts.append((k + 1, 0.45))
+            if not opts:
+                continue
+            if len(opts) == 1 or self.rng.random() < opts[0][1]:
+                pick = opts[0][0]
+            else:
+                pick = opts[1][0]
+            tries = [pick] + [o for o, _ in opts if o != pick]
+            for new_k in tries:
+                cand = counts[:i] + [new_k] + counts[i + 1:]
+                total = sum(v - 1 for v in cand)
+                if not (min(self.n_min, self.effective_n_min)
+                        <= total <= self.n_max):
+                    continue
+                if self._assign_counts(ind, cand, pool):
+                    return
+        self._mutate_global(ind, pool)
+
+    def _mutate_global(self, ind, pool=None):
+        """全局重采样：从段级可行池按均匀性指数加权抽样一组 counts。"""
+        pool = pool or self._segment_pool()
+        if not pool:
+            return
+        if len(pool) == 1:
+            self._assign_counts(ind, pool[0]["counts"], pool)
+            return
+        n = len(pool)
+        weights = [math.exp(-3.0 * i / max(1, n - 1)) for i in range(n)]
+        pick = self.rng.choices(pool, weights=weights, k=1)[0]
+        self._assign_counts(ind, pick["counts"], pool)
+
+    def _mutate_neighbor_segments(self, ind, pool=None):
+        """邻段重采样：选 2~3 个相邻段，按扰动后的目标间距重算其等分数。"""
+        pool = pool or self._segment_pool()
+        counts = list(self._counts_of(ind))
+        nseg = len(counts)
+        if nseg < 2:
+            self._mutate_count_segment(ind, pool)
+            return
+        width = min(nseg, self.rng.choice((2, 2, 3)))
+        start = self.rng.randrange(0, nseg - width + 1)
+        base = []
+        for i in range(start, start + width):
+            if counts[i] > 1:
+                w = self.anchor_xs[i + 1] - self.anchor_xs[i]
+                base.append(w / counts[i])
+        if base:
+            mean_d = sum(base) / len(base)
+        else:
+            span = self.anchor_xs[start + width] - self.anchor_xs[start]
+            mean_d = span / max(1, width)
+        d_target = max(self.min_spacing,
+                       mean_d * self.rng.uniform(0.75, 1.30))
+        sub_anchors = self.anchor_xs[start:start + width + 1]
+        ks, _ = anchor_segment_counts(sub_anchors, d_target, self.min_spacing)
+        cand = counts[:start] + list(ks) + counts[start + width:]
+        if self._assign_counts(ind, cand, pool):
+            return
+        self._mutate_count_segment(ind, pool)
+
+    def _mutate_phase(self, ind, pool=None):
+        """段内相位微移：保持段内等距与等分数，整段平移 δ。
+
+        约束：两端锚点到首/末临时墩的间距仍 ≥ min_spacing；移动后全线
+        相邻支承间距极差不超过「临时墩间距差容许值」（该容许值本身无
+        可行解而放宽时，不得比原布局更差）；不落禁区、不碰永久墩。
+        """
+        counts = list(self._counts_of(ind))
+        nseg = len(counts)
+        seg = self.rng.randrange(nseg)
+        if counts[seg] <= 1:
+            nonempty = [i for i, k in enumerate(counts) if k > 1]
+            if not nonempty:
+                return
+            seg = self.rng.choice(nonempty)
+        k = counts[seg]
+        lo = self.anchor_xs[seg]
+        hi = self.anchor_xs[seg + 1]
+        w = hi - lo
+        d = w / k
+        delta_lo = self.min_spacing - d
+        delta_hi = d - self.min_spacing
+        if delta_lo > delta_hi + 1e-9:
+            return
+        sigma = min(0.15 * d, 1.0)
+        if sigma <= 0:
+            return
+        base_xs = list(ind.xs)
+        seg_idx = [i for i, x in enumerate(base_xs)
+                   if lo + 1e-6 < x < hi - 1e-6]
+        if len(seg_idx) != k - 1:
+            return
+        pts = [lo + j * d for j in range(1, k)]
+        base_stat = support_spacing_stats(base_xs, self.anchor_xs)
+        limit = self.spacing_tol
+        if self.spacing_tol_relaxed:
+            limit = max(limit, base_stat["spread"])   # 放宽时不得比父本更差
+        for _ in range(24):
+            delta = min(max(self.rng.gauss(0.0, sigma), delta_lo), delta_hi)
+            if abs(delta) < 1e-9:
+                continue
+            new_xs = list(base_xs)
+            for pos, pt in zip(seg_idx, pts):
+                new_xs[pos] = pt + delta
+            genes = [(x, y) for x in new_xs for y in (-ind.a, ind.a)]
+            if not self._no_forbidden(genes) or not self._clearance_ok(genes):
+                continue
+            stat = support_spacing_stats(new_xs, self.anchor_xs)
+            if stat["spread"] > limit + 1e-4:
+                continue
+            ind._set_xs(new_xs)
+            return
+
+    def _mutate_segment(self, ind):
+        """锚点模式段级变异：按探索率退火分配四个互斥分支。
+
+        - 全局重采样：概率 ``p_global`` 随代数 0.20 → 0.05 退火；
+        - 其余按权重分配：段 ``k±1``（``p_count``）、邻段重采样（0.25）、
+          段内相位微移（0.20）。
+        """
+        if self.rng.random() > self.pm:
+            return
+        pool = self._segment_pool(a=ind.a)
+        if not pool:
+            return
+        if (not self.fixed_yamp and self.a_max > self.a_min
+                and self.rng.random() <= 0.3):
+            a_new = min(max(ind.a + self.rng.gauss(0.0, self.sigma_y),
+                            self.a_min), self.a_max)
+            ind._set_a(a_new)
+            pool = self._segment_pool(a=a_new)
+            if not pool:
+                return
+        p_global = self._exploration_prob()
+        w_count = max(0.05, self.p_count)
+        w_neighbor = 0.25
+        w_phase = 0.20
+        total_w = w_count + w_neighbor + w_phase
+        roll = self.rng.random()
+        if roll < p_global:
+            self._mutate_global(ind, pool)
+            return
+        local = (roll - p_global) / max(1e-9, 1.0 - p_global)
+        if local < w_count / total_w:
+            self._mutate_count_segment(ind, pool)
+        elif local < (w_count + w_neighbor) / total_w:
+            self._mutate_neighbor_segments(ind, pool)
+        else:
+            self._mutate_phase(ind, pool)
+
+    def _mutate(self, ind):
+        """按约定变异。有永久墩时走段级分级变异；无永久墩保持原逻辑。
+
+        无永久墩：y 只改 |a| 再取 ±a；x 改起点/终点/间距并保持等间距，
+        并以 ``p_count`` 比例触发“个数变异”（列数 ±1）。
+        """
+        if self.anchor_xs is not None:
+            self._mutate_segment(ind)
+            return
+
         # y 变异：a 固定（用户 Y 输入）时跳过；否则在取值范围内改变绝对值
         if (not self.fixed_yamp and self.rng.random() <= self.pm
                 and self.a_max > self.a_min):
@@ -960,16 +1325,6 @@ class GeneticSolver:
         # 个数变异（列数 ±1）
         if len(self._feasible_n) > 1 and self.rng.random() < self.p_count:
             self._mutate_count(ind)
-            return
-
-        if self.anchor_xs is not None:
-            # 锚点模式：切换分段等分分配（等价于调整目标间距 / 各段等分数）
-            pool = self._allocations_for_n(ind.n_x)
-            if len(pool) > 1:
-                cand = self.rng.choice(pool)
-                ind._set_xs(anchor_candidate_xs(self.anchor_xs, cand["counts"]))
-            else:
-                self._mutate_count(ind)
             return
 
         # x 位置变异：改最小 x / 最大 x / 间距三者之一，再重建等间距序列
@@ -1055,15 +1410,36 @@ class GeneticSolver:
                 indicators=dict(src.indicators)))
 
         # 4) 锦标赛选择父本 → 交叉 → 变异 → 修复，填满种群
-        while len(next_pop) < self.pop_size:
+        attempts = 0
+        max_attempts = max(10, self.pop_size * 20)
+        while len(next_pop) < self.pop_size and attempts < max_attempts:
+            attempts += 1
             p1 = self._tournament(pool, rank, crowd)
             p2 = self._tournament(pool, rank, crowd)
             c1, c2 = self._crossover(p1, p2)
             for child in (c1, c2):
+                if len(next_pop) >= self.pop_size:
+                    break
                 self._mutate(child)
-                self._repair(child)
-                if len(next_pop) < self.pop_size:
-                    next_pop.append(child)   # 适应度 inf，待外部分析
+                if not self._repair(child):
+                    # 修复失败：回退到较优父本副本，绝不放入违规个体
+                    fallback = (p1 if (p1.fitness, p1.pier_count)
+                                <= (p2.fitness, p2.pier_count) else p2)
+                    child = Individual(fallback.xs, fallback.a)
+                    if not self._repair(child):
+                        continue
+                child.fitness = float("inf")
+                child.feasible = True
+                next_pop.append(child)   # 适应度 inf，待外部分析
+
+        if len(next_pop) < self.pop_size:
+            # 极端兜底：按排名复制已评价个体补满（保持合法）
+            sources = [pool[k] for k in ranked]
+            idx = 0
+            while len(next_pop) < self.pop_size and sources:
+                src = sources[idx % len(sources)]
+                idx += 1
+                next_pop.append(Individual(src.xs, src.a))
 
         for i, ind in enumerate(next_pop):
             ind.case_base = "G{:04d}".format(self.gen + 1)

@@ -276,6 +276,8 @@ def test_gui_export_error_dialog(app):
     class FakeSolver:
         permanent_piers_valid = True
         n_min_adjusted = False
+        spacing_tol_relaxed = False
+        spacing_tol = 2.0
         column_hint = ""
 
         def export_population(self, **_kwargs):
