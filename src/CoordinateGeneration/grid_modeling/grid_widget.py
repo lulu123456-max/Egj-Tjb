@@ -330,6 +330,18 @@ class GridTab(QWidget):
         self.sp_nmax.setValue(8)
         ga_form_right.addRow("最多 x 列数", self.sp_nmax)
 
+        self.sp_spacing_tol = QDoubleSpinBox()
+        self.sp_spacing_tol.setRange(0.0, 50.0)
+        self.sp_spacing_tol.setSingleStep(0.5)
+        self.sp_spacing_tol.setDecimals(2)
+        self.sp_spacing_tol.setValue(2.0)
+        self.sp_spacing_tol.setSuffix(" m")
+        self.sp_spacing_tol.setToolTip(
+            "临时墩间距差容许值：有永久墩时，全线相邻支承间距（临时墩与"
+            "永久墩锚点）的极差上限，默认 2.0 m；自动优化与初始种群按此"
+            "筛选间距均匀的方案，无可行方案时自动放宽并提示")
+        ga_form_right.addRow("临时墩间距差容许值", self.sp_spacing_tol)
+
         self.sp_sigma_y = QDoubleSpinBox()
         self.sp_sigma_y.setRange(0.0, 100.0)
         self.sp_sigma_y.setSingleStep(0.5)
@@ -1231,6 +1243,7 @@ class GridTab(QWidget):
             "n_min": self.sp_nmin.value(),
             "n_max": self.sp_nmax.value(),
             "min_spacing": self.sp_min_spacing.value(),
+            "spacing_tol": self.sp_spacing_tol.value(),
             # 与“生成候选点位”共用同一个 Y 幅值输入
             "y_amp": self.sp_y_amp.value(),
             "sigma_y": self.sp_sigma_y.value(),
@@ -1267,10 +1280,12 @@ class GridTab(QWidget):
                 + "\n".join(solver.permanent_violations))
             return
 
-        # 有效区域不足时自动降列，并明确提示用户
-        if solver.n_min_adjusted:
-            QMessageBox.information(
-                self, "有效区域不足，已自动降列", solver.column_hint)
+        # 有效区域不足时自动降列 / 间距差容许值无解放宽，均明确提示
+        n_adjusted = getattr(solver, "n_min_adjusted", False)
+        if n_adjusted or getattr(solver, "spacing_tol_relaxed", False):
+            title = ("有效区域不足，已自动降列" if n_adjusted
+                     else "间距差容许值已自动放宽")
+            QMessageBox.information(self, title, solver.column_hint)
 
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -1331,10 +1346,14 @@ class GridTab(QWidget):
         if solver.anchor_xs is not None:
             active = [s for s, k in zip(solver.best_allocation["spacings"],
                                         solver.best_allocation["counts"]) if k > 1]
-            spacing_text = "锚点等分，最优间距 {:.2f}~{:.2f} m（极差 {:.2f} m）".format(
-                min(active) if active else 0.0,
-                max(active) if active else 0.0,
-                solver.best_allocation["spread"])
+            spacing_text = (
+                "锚点等分，最优间距 {:.2f}~{:.2f} m（间距极差 {:.2f} m，"
+                "容许 {:.2f} m）".format(
+                    min(active) if active else 0.0,
+                    max(active) if active else 0.0,
+                    solver.best_allocation.get(
+                        "support_spread", solver.best_allocation["spread"]),
+                    getattr(solver, "spacing_tol", 0.0)))
         else:
             spacing_text = "x {:.2f}".format(solver.pop[0].step)
         self.status(

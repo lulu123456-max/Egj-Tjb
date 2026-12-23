@@ -200,6 +200,194 @@ def anchor_allocations(anchors, min_spacing, n_min, n_max,
     return cands[:max_candidates], adjusted
 
 
+def decode_anchor_counts(xs, anchors, tol=1e-6):
+    """从临时墩 x 序列无损反推各锚点段的等分数 ``k_i``（段基因）。
+
+    段基因定义：``k_i = 段内临时墩列数 + 1``，即把该锚点段等分成
+    ``k_i`` 份、内部 ``k_i - 1`` 个分点作为临时墩位置；``k_i = 1``
+    表示该段不布临时墩。``anchor_candidate_xs(anchors, counts)`` 可
+    精确还原 ``xs``。
+    """
+    xs = [float(x) for x in xs]
+    counts = []
+    for lo, hi in zip(anchors, anchors[1:]):
+        lo, hi = float(lo), float(hi)
+        counts.append(sum(1 for x in xs if lo + tol < x < hi - tol) + 1)
+    return tuple(counts)
+
+
+def support_spacing_stats(xs, anchors):
+    """全线相邻支承间距统计（临时墩 + 内部永久墩锚点，不含场地边界）。
+
+    返回 dict：``gaps``（相邻支承间距列表）、``spread``（极差 max-min）、
+    ``min`` / ``max``、``cv``（变异系数）。
+    """
+    supports = sorted(
+        [float(x) for x in xs] + [float(a) for a in anchors[1:-1]])
+    gaps = [supports[i + 1] - supports[i] for i in range(len(supports) - 1)]
+    if not gaps:
+        return {"gaps": [], "spread": 0.0, "min": 0.0, "max": 0.0,
+                "cv": 0.0}
+    mean = sum(gaps) / len(gaps)
+    cv = ((sum((g - mean) ** 2 for g in gaps) / len(gaps)) ** 0.5 / mean
+          if mean > 0 else 0.0)
+    return {"gaps": gaps, "spread": max(gaps) - min(gaps),
+            "min": min(gaps), "max": max(gaps), "cv": cv}
+
+
+def anchor_segment_table(grid, anchors, y_amp, min_spacing,
+                         permanent_piers=None, tol=1e-4):
+    """预计算段级可行表 ``table[i][k] -> bool``。
+
+    对每个锚点段 ``i`` 与等分数 ``k`` 检查：
+    1. ``k > 1`` 时要求段内间距 ``w / k >= min_spacing``（``k_i`` 上限
+       ``max(1, floor(w / min_spacing))``）；
+    2. 该段 ``k - 1`` 个等分点在 ``(x, ±y_amp)`` 处均不落禁布栅格；
+    3. 与任一永久墩的欧氏距离不小于 ``min_spacing``（等于阈值判可行）。
+    ``k = 1`` 表示该段不布临时墩，恒为 True。段间约束相互独立，故可
+    精确分解到「段 × 等分数」粒度。
+    """
+    table = []
+    a = abs(float(y_amp))
+    ms = float(min_spacing)
+    permanents = normalize_permanent_piers(permanent_piers or [])
+    for lo, hi in zip(anchors, anchors[1:]):
+        lo, hi = float(lo), float(hi)
+        w = hi - lo
+        k_max = max(1, int(math.floor(w / ms + 1e-9)))
+        row = {}
+        for k in range(1, k_max + 1):
+            if k == 1:
+                row[k] = True
+                continue
+            if w / k + tol < ms:
+                row[k] = False
+                continue
+            pts = [lo + j * w / k for j in range(1, k)]
+            ok = all(not grid.is_world_forbidden(x, y)
+                     for x in pts for y in (-a, a))
+            if ok and permanents:
+                ok = all(
+                    math.hypot(x - px, y - py) + tol >= ms
+                    for x in pts for y in (-a, a)
+                    for px, py in permanents)
+            row[k] = ok
+        table.append(row)
+    return table
+
+
+def anchor_feasible_allocations(anchors, table, n_min, n_max,
+                                spacing_tol=None, max_candidates=200,
+                                tol=1e-4, max_vectors=50000):
+    """从段级可行表枚举全部合法 ``counts`` 向量并按间距均匀性排序。
+
+    枚举满足 ``table[i][k_i]`` 且总列数 ``Σ(k_i - 1) ∈ [n_min, n_max]``
+    的全部段基因向量（DFS 按总列数剪枝）；排序优先级：
+    全线相邻支承间距极差 → 段内间距极差 → 最大间距 → CV → 总列数。
+
+    ``spacing_tol``（临时墩间距差容许值，m）不为 None 时，只保留
+    ``支承间距极差 ≤ spacing_tol`` 的向量；若没有任何满足者，则保留
+    全部候选并置 ``meta["tol_relaxed"] = True``（取极差最小者并提示）。
+    找不到满足 ``n_min`` 的向量时自动降列（``[1, n_max]``）并置
+    ``meta["adjusted"] = True``。
+
+    返回 ``(candidates, meta)``；candidate 字段与 :func:`anchor_allocations`
+    兼容（``counts`` / ``spacings`` / ``total`` / ``d_target`` /
+    ``spread`` / ``max_gap`` / ``cv``），并增加 ``support_spread`` /
+    ``support_min`` / ``support_max`` / ``support_cv``。
+    """
+    anchors = [float(a) for a in anchors]
+    widths = [hi - lo for lo, hi in zip(anchors, anchors[1:])]
+    n_seg = len(widths)
+    n_min = max(1, int(n_min))
+    n_max = max(n_min, int(n_max))
+    meta = {"adjusted": False, "tol_relaxed": False,
+            "spacing_tol": None if spacing_tol is None
+            else float(spacing_tol), "truncated": False}
+    if n_seg == 0 or len(table) != n_seg:
+        return [], meta
+
+    options = []
+    for row in table:
+        opts = sorted(int(k) for k, ok in row.items() if ok)
+        if not opts:
+            return [], meta
+        options.append(opts)
+
+    count_seen = 0
+
+    def _collect(low_n):
+        nonlocal count_seen
+        found = []
+
+        def _eval(counts):
+            xs = anchor_candidate_xs(anchors, counts)
+            stat = support_spacing_stats(xs, anchors)
+            spacings = [widths[i] / counts[i] if counts[i] > 0 else 0.0
+                        for i in range(n_seg)]
+            active = [s for s, k in zip(spacings, counts) if k > 1]
+            if not active:
+                return None
+            mean = sum(active) / len(active)
+            cv = ((sum((s - mean) ** 2 for s in active) / len(active))
+                  ** 0.5 / mean) if mean > 0 else 0.0
+            return {
+                "d_target": mean,
+                "counts": tuple(counts),
+                "spacings": tuple(spacings),
+                "total": sum(k - 1 for k in counts),
+                "spread": max(active) - min(active),
+                "max_gap": max(active),
+                "cv": cv,
+                "support_spread": stat["spread"],
+                "support_min": stat["min"],
+                "support_max": stat["max"],
+                "support_cv": stat["cv"],
+            }
+
+        def _dfs(i, counts, total):
+            nonlocal count_seen
+            if count_seen >= max_vectors:
+                meta["truncated"] = True
+                return
+            if i == n_seg:
+                if total >= low_n:
+                    count_seen += 1
+                    cand = _eval(counts)
+                    if cand is not None:
+                        found.append(cand)
+                return
+            for k in options[i]:
+                new_total = total + (k - 1)
+                if new_total > n_max:
+                    continue
+                counts.append(k)
+                _dfs(i + 1, counts, new_total)
+                counts.pop()
+
+        _dfs(0, [], 0)
+        return found
+
+    cands = _collect(n_min)
+    if not cands:
+        cands = _collect(1)
+        meta["adjusted"] = bool(cands)
+    if not cands:
+        return [], meta
+
+    cands.sort(key=lambda c: (c["support_spread"], c["spread"],
+                              c["max_gap"], c["cv"], c["total"]))
+    meta["min_spread"] = cands[0]["support_spread"]
+    if spacing_tol is not None:
+        keep = [c for c in cands
+                if c["support_spread"] <= float(spacing_tol) + tol]
+        if keep:
+            cands = keep
+        else:
+            meta["tol_relaxed"] = True
+    return cands[:max_candidates], meta
+
+
 def drop_conflicting_end_columns(xs, ys, grid, permanent_piers, min_spacing,
                                  tol=1e-4):
     """兜底策略 A：反复剔除与禁区/永久墩冲突的首列或末列，其余列保持原间距。"""
