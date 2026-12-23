@@ -4,9 +4,14 @@
 优先复用已经连接 API 的 MIDAS。若当前 MIDAS 没连接，则生成一个临时
 MAPI Key，启动一个新的 MIDAS API 实例并把 Key 交给本次会话使用；原来
 打开着的 MIDAS 窗口不会被关闭或覆盖。这样用户只需要上传基础 .mcb。
+
+由本程序启动的准备实例会记录归属；旧进程异常退出后，下一次准备模型时
+只清理已完成归属校验的孤儿实例，不会关闭用户手动打开的 MIDAS。
 """
 from __future__ import annotations
 
+import atexit
+import json
 import logging
 import os
 import re
@@ -19,6 +24,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
+import psutil
 import requests
 
 from .config import MapiConfig, load_config
@@ -37,12 +43,16 @@ DEFAULT_CONNECTION_PATH = r"Software\MIDAS\CVLwNX_CH\CONNECTION"
 AUTH_VERIFY_URL = "https://moa-engineers.midasit.com/mapikey/verify"
 AUTH_NEW_KEY_URL = "https://moa-engineers.midasit.com/openws/civil"
 CONNECTION_TIMEOUT_S = 90.0
+OWNED_INSTANCES_PATH = PROJECT_ROOT / "runs" / "logs" / "midas_owned_instances.json"
+MIDAS_PROCESS_NAMES = {"cvlw.exe", "cvl.exe", "cvlwnx.exe"}
+PROCESS_MATCH_TOLERANCE_S = 2.0
 
 _LOGGER = logging.getLogger("midas_opt.midas_session")
 _LOGGER.propagate = False
 _LOG_LOCK = threading.Lock()
 _LOG_CONFIGURED = False
 _INSTANCE_LAUNCH_LOCK = threading.Lock()
+_OWNERSHIP_LOCK = threading.Lock()
 
 
 class MidasStartupError(RuntimeError):
@@ -63,6 +73,123 @@ def log_event(message: str) -> None:
             _LOGGER.setLevel(logging.INFO)
             _LOG_CONFIGURED = True
         _LOGGER.info(message)
+
+
+def _load_owned_instances(path: Path) -> list[dict[str, object]]:
+    """读取准备实例归属记录；损坏的文件按空记录处理。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        log_event(f"读取准备 MIDAS 归属记录失败：{exc}")
+        return []
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
+        log_event(f"准备 MIDAS 归属记录损坏，已忽略：{exc}")
+        return []
+    items = raw.get("instances") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        log_event("准备 MIDAS 归属记录格式异常，已忽略")
+        return []
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _save_owned_instances(
+    path: Path, instances: list[dict[str, object]],
+) -> None:
+    """原子替换保存归属记录。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            temporary.write_text(
+                json.dumps(
+                    {"version": 1, "instances": instances},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(temporary, path)
+        finally:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+    except OSError as exc:
+        log_event(f"写入准备 MIDAS 归属记录失败：{exc}")
+
+
+def _process_create_time(pid: int) -> float | None:
+    try:
+        return float(psutil.Process(pid).create_time())
+    except psutil.Error:
+        return None
+
+
+def _owner_process_alive(record: dict[str, object]) -> bool | None:
+    """返回归属者是否存活；None 表示无法确认，调用方应保守跳过。"""
+    owner_pid = record.get("owner_pid")
+    owner_created = record.get("owner_create_time")
+    if not isinstance(owner_pid, int) or not isinstance(
+        owner_created, (int, float)
+    ):
+        return None
+    try:
+        process = psutil.Process(owner_pid)
+        if abs(process.create_time() - float(owner_created)) > PROCESS_MATCH_TOLERANCE_S:
+            return False
+        return True
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.Error:
+        return None
+
+
+def _owned_midas_process(record: dict[str, object]):
+    """把归属记录对应到进程；进程身份不完全匹配时返回 None。"""
+    midas_pid = record.get("midas_pid")
+    midas_created = record.get("midas_create_time")
+    if not isinstance(midas_pid, int) or not isinstance(
+        midas_created, (int, float)
+    ):
+        return None
+    try:
+        process = psutil.Process(midas_pid)
+        if process.name().lower() not in MIDAS_PROCESS_NAMES:
+            return None
+        if abs(process.create_time() - float(midas_created)) > PROCESS_MATCH_TOLERANCE_S:
+            return None
+        return process
+    except psutil.Error:
+        return None
+
+
+def _terminate_owned_process(process, midas_pid: int) -> bool:
+    try:
+        if not process.is_running():
+            return True
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except psutil.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=10)
+            except psutil.TimeoutExpired:
+                log_event(
+                    f"清理准备 MIDAS 实例超时（PID {midas_pid}），"
+                    "保留归属记录待下次重试"
+                )
+                return False
+        return True
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error as exc:
+        log_event(f"清理准备 MIDAS 实例失败（PID {midas_pid}）：{exc}")
+        return False
 
 
 def _connection_paths() -> list[tuple[str, str, int, int]]:
@@ -222,12 +349,16 @@ class MidasSession:
         *,
         config_loader: Callable[[], MapiConfig] = load_config,
         client_factory: Callable[[MapiConfig], MapiClient] = MapiClient,
+        ownership_path: str | Path | None = None,
     ) -> None:
         self._config_loader = config_loader
         self._client_factory = client_factory
         self._lock = threading.Lock()
         self._config: MapiConfig | None = None
         self._process: subprocess.Popen | None = None
+        self._ownership_path = (
+            Path(ownership_path) if ownership_path is not None else None
+        )
 
     # -- public API ---------------------------------------------------------
     def ensure_connected(self, timeout_s: float = CONNECTION_TIMEOUT_S) -> MapiConfig:
@@ -264,16 +395,9 @@ class MidasSession:
     def shutdown(self) -> None:
         """关闭由本会话启动的专用 MIDAS 实例；不会动外部已有实例。"""
         with self._lock:
-            process = self._process
-            self._process = None
             self._config = None
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                log_event(f"已关闭专用 MIDAS 实例（PID {process.pid}）")
+            self._shutdown_owned_process_locked()
+            self._cleanup_orphaned_owned_instances_locked()
 
     # -- internal -----------------------------------------------------------
     @property
@@ -294,12 +418,123 @@ class MidasSession:
         except MapiError as exc:
             raise MidasStartupError(f"查询 MIDAS API 连接失败：{exc}") from exc
 
+    def _shutdown_owned_process_locked(self) -> None:
+        process = self._process
+        if process is None:
+            return
+        pid = getattr(process, "pid", None)
+        was_running = process.poll() is None
+        closed = True
+        if was_running:
+            try:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        closed = False
+                        log_event(f"关闭专用 MIDAS 实例超时（PID {pid}）")
+            except OSError as exc:
+                closed = False
+                log_event(f"关闭专用 MIDAS 实例失败（PID {pid}）：{exc}")
+        self._process = None
+        if isinstance(pid, int):
+            if closed:
+                self._forget_owned_process_locked(pid)
+            else:
+                log_event("保留准备 MIDAS 归属记录，供下次清理")
+        if was_running and closed:
+            log_event(f"已关闭专用 MIDAS 实例（PID {pid}）")
+
+    def _record_owned_process_locked(self, process: subprocess.Popen) -> None:
+        if self._ownership_path is None:
+            return
+        midas_pid = getattr(process, "pid", None)
+        if not isinstance(midas_pid, int):
+            return
+        owner_created = _process_create_time(os.getpid())
+        midas_created = _process_create_time(midas_pid)
+        if owner_created is None or midas_created is None:
+            log_event("无法校验准备 MIDAS 进程身份，跳过归属登记")
+            return
+        with _OWNERSHIP_LOCK:
+            records = _load_owned_instances(self._ownership_path)
+            records = [
+                record for record in records
+                if record.get("midas_pid") != midas_pid
+            ]
+            records.append({
+                "owner_pid": os.getpid(),
+                "owner_create_time": owner_created,
+                "midas_pid": midas_pid,
+                "midas_create_time": midas_created,
+            })
+            _save_owned_instances(self._ownership_path, records)
+
+    def _forget_owned_process_locked(self, midas_pid: int) -> None:
+        if self._ownership_path is None:
+            return
+        with _OWNERSHIP_LOCK:
+            records = _load_owned_instances(self._ownership_path)
+            kept = [
+                record for record in records
+                if record.get("midas_pid") != midas_pid
+            ]
+            if len(kept) != len(records):
+                _save_owned_instances(self._ownership_path, kept)
+
+    def _cleanup_orphaned_owned_instances_locked(self) -> None:
+        if self._ownership_path is None:
+            return
+        active_pid: int | None = None
+        if self._process is not None and self._process.poll() is None:
+            value = getattr(self._process, "pid", None)
+            if isinstance(value, int):
+                active_pid = value
+        with _OWNERSHIP_LOCK:
+            records = _load_owned_instances(self._ownership_path)
+            kept: list[dict[str, object]] = []
+            changed = False
+            for record in records:
+                owner_pid = record.get("owner_pid")
+                midas_pid = record.get("midas_pid")
+                if not isinstance(owner_pid, int) or not isinstance(midas_pid, int):
+                    changed = True
+                    continue
+                if owner_pid == os.getpid():
+                    if active_pid is not None and midas_pid == active_pid:
+                        kept.append(record)
+                        continue
+                else:
+                    owner_alive = _owner_process_alive(record)
+                    if owner_alive is not False:
+                        kept.append(record)
+                        continue
+                process = _owned_midas_process(record)
+                if process is None:
+                    changed = True
+                    continue
+                if not _terminate_owned_process(process, midas_pid):
+                    kept.append(record)
+                    continue
+                changed = True
+                log_event(f"已清理失去所有者的准备 MIDAS 实例（PID {midas_pid}）")
+            if changed:
+                _save_owned_instances(self._ownership_path, kept)
+
     def _ensure_connected_locked(self, timeout_s: float) -> MapiConfig:
+        self._cleanup_orphaned_owned_instances_locked()
+        if self._process is not None and self._config is None:
+            self._shutdown_owned_process_locked()
         if self._config is not None:
             if self._is_connected(self._config):
                 return self._config
             log_event("当前专用 MIDAS 会话已断开，重新准备连接")
             self._config = None
+            self._shutdown_owned_process_locked()
 
         current = self._config_loader()
         if self._is_connected(current):
@@ -352,6 +587,7 @@ class MidasSession:
                     log_event(
                         f"专用 MIDAS 已连接（PID {process.pid}）"
                     )
+                    self._record_owned_process_locked(process)
                     return new_config
                 time.sleep(1.0)
             raise MidasStartupError(
@@ -379,17 +615,32 @@ _SESSION: MidasSession | None = None
 _SESSION_LOCK = threading.Lock()
 
 
+def _shutdown_shared_session() -> None:
+    session = _SESSION
+    if session is None:
+        return
+    try:
+        session.shutdown()
+    except Exception as exc:  # noqa: BLE001 - 进程退出钩子不能再次抛错
+        try:
+            log_event(f"退出时关闭准备 MIDAS 失败：{exc}")
+        except Exception:
+            pass
+
+
 def get_midas_session() -> MidasSession:
     global _SESSION
     with _SESSION_LOCK:
         if _SESSION is None:
-            _SESSION = MidasSession()
+            _SESSION = MidasSession(ownership_path=OWNED_INSTANCES_PATH)
+            atexit.register(_shutdown_shared_session)
         return _SESSION
 
 
 __all__ = [
     "CONNECTION_TIMEOUT_S",
     "LOG_PATH",
+    "OWNED_INSTANCES_PATH",
     "MidasSession",
     "MidasStartupError",
     "get_midas_session",
