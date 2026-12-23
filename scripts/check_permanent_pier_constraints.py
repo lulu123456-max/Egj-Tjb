@@ -214,8 +214,11 @@ def test_edge_permanent_solver():
     check(ok, "求解器：右边缘永久墩下初始种群全部合法且未局限于边缘")
 
     request = solver.export_population(permanent_piers=grid.permanent_piers_dict())
-    check(len(request["cases"]) == 20,
-          "求解器：边缘永久墩下导出校验通过（20 个 case）")
+    # 坐标完全相同的个体只提交一次（A 侧不重复计算），别名个体回填复用
+    unique = len({ind.signature() for ind in solver.pop})
+    check(len(request["cases"]) == unique and len(request["cases"]) <= 20,
+          "求解器：边缘永久墩下导出校验通过（{} 个唯一 case / 20 个个体）".format(
+              len(request["cases"])))
 
     # 有效区域不足：自动降列并给出 column_hint
     tight = GridModel(0.0, -30.0, 28.0, 60.0, grid_size=1.0)

@@ -292,8 +292,8 @@ class GridTab(QWidget):
 
         self.sp_pop = QSpinBox()
         self.sp_pop.setRange(4, 500)
-        self.sp_pop.setValue(50)
-        self.sp_pop.setToolTip("每代个体（方案）数量")
+        self.sp_pop.setValue(16)
+        self.sp_pop.setToolTip("每代个体（方案）数量，建议 16~20 以维持双目标前沿多样性")
         ga_form.addRow("种群规模", self.sp_pop)
 
         self.sp_maxgen = QSpinBox()
@@ -304,7 +304,8 @@ class GridTab(QWidget):
         self.sp_elite = QSpinBox()
         self.sp_elite.setRange(0, 100)
         self.sp_elite.setValue(2)
-        self.sp_elite.setToolTip("直接保留到下一代的最优个体数")
+        self.sp_elite.setToolTip(
+            "双目标精英：力学最优与支墩最少各保留 1 个（设为 1 时仅保力学最优）")
         ga_form.addRow("精英保留数", self.sp_elite)
 
         self.sp_pc = QDoubleSpinBox()

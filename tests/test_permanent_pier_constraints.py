@@ -292,7 +292,10 @@ class TestEdgePermanentAvailableX(unittest.TestCase):
             self.assertTrue(res["valid"], res["violations"])
         req = solver.export_population(
             permanent_piers=grid.permanent_piers_dict())
-        self.assertEqual(len(req["cases"]), ga["pop_size"])
+        # 坐标完全相同的个体只提交一次（A 侧不重复计算），别名个体回填复用
+        unique = len({ind.signature() for ind in solver.pop})
+        self.assertEqual(len(req["cases"]), unique)
+        self.assertLessEqual(len(req["cases"]), ga["pop_size"])
 
     def test_solver_auto_reduce_n_min_with_hint(self):
         grid = GridModel(0.0, -30.0, 28.0, 60.0, 1.0)
@@ -396,7 +399,10 @@ class TestAnchorExtensionMultiPermanent(unittest.TestCase):
             self.assertTrue(res["valid"], res["violations"])
         req = solver.export_population(
             permanent_piers=grid.permanent_piers_dict())
-        self.assertEqual(len(req["cases"]), ga["pop_size"])
+        # 坐标完全相同的个体只提交一次（A 侧不重复计算），别名个体回填复用
+        unique = len({ind.signature() for ind in solver.pop})
+        self.assertEqual(len(req["cases"]), unique)
+        self.assertLessEqual(len(req["cases"]), ga["pop_size"])
         for case in req["cases"]:
             perm = [p for p in case["piers"]
                     if p["pier_type"] == "permanent"]

@@ -403,7 +403,8 @@ class GeneticSolver:
     """多目标遗传算法求解器（NSGA-II 风格，外部评价驱动）。
 
     参数 ``ga`` 常用键：
-    - ``pop_size`` 种群规模；``max_gen`` 最大代数；``elite`` 精英数；
+    - ``pop_size`` 种群规模（默认 16）；``max_gen`` 最大代数；``elite`` 精英数
+      （≥2 时力学最优与支墩最少各留 1，其余按拥挤度补齐）；
     - ``pc`` 交叉概率；``pm`` 变异概率（每类变异独立以此概率触发）；
     - ``p_count`` 变异中“改变墩个数（x 列数 ±1）”所占比例，默认 0.25；
     - ``n_min`` / ``n_max`` x 方向列数上下限（个数基因的取值范围）；
@@ -423,7 +424,7 @@ class GeneticSolver:
         self.ga = dict(ga or {})
         self.cfg = fitness_config or default_fitness_config()
 
-        self.pop_size = max(2, int(self.ga.get("pop_size", 50)))
+        self.pop_size = max(2, int(self.ga.get("pop_size", 16)))
         self.max_gen = max(1, int(self.ga.get("max_gen", 200)))
         self.elite = max(0, min(int(self.ga.get("elite", 2)), self.pop_size - 1))
         self.pc = min(1.0, max(0.0, float(self.ga.get("pc", 0.8))))
@@ -545,6 +546,7 @@ class GeneticSolver:
         self.archive = []               # 跨代非支配档案（Pareto archive）
         self.archive_max = max(50, 2 * self.pop_size)
         self._case_to_index = {}        # case_id -> 种群下标
+        self._duplicate_alias = {}      # 别名 case_id -> 主 case_id（相同布局）
 
         self.init_population()
 
@@ -677,25 +679,114 @@ class GeneticSolver:
         start = self.n_min if n_cap >= self.n_min else 1
         return list(range(start, min(self.n_max, n_cap) + 1))
 
-    def _allocations_for_n(self, n=None):
+    def _allocations_for_n(self, n=None, pool=None):
         """按目标列数筛选锚点分配候选（无精确匹配时取最接近者）。"""
+        if pool is None:
+            pool = self.anchor_allocations
         if n is None:
-            return list(self.anchor_allocations)
+            return list(pool)
         n = int(n)
-        exact = [c for c in self.anchor_allocations if c["total"] == n]
+        exact = [c for c in pool if c["total"] == n]
         if exact:
             return exact
-        return sorted(self.anchor_allocations,
-                      key=lambda c: abs(c["total"] - n))[:1]
+        return sorted(pool, key=lambda c: abs(c["total"] - n))[:1]
 
-    def _sample_xs(self, n=None, a=None, segment=None):
+    # ---------------- 布局结构签名与相似度 ----------------
+    def _struct_key(self, ind):
+        """布局的「结构签名」。
+
+        锚点模式取段基因 ``counts``（等分结构相同即视为同一类方案）；
+        无永久墩时退回坐标签名。
+        """
+        counts = self._counts_of(ind)
+        if counts is None:
+            return ("xs",) + tuple(ind.signature()[1:])
+        return ("cnt",) + tuple(counts)
+
+    @staticmethod
+    def _struct_distance(k1, k2):
+        """两个结构签名的差异度（锚点模式为各段等分数差的绝对值之和）。
+
+        0 表示完全相同；1 表示仅相差一个等分（近似方案）；≥2 表示明显不同。
+        """
+        if k1[0] != k2[0]:
+            return float("inf")
+        if k1[0] == "cnt":
+            if len(k1) != len(k2):
+                return float("inf")
+            return float(sum(abs(a - b) for a, b in zip(k1[1:], k2[1:])))
+        return 0.0 if k1 == k2 else float("inf")
+
+    def _has_diverse_pool(self, gap=2):
+        """可行池内是否存在差异明显的组合（差异度 ≥ gap）。"""
+        pool = self.anchor_allocations
+        for i in range(len(pool)):
+            for j in range(i + 1, len(pool)):
+                d = self._struct_distance(
+                    ("cnt",) + tuple(pool[i]["counts"]),
+                    ("cnt",) + tuple(pool[j]["counts"]))
+                if d >= gap:
+                    return True
+        return False
+
+    def _least_used_allocation(self, pool, use_counter=None):
+        """池候选被用尽时，取使用次数最少的一组（并列时随机），使重复均摊。"""
+        if not pool:
+            return None
+        if not use_counter:
+            return self.rng.choice(pool)
+        best = min(use_counter.get(tuple(c["counts"]), 0) for c in pool)
+        tied = [c for c in pool
+                if use_counter.get(tuple(c["counts"]), 0) == best]
+        return self.rng.choice(tied)
+
+    def _sample_allocation(self, n=None, exclude=None, used_structs=None,
+                           use_counter=None, gap=2, pool=None):
+        """按列数分层抽取段级可行池候选。
+
+        - ``exclude``：已使用的 counts 集合（精确去重）；
+        - ``used_structs``：已使用的结构签名列表；存在差异度 ≥ ``gap``
+          的候选时优先在这些候选中分层抽样，尽量避免生成近似方案；
+        - 候选被用尽时按使用次数最少轮转，使重复均匀分布而不是集中到
+          某一个方案上。
+        """
+        if pool is None:
+            pool = self.anchor_allocations
+        if not pool:
+            return None
+        remaining = [c for c in pool if tuple(c["counts"]) not in (exclude or ())]
+        if not remaining:
+            # 池候选已全部用完：按使用次数最少轮转补足
+            return self._least_used_allocation(pool, use_counter)
+        if used_structs:
+            diverse = []
+            for cand in remaining:
+                key = ("cnt",) + tuple(cand["counts"])
+                if all(self._struct_distance(key, s) >= gap
+                       for s in used_structs):
+                    diverse.append(cand)
+            # 软偏好：多数时候挑差异明显的结构，保留少量概率覆盖全集，
+            # 避免某些可行候选被系统性跳过。
+            if diverse and self.rng.random() < 0.8:
+                remaining = diverse
+        if n is not None:
+            return self.rng.choice(self._allocations_for_n(n, remaining))
+        totals = sorted({c["total"] for c in remaining})
+        target = self.rng.choice(totals)
+        layer = [c for c in remaining if c["total"] == target]
+        return self.rng.choice(layer) if layer else self.rng.choice(remaining)
+
+    def _sample_xs(self, n=None, a=None, segment=None, exclude=None,
+                   used_structs=None, use_counter=None):
         """采样临时墩 x 序列。
 
-        有永久墩时按锚点分段等分分配（自动寻优目标间距，使各段间距接近）；
+        有永久墩时按锚点分段等分分配，并按列数分层从段级可行池取样；
         无永久墩时沿用单段等间距随机采样。
         """
         if self.anchor_xs is not None:
-            cand = self.rng.choice(self._allocations_for_n(n))
+            cand = self._sample_allocation(n, exclude=exclude,
+                                           used_structs=used_structs,
+                                           use_counter=use_counter)
             return anchor_candidate_xs(self.anchor_xs, cand["counts"])
         if segment is None:
             a = self.y_amp if self.fixed_yamp else a
@@ -716,10 +807,14 @@ class GeneticSolver:
         x_start = self.rng.uniform(lo, max(lo, hi - (n - 1) * step))
         return [x_start + k * step for k in range(n)]
 
-    def _raw_individual(self, a=None, segment=None):
+    def _raw_individual(self, a=None, segment=None, exclude=None,
+                        used_structs=None, use_counter=None):
         a = (self.y_amp if self.fixed_yamp
              else (a if a is not None else self.rng.uniform(self.a_min, self.a_max)))
-        return Individual(self._sample_xs(a=a, segment=segment), a)
+        return Individual(
+            self._sample_xs(a=a, segment=segment, exclude=exclude,
+                            used_structs=used_structs,
+                            use_counter=use_counter), a)
 
     def _no_forbidden(self, genes):
         return all(not self.grid.is_world_forbidden(x, y) for x, y in genes)
@@ -816,13 +911,55 @@ class GeneticSolver:
         return self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes)
 
     def init_population(self):
-        """生成初始种群（每个个体均为合法布局，适应度待外部分析回填）。"""
+        """生成初始种群（每个个体均为合法布局，适应度待外部分析回填）。
+
+        锚点模式下按列数分层抽样并强制 ``signature`` 去重：优先抽取尚未
+        使用过的结构（与已用结构差异度不足时优先选差异更大的），可行池
+        候选耗尽时按使用次数最少轮转，使重复均匀分布而不是集中在某一个
+        方案上。
+        """
         self.pop = []
         self.repair_failures = 0
+        seen = set()
+        used_counts = set()
+        used_structs = []
+        use_counter = {}
+        anchored = self.anchor_xs is not None
+        max_try = max(20, self.pop_size * 5)
         for _ in range(self.pop_size):
-            ind = self._raw_individual()
-            if not self._repair(ind):
-                self.repair_failures += 1
+            ind = None
+            for _attempt in range(max_try):
+                cand = self._raw_individual(
+                    exclude=used_counts if anchored else None,
+                    used_structs=used_structs if anchored else None,
+                    use_counter=use_counter if anchored else None)
+                if not self._repair(cand):
+                    self.repair_failures += 1
+                    continue
+                counts = self._counts_of(cand) if anchored else None
+                if counts is not None:
+                    key = self._struct_key(cand)
+                    if key not in used_structs:
+                        used_structs.append(key)
+                    if cand.signature() in seen:
+                        if tuple(counts) in used_counts:
+                            # 可行池已无新结构：按轮转重复，直接接受
+                            ind = cand
+                            break
+                        continue
+                ind = cand
+                break
+            if ind is None:
+                ind = self._raw_individual()
+                if not self._repair(ind):
+                    self.repair_failures += 1
+            if anchored:
+                counts = self._counts_of(ind)
+                if counts is not None:
+                    key = tuple(counts)
+                    used_counts.add(key)
+                    use_counter[key] = use_counter.get(key, 0) + 1
+            seen.add(ind.signature())
             ind.case_base = "G0000"
             ind.index = len(self.pop) + 1
             self.pop.append(ind)
@@ -855,6 +992,9 @@ class GeneticSolver:
 
         导出前校验（FP-B-05-02）：永久墩不越界、不落禁区；每个 case 的临时墩
         与任一永久墩的欧氏距离不小于 ``min_spacing``。违反时抛 ``ValueError``。
+
+        同一代内**坐标完全相同**的个体只提交一次（其余记为别名），A 侧
+        无需重复计算同一布局；回填时别名个体复用主 case 的结果。
         """
         gen = self.gen if generation is None else int(generation)
         permanent_piers = list(permanent_piers or [])
@@ -865,6 +1005,8 @@ class GeneticSolver:
                 "导出校验失败：永久墩不合法：" + "；".join(perm_violations))
         permanents = _normalize_permanent_piers(permanent_piers)
         cases = []
+        primary_by_sig = {}
+        alias = {}
         for i, ind in enumerate(self.pop):
             ind.case_base = "G{:04d}".format(gen)
             ind.index = i + 1
@@ -882,6 +1024,13 @@ class GeneticSolver:
                             "最小间距 {:.3f} m".format(
                                 self._case_id(ind), x, y, px, py,
                                 dist, self.min_spacing))
+            case_id = self._case_id(ind)
+            sig = ind.signature()
+            if sig in primary_by_sig:
+                # 坐标完全相同：A 侧只算一次，回填时复用主 case 的结果
+                alias[case_id] = primary_by_sig[sig]
+                continue
+            primary_by_sig[sig] = case_id
             # 临时墩：仅坐标（不含 section_id / 钢筋用料编码），显式标 temporary
             piers = [
                 {"x": round(x, 6), "y": round(y, 6), "pier_type": "temporary"}
@@ -892,11 +1041,12 @@ class GeneticSolver:
             for perm_index, perm in enumerate(permanent_piers, start=1):
                 piers.append(dict(perm, pier_id="F{:02d}".format(perm_index)))
             cases.append({
-                "case_id": self._case_id(ind),
+                "case_id": case_id,
                 "piers": piers,
                 "generation": gen,
                 "individual_id": i + 1,
             })
+        self._duplicate_alias = alias
         request = build_analysis_request(
             task_id=task_id,
             project_id=project_id,
@@ -927,6 +1077,15 @@ class GeneticSolver:
         for case_id, index in self._case_to_index.items():
             ind = self.pop[index]
             item = results.get(case_id)
+            if item is None:
+                # 同一代内坐标完全相同的别名个体：复用主 case 的结果
+                primary = self._duplicate_alias.get(case_id)
+                if primary is not None:
+                    src = results.get(primary)
+                    if src is not None:
+                        item = dict(src)
+                        item["case_id"] = case_id
+                        item["duplicate_of"] = primary
             if item is None:
                 missing.append(case_id)
                 ind.fitness = float("inf")
@@ -1175,16 +1334,22 @@ class GeneticSolver:
         self._mutate_global(ind, pool)
 
     def _mutate_global(self, ind, pool=None):
-        """全局重采样：从段级可行池按均匀性指数加权抽样一组 counts。"""
+        """全局重采样：按列数分层从段级可行池均匀抽样一组 counts。
+
+        排除当前个体自身的结构，避免"变异后仍是同一个方案"；池中只剩
+        当前结构时按轮转补足。
+        """
         pool = pool or self._segment_pool()
         if not pool:
             return
         if len(pool) == 1:
             self._assign_counts(ind, pool[0]["counts"], pool)
             return
-        n = len(pool)
-        weights = [math.exp(-3.0 * i / max(1, n - 1)) for i in range(n)]
-        pick = self.rng.choices(pool, weights=weights, k=1)[0]
+        cur = self._counts_of(ind)
+        exclude = {tuple(cur)} if cur is not None else None
+        pick = self._sample_allocation(exclude=exclude, pool=pool)
+        if pick is None:
+            return
         self._assign_counts(ind, pick["counts"], pool)
 
     def _mutate_neighbor_segments(self, ind, pool=None):
@@ -1370,6 +1535,45 @@ class GeneticSolver:
         self.front_history.append(record)
         return record
 
+    def _suppress_similar(self, child, existing, max_retry=2, gap=2):
+        """抑制近似子代：与已生成个体结构相同或近似时换成差异更大的结构。
+
+        - 结构完全相同（差异度 0）必须换掉；
+        - 仅相差一个等分（差异度 1）视为近似方案：只要可行池内存在差异
+          明显的组合就替换；池内本身都近似时不做处理，避免无效重试。
+        """
+        if self.anchor_xs is None:
+            return child
+        pool = self._segment_pool()
+        if not pool:
+            return child
+        diverse_pool = self._has_diverse_pool(gap)
+        for _ in range(max_retry + 1):
+            key = self._struct_key(child)
+            same = False
+            near = False
+            for other in existing:
+                dist = self._struct_distance(key, self._struct_key(other))
+                if dist <= 0:
+                    same = True
+                    break
+                if dist < gap:
+                    near = True
+            if not same and not (near and diverse_pool):
+                return child
+            cur = self._counts_of(child)
+            exclude = {tuple(cur)} if cur is not None else None
+            used = [self._struct_key(item) for item in existing]
+            used.append(key)
+            pick = self._sample_allocation(exclude=exclude, used_structs=used,
+                                           pool=pool)
+            if pick is None:
+                return child
+            child._set_xs(anchor_candidate_xs(self.anchor_xs, pick["counts"]))
+            if not self._repair(child):
+                return child
+        return child
+
     def step(self):
         """进化一代：非支配排序 + 锦标赛选择 → 交叉 → 变异 → 约束修复。
 
@@ -1403,15 +1607,34 @@ class GeneticSolver:
                 rank[k] = layer
                 crowd[k] = dist
 
-        # 3) 精英保留：同层拥挤度大者优先（维持前沿多样性），带适应度复制
+        # 3) 精英保留：力学最优 + 支墩最少各留 1（双目标保优，防止少墩方向
+        #    早期被抹掉）；其余名额按非支配层与拥挤度补齐，带适应度复制
         ranked = sorted(range(len(pool)), key=lambda k: (
             rank[k], -crowd[k], pool[k].fitness, pool[k].pier_count))
         next_pop = []
-        for k in ranked[:self.elite]:
+        elite_sigs = set()
+
+        def _keep_elite(k):
+            if len(next_pop) >= self.elite:
+                return
             src = pool[k]
+            sig = src.signature()
+            if sig in elite_sigs:
+                return
+            elite_sigs.add(sig)
             next_pop.append(Individual(
                 src.xs, src.a, fitness=src.fitness, feasible=src.feasible,
                 indicators=dict(src.indicators)))
+
+        if self.elite >= 2:
+            _keep_elite(min(range(len(pool)), key=lambda k: (
+                pool[k].fitness, pool[k].pier_count)))
+            _keep_elite(min(range(len(pool)), key=lambda k: (
+                pool[k].pier_count, pool[k].fitness)))
+        for k in ranked:
+            if len(next_pop) >= self.elite:
+                break
+            _keep_elite(k)
 
         # 4) 锦标赛选择父本 → 交叉 → 变异 → 修复，填满种群
         attempts = 0
@@ -1432,6 +1655,9 @@ class GeneticSolver:
                     child = Individual(fallback.xs, fallback.a)
                     if not self._repair(child):
                         continue
+                else:
+                    # 抑制近似子代：避免同一批子代里出现大量类似方案
+                    child = self._suppress_similar(child, next_pop)
                 child.fitness = float("inf")
                 child.feasible = True
                 next_pop.append(child)   # 适应度 inf，待外部分析
