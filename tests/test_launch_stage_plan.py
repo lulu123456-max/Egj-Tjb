@@ -56,18 +56,27 @@ class TestLaunchStagePlan(unittest.TestCase):
 
     def test_window_is_derived_from_geometry(self):
         plan = self.plan
-        self.assertEqual(plan.station_shift, 20.0)
+        self.assertEqual(plan.station_shift, 0.0)
         self.assertEqual(plan.station_groups[0].raw_min, 20.0)
-        self.assertEqual(plan.station_groups[0].normalized_min, 0.0)
+        self.assertEqual(plan.station_groups[0].normalized_min, 20.0)
         self.assertEqual(len(plan.station_groups), 10)
         self.assertAlmostEqual(plan.bridge.head, 157.85)
         self.assertAlmostEqual(plan.bridge.guide_front, 188.05)
         self.assertEqual(plan.bridge.head_source, "guide_root")
-        self.assertAlmostEqual(plan.launch_end, 172.15)
+        self.assertAlmostEqual(plan.bridge.tail, 0.0)
+        self.assertAlmostEqual(plan.launch_end, 192.15)
         self.assertAlmostEqual(plan.support_front, 188.05)
         self.assertAlmostEqual(plan.support_rear, -0.15)
         self.assertEqual(plan.model_stage_count, 35)
-        self.assertAlmostEqual(plan.events[0].distance, 0.15)
+        self.assertAlmostEqual(plan.events[0].distance, 1.95)
+
+    def test_first_group_is_not_shifted_to_bridge_tail(self):
+        plan = self.plan
+        self.assertEqual(plan.bridge.tail, 0.0)
+        self.assertEqual(plan.station_shift, 0.0)
+        self.assertGreater(plan.station_groups[0].normalized_min, 0.0)
+        self.assertEqual(plan.supports[0].x_b, 20.0)
+        self.assertTrue(plan.supports[0].initially_active)
 
     def test_b_positive_direction_follows_model_orientation(self):
         # B sends +x as the launch direction.  This TJB template is drawn
@@ -78,25 +87,24 @@ class TestLaunchStagePlan(unittest.TestCase):
     def test_events_and_stage_count(self):
         plan = self.plan
         distances = [round(event.distance, 2) for event in plan.events]
-        self.assertEqual(distances, [0.15, 31.95, 40.15, 41.95, 80.15,
-                                     91.95, 120.15, 141.95, 170.15])
-        self.assertEqual(plan.event_count, 9)
-        self.assertEqual(len(plan.stages), 19)
+        self.assertEqual(distances, [
+            1.95, 11.95, 20.15, 51.95, 60.15, 61.95,
+            100.15, 111.95, 140.15, 161.95, 190.15,
+        ])
+        self.assertEqual(plan.event_count, 11)
+        self.assertEqual(len(plan.stages), 23)
         self.assertNotIn("initial", [stage.kind for stage in plan.stages])
         self.assertEqual([stage.kind for stage in plan.stages[:2]],
-                         ["before", "after_release"])
-        self.assertEqual(plan.stages[0].name, "顶推0.15")
+                         ["before", "after_up"])
+        self.assertEqual(plan.stages[0].name, "顶推1.95")
         self.assertEqual(plan.stages[-1].name, "最终状态")
-        self.assertEqual(plan.stages[1].name, "顶推0.15-脱离")
-        self.assertEqual(plan.stages[3].name, "顶推31.95-上墩")
-        self.assertEqual(plan.stages[-1].d, 172.15)
+        self.assertEqual(plan.stages[1].name, "顶推1.95-上墩")
+        self.assertEqual(plan.stages[3].name, "顶推11.95-上墩")
+        self.assertEqual(plan.stages[-1].d, 192.15)
 
     def test_first_and_final_support_states(self):
         first = self.plan.stages[0]
-        # P09/P10 are tie supports, but their x position is already covered by
-        # the unified support line (guide front), so they are active here.
-        self.assertEqual(first.active_supports,
-                         (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17))
+        self.assertEqual(first.active_supports, (0, 1, 2, 3, 4, 5, 6, 7))
         self.assertEqual(first.fixed_support, 4)
         final = self.plan.stages[-1]
         self.assertEqual(final.active_supports,
@@ -106,19 +114,20 @@ class TestLaunchStagePlan(unittest.TestCase):
     def test_unified_support_events(self):
         support = self.plan.supports[0]
         self.assertEqual(support.kind, "tie")
-        self.assertAlmostEqual(support.d_off, 0.15)
-        guide = self.plan.supports[16]
-        self.assertTrue(guide.initially_active)
-        self.assertAlmostEqual(guide.d_on, -8.05)
-        self.assertAlmostEqual(guide.d_off, 180.15)
-        self.assertEqual(self.plan.events[1].kind, "up")
+        self.assertAlmostEqual(support.d_off, 20.15)
+        guide = self.plan.supports[8]
+        self.assertFalse(guide.initially_active)
+        self.assertAlmostEqual(guide.d_on, 1.95)
+        self.assertAlmostEqual(guide.d_off, 190.15)
+        self.assertEqual(self.plan.events[0].kind, "up")
         self.assertEqual(
-            tuple(event.support_index for event in self.plan.events[1].events),
-            (18, 19),
+            tuple(event.support_index for event in self.plan.events[0].events),
+            (8, 9),
         )
         # Fixed support candidates are all active supports, including guide
-        # supports.  At d=120.15 the nearest active pier is P17/P18 at x=180.
-        self.assertEqual(self.plan.stages[12].fixed_support, 16)
+        # supports.  At d=140.15 the nearest active pier is the support pair
+        # at x=200.
+        self.assertEqual(self.plan.stages[16].fixed_support, 16)
 
     def test_permanent_piers_are_included_from_b_coordinates(self):
         """永久墩不是基础模型旧支座，和临时墩一起由 B 坐标生成支承。"""
@@ -142,12 +151,12 @@ class TestLaunchStagePlan(unittest.TestCase):
         self.assertEqual(plan.events, self.plan.events)
 
     def test_support_y_switches_from_guide_to_tie(self):
-        support = self.plan.supports[16]
+        support = self.plan.supports[8]
         self.assertEqual(support.kind, "tie")
         self.assertAlmostEqual(support.guide_t, -14.764)
         self.assertAlmostEqual(support.tie_t, -15.8)
         self.assertAlmostEqual(
-            support_y_at_stage(support, 0.15, self.plan.bridge), -14.764
+            support_y_at_stage(support, 1.95, self.plan.bridge), -14.764
         )
         self.assertAlmostEqual(
             support_y_at_stage(support, self.plan.launch_end, self.plan.bridge), -15.8
@@ -205,6 +214,17 @@ class TestLaunchStagePlan(unittest.TestCase):
         piers = (Pier(x=0.0, y=-15.8),)
         with self.assertRaises(LaunchModelError) as ctx:
             plan_launch_stages(self.model, piers, self.profile, self.launch_direction)
+        self.assertEqual(ctx.exception.code, "INVALID_COORDINATE")
+
+    def test_negative_pier_x_is_rejected(self):
+        piers = (
+            Pier(x=-1.0, y=-15.8),
+            Pier(x=300.0, y=-15.8),
+        )
+        with self.assertRaises(LaunchModelError) as ctx:
+            plan_launch_stages(
+                self.model, piers, self.profile, self.launch_direction
+            )
         self.assertEqual(ctx.exception.code, "INVALID_COORDINATE")
 
 

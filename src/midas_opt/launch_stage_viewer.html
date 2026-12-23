@@ -291,7 +291,7 @@
         <span class="legend-item"><span class="legend-dot dot-inactive"></span>非活动支墩</span>
         <span class="legend-item"><span class="legend-dot dot-fixed"></span>固定支座</span>
       </div>
-      <p class="footnote">纵轴剖面示意：支墩按“平移后 x”固定，桥体随当前阶段位移 d 沿顶推方向移动。横向支承线及 y 坐标见下方输入表。模型按已拼装完成状态处理；不再生成初始状态阶段，第一个阶段为第一次事件前的状态。</p>
+      <p class="footnote">纵轴剖面示意：支墩按 B 原始 x（桥尾固定在 0）固定，桥体随当前阶段位移 d 沿顶推方向移动。横向支承线及 y 坐标见下方输入表。M2 不生成单独的“初始状态”阶段；M3 在前面保留“拼主拱”和“拼导梁”两个 d=0 的初始拼装受力阶段，第一个 M2 阶段为第一次事件前的状态。</p>
       <div class="stage-detail" id="stageDetail"></div>
     </section>
 
@@ -326,7 +326,7 @@
         <table id="supportTable">
           <thead>
             <tr>
-              <th>支墩</th><th>原始 x (m)</th><th>输入 y (m)</th><th>平移后 x (m)</th>
+              <th>支墩</th><th>B 原始 x (m)</th><th>输入 y (m)</th>
               <th class="num">导梁 y (m)</th><th class="num">系梁 y (m)</th><th>起点活动</th>
               <th class="num">d_on (m)</th><th class="num">d_off (m)</th><th>事件</th>
             </tr>
@@ -335,7 +335,7 @@
         </table>
       </div>
       <p class="footnote">
-        计算规则：上墩距离 = 平移后 x − 导梁线前端 s_max；脱离距离 = 平移后 x − 系梁线后端 s_min。
+        计算规则：上墩距离 = B 原始 x − 导梁线前端 s_max；脱离距离 = B 原始 x − 系梁线后端 s_min。
         只保留 0 到 D 之间的事件，按事件前后成对生成阶段。
       </p>
     </section>
@@ -393,10 +393,10 @@
         const n = DATA.normalization;
         const cards = [
           ["主桥头 L", fmt(b.head) + " m", "从桥尾 0 到" + (headSource[DATA.meta.head_source] || DATA.meta.head_source)],
-          ["最后一组平移后", fmt(n.normalized_last_support_x) + " m", "原始最后一组 " + fmt(n.last_group_raw_max) + " m"],
+          ["最后一组", fmt(n.normalized_last_support_x) + " m", "B 原始 x 最大 " + fmt(n.last_group_raw_max) + " m"],
           ["顶推总距离 D", fmt(s.launch_end) + " m", "D = 末组 x − L"],
-          ["事件 / 阶段", s.event_count + " / " + s.stage_count, "不含初始状态；事件前后 + 最终状态"],
-          ["支墩 / 组", s.support_count + " / " + n.group_count, "首组平移 " + fmt(n.station_shift) + " m 后落 0"]
+          ["事件 / 阶段", s.event_count + " / " + s.stage_count, "M2 事件前后 + 最终状态；M3 另加拼主拱/拼导梁"],
+          ["支墩 / 组", s.support_count + " / " + n.group_count, "首组 x = " + fmt(n.first_group_raw_min) + " m；桥尾固定 0，不平移"]
         ];
         $("summaryCards").innerHTML = cards.map((card) => (
           '<div class="card"><div class="card-label">' + esc(card[0]) +
@@ -413,14 +413,12 @@
         const guideY = DATA.y_mapping.guide.map((v) => shortNum(v, 3)).join(" / ");
         const tieY = DATA.y_mapping.tie.map((v) => shortNum(v, 3)).join(" / ");
         const rows = [
-          ["坐标约定", "B 原点 = 初始桥尾横向中点；x 沿顶推方向，y 横桥向。A 将全部支墩 x 减去首组 x，使首组落在桥尾。"],
-          ["第一组", "原始 x 最小 " + fmt(n.first_group_raw_min) + " m；全部 x 减去 " +
-            fmt(n.station_shift) + " m <span class='arrow'>→</span> 平移后第一组 x = " +
-            fmt(n.first_group_normalized_min) + " m"],
+          ["坐标约定", "B 原点 = 初始桥尾横向中点；x 沿顶推方向，y 横桥向。桥尾固定在 x=0，支墩 x 按 B 原始值使用，不做首组平移。"],
+          ["第一组", "B 原始 x 最小 " + fmt(n.first_group_raw_min) + " m；不移动，直接作为支墩位置。"],
+          ["拼装受力", "拼主拱（主桥/主梁拼装，d=0，导梁未装）→ 拼导梁（d=0，导梁已装）；两个阶段由 M3 放在顶推阶段之前，支墩状态按新的 d=0 坐标重算。"],
           ["主桥头", "L = " + fmt(b.head) + " m（" + esc(source) + "；导梁前端到桥尾 " +
             fmt(b.guide_front) + " m）"],
-          ["最后一组", "原始 x 最大 " + fmt(n.last_group_raw_max) + " m；平移后 x = " +
-            fmt(n.normalized_last_support_x) + " m"],
+          ["最后一组", "B 原始 x 最大 " + fmt(n.last_group_raw_max) + " m；不平移。"],
           ["顶推距离", "<span class='formula'>D = " + fmt(n.normalized_last_support_x) +
             " − " + fmt(b.head) + " = " + fmt(s.launch_end) + " m</span>"],
           ["统一支承线", "所有有效纵向支承线合并为一条连续线：后端 " +
@@ -457,7 +455,6 @@
             "<td><b>" + esc(s.id) + "</b></td>" +
             "<td class='num mono'>" + fmt(s.raw_x) + "</td>" +
             "<td class='num mono'>" + fmt(s.raw_y) + "</td>" +
-            "<td class='num mono'>" + fmt(s.x) + "</td>" +
             "<td class='num mono'>" + guideY + "</td>" +
             "<td class='num mono'>" + tieY + "</td>" +
             "<td>" + (s.initially_active ? "是" : "否") + "</td>" +
@@ -574,7 +571,7 @@
           "<h3>活动支墩</h3><div class='chips'>" + (activeChips || '<span class="muted">无</span>') + "</div>" +
           "<div class='fixed-box'>" +
             "<p><b>固定支座：</b>" +
-              (fixed ? esc(supportLabel(fixed, stage.d)) + "；平移后 x = " + fmt(fixed.x) +
+              (fixed ? esc(supportLabel(fixed, stage.d)) + "；x = " + fmt(fixed.x) +
                 " m；距当前主桥中点 " +
                 fmt(Math.abs((fixed.x - stage.d) - midpoint)) + " m" : "无") + "</p>" +
             "<p class='muted'>固定支座按“所有活动支墩中离主桥中点最近”选择；同桩号并列时取横向负侧。其余支墩纵向滑动。</p>" +
@@ -639,7 +636,7 @@
             "' y2='" + (axisY + 6) + "' stroke='#90a3bd'/>");
           parts.push(svgText(px, axisY + 23, shortNum(x, 1), { size: 11 }));
         }
-        parts.push(svgText(W - right, H - 12, "沿顶推方向，平移后里程 (m)",
+        parts.push(svgText(W - right, H - 12, "沿顶推方向，B 原始 x (m)",
           { size: 11, anchor: "end" }));
 
         const firstX = sx(normalization.first_group_normalized_min);
@@ -720,8 +717,8 @@
             support.x - stage.d > DATA.bridge.head ? "导梁段" : "系梁段";
           const tip = support.id + " · " + phase + " y=" +
             fmt(effectiveSupportY(support, stage.d)) + "（输入 y=" + fmt(support.raw_y) +
-            "）· 原始 x=" + fmt(support.raw_x) + " · 平移后 x=" +
-            fmt(support.x) + " · " + (active ? "活动" : "非活动") + (fixed ? " · 固定" : "");
+            "）· B 原始 x=" + fmt(support.raw_x) + " · " +
+            (active ? "活动" : "非活动") + (fixed ? " · 固定" : "");
           parts.push("<g><title>" + esc(tip) + "</title><circle cx='" + px + "' cy='" +
             supportY + "' r='" + radius + "' fill='" + fill + "' stroke='" + stroke +
             "' stroke-width='" + (fixed ? 3 : 1.5) + "'/></g>");

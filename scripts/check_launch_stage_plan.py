@@ -35,14 +35,15 @@ def main() -> int:
         model, demo_piers(), launch_direction=(1.0, 0.0)
     )
     assert plan.model_stage_count == 35
-    assert abs(plan.station_shift - 20.0) < 1e-6
+    assert abs(plan.station_shift - 0.0) < 1e-6
     assert abs(plan.bridge.head - 157.85) < 1e-6
-    assert abs(plan.launch_end - 172.15) < 1e-6
+    assert abs(plan.bridge.tail - 0.0) < 1e-6
+    assert abs(plan.launch_end - 192.15) < 1e-6
     assert abs(plan.support_front - 188.05) < 1e-6
     assert abs(plan.support_rear + 0.15) < 1e-6
-    assert plan.event_count == 9
-    assert len(plan.stages) == 19
-    assert plan.stages[0].name == "顶推0.15"
+    assert plan.event_count == 11
+    assert len(plan.stages) == 23
+    assert plan.stages[0].name == "顶推1.95"
     assert plan.stages[-1].name == "最终状态"
     assert all(stage.kind != "initial" for stage in plan.stages)
     assert plan.stages[0].fixed_support == 4
@@ -52,7 +53,7 @@ def main() -> int:
     assert abs(guide_support.tie_t + 15.8) < 1e-6
 
     print(f"model_stage_count={plan.model_stage_count} (ignored by M2)")
-    print(f"shift={plan.station_shift:.3f} head={plan.bridge.head:.3f} "
+    print(f"station_shift={plan.station_shift:.3f} head={plan.bridge.head:.3f} "
           f"D={plan.launch_end:.3f} events={plan.event_count} "
           f"stages={len(plan.stages)} support=[{plan.support_rear:.3f}, "
           f"{plan.support_front:.3f}]")

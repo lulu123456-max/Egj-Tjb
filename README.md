@@ -21,7 +21,7 @@
 | `src/midas_opt/support_mapper.py` | 墩位 → 节点/支承组的映射与可行性判定 |
 | `src/midas_opt/mct_doc.py` | MCT 模板只读解析：节点/单元/组/约束/边界组/施工阶段 |
 | `src/midas_opt/launch_geometry.py` | 顶推坐标约定、尾部跨中与导梁/系梁纵向支承线识别 |
-| `src/midas_opt/launch_stage_plan.py` | M2 几何驱动阶段规划：平移、顶推窗口、事件、阶段表和固定支座 |
+| `src/midas_opt/launch_stage_plan.py` | M2 几何驱动阶段规划：桥尾 x=0、顶推窗口、事件、阶段表和固定支座 |
 | `src/midas_opt/launch_stage_viewer.py` / `launch_stage_viewer.html` | M2 本地网页看板的数据与模板 |
 | `src/midas_opt/launch_population_viewer.py` / `launch_population_viewer.html` | 初始种群批量看板：50 条方案逐条生成/标记不合理，并在同一页面切换查看 |
 | `src/midas_opt/mapi_model.py` | MAPI DB 读写与 API 模型快照（节点/单元/组/约束/阶段/梁荷载） |

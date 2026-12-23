@@ -51,8 +51,8 @@ class TestLaunchStageViewer(unittest.TestCase):
     def test_payload_mapping(self):
         payload = self.payload
         self.assertEqual(payload["meta"]["model_stage_count"], 35)
-        self.assertEqual(payload["summary"]["stage_count"], 19)
-        self.assertEqual(payload["summary"]["event_count"], 9)
+        self.assertEqual(payload["summary"]["stage_count"], 23)
+        self.assertEqual(payload["summary"]["event_count"], 11)
         self.assertAlmostEqual(payload["support_system"]["front"], 188.05)
         self.assertAlmostEqual(payload["support_system"]["rear"], -0.15)
         self.assertEqual(
@@ -63,32 +63,34 @@ class TestLaunchStageViewer(unittest.TestCase):
             [round(value, 3) for value in payload["y_mapping"]["tie"]],
             [-15.8, 15.8],
         )
-        self.assertAlmostEqual(payload["summary"]["launch_end"], 172.15)
+        self.assertAlmostEqual(payload["summary"]["launch_end"], 192.15)
         self.assertAlmostEqual(payload["normalization"]["first_group_raw_min"], 20.0)
-        self.assertAlmostEqual(payload["normalization"]["station_shift"], 20.0)
-        self.assertAlmostEqual(payload["normalization"]["first_group_normalized_min"], 0.0)
-        self.assertAlmostEqual(payload["normalization"]["last_group_normalized_max"], 330.0)
+        self.assertAlmostEqual(payload["normalization"]["station_shift"], 0.0)
+        self.assertAlmostEqual(payload["normalization"]["first_group_normalized_min"], 20.0)
+        self.assertAlmostEqual(payload["normalization"]["last_group_normalized_max"], 350.0)
 
     def test_supports_stages_and_events(self):
         first = self.payload["supports"][0]
         self.assertEqual(first["raw_x"], 20.0)
         self.assertEqual(first["raw_y"], -15.8)
-        self.assertEqual(first["x"], 0.0)
+        self.assertEqual(first["x"], 20.0)
         self.assertTrue(first["initially_active"])
         self.assertAlmostEqual(first["guide_t"], -14.764)
         self.assertAlmostEqual(first["tie_t"], -15.8)
         self.assertEqual(first["event"]["kind"], "release")
         stage = self.payload["stages"][0]
-        self.assertEqual(stage["name"], "顶推0.15")
+        self.assertEqual(stage["name"], "顶推1.95")
         self.assertEqual(stage["fixed_support_id"], "P05")
-        self.assertIn("P17", stage["active_support_ids"])
+        self.assertNotIn("P17", stage["active_support_ids"])
         self.assertEqual(self.payload["events"][1]["kind"], "up")
-        self.assertEqual(self.payload["events"][1]["support_ids"], ["P19", "P20"])
+        self.assertEqual(self.payload["events"][1]["support_ids"], ["P17", "P18"])
 
     def test_html_is_self_contained_and_embeds_payload(self):
         html = render_viewer_html(self.payload)
         self.assertIn("<title>M2 顶推阶段规划看板</title>", html)
-        self.assertIn("不含初始状态", html)
+        self.assertIn("拼主拱", html)
+        self.assertIn("拼导梁", html)
+        self.assertIn("桥尾固定在 x=0", html)
         self.assertIn("统一支承线", html)
         self.assertNotIn("活动系梁支墩", html)
         match = re.search(
