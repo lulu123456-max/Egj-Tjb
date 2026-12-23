@@ -131,7 +131,8 @@ def main() -> int:
 
         print(f"case: {case_id} ({source})")
         print(f"model: {model_path}")
-        print(f"support groups: {len(plan.station_groups)}  shift: {plan.station_shift:.3f} m")
+        print(f"support groups: {len(plan.station_groups)}  "
+              f"bridge tail: {plan.bridge.tail:.3f} m")
         print(f"bridge head L: {plan.bridge.head:.3f} m  "
               f"last support x: {max(s.x_b for s in plan.supports):.3f} m")
         print(f"push distance D: {plan.launch_end:.3f} m  "

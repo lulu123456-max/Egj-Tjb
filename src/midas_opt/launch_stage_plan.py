@@ -8,8 +8,9 @@ stages.  All longitudinal support lines are treated as one continuous line;
 support beam types are not distinguished, and no initial stage is emitted.
 
 B coordinates are relative to the initial tail midspan: x is positive along
-the launch direction and y is transverse.  A shifts all support x values by
-the first support group so that the initial bridge tail is at x=0.
+the launch direction and y is transverse.  The initial bridge tail is fixed
+at x=0; support x values are used as supplied, without first-group
+normalization.
 
 No MCT is written and no MIDAS API is called here.
 """
@@ -357,13 +358,17 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
 
     raw_piers = tuple(piers)
     groups = _group_stations(raw_piers, profile.station_tolerance_m)
-    shift = groups[0].raw_min
     raw_last = max(float(pier.x) for pier in raw_piers)
-    normalized_last = raw_last - shift
+    if any(float(pier.x) < 0.0 for pier in raw_piers):
+        raise LaunchModelError(
+            "支墩 x 坐标不能小于初始桥尾的 x=0",
+            code="INVALID_COORDINATE",
+        )
+    normalized_last = raw_last
 
     normalized_piers = tuple(
         Pier(
-            x=float(pier.x) - shift,
+            x=float(pier.x),
             y=float(pier.y),
             section_id=pier.section_id,
             pier_type=pier.pier_type,
@@ -381,7 +386,7 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
     launch_end = normalized_last - bridge.head
     if launch_end <= 0.0:
         raise LaunchModelError(
-            f"最后一组支墩（平移后 x={normalized_last:.3f}）未超过主桥头部"
+            f"最后一组支墩（x={normalized_last:.3f}）未超过主桥头部"
             f"（x={bridge.head:.3f}），无法形成有效顶推过程",
             code="INVALID_COORDINATE",
         )
@@ -402,8 +407,8 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
             index=group.index,
             raw_min=group.raw_min,
             raw_max=group.raw_max,
-            normalized_min=group.raw_min - shift,
-            normalized_max=group.raw_max - shift,
+            normalized_min=group.raw_min,
+            normalized_max=group.raw_max,
             pier_indices=group.pier_indices,
         )
         for group in groups
@@ -416,7 +421,7 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
         support_rear=support_rear,
         raw_piers=raw_piers,
         station_groups=tuple(normalized_groups),
-        station_shift=shift,
+        station_shift=0.0,
         bridge=bridge,
         supports=tuple(supports),
         events=tuple(event_groups),

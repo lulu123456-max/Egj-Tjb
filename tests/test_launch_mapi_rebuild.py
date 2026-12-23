@@ -53,7 +53,7 @@ def shorter_piers() -> tuple[Pier, ...]:
 
 
 def evenly_spaced_population_piers() -> tuple[Pier, ...]:
-    """A real GA_InitialPopulation(3) case, with 14 supports and 18 stages."""
+    """A real GA_InitialPopulation(3) case, with 14 supports and 20 stages."""
     return tuple(
         Pier(x=x, y=y)
         for x in (
@@ -251,7 +251,7 @@ class TestMapiPlan(unittest.TestCase):
         plan = plan_launch_mapi_rebuild(
             self.base_raw, self.geometry, evenly_spaced_population_piers()
         )
-        self.assertEqual(len(plan.stage_names), 18)
+        self.assertEqual(len(plan.stage_names), 20)
         self.assertTrue(plan.new_element_ids)
 
         def coordinates(node_id: int) -> tuple[float, float, float]:
@@ -275,10 +275,18 @@ class TestMapiPlan(unittest.TestCase):
         self.assertFalse(arch.guide_active)
         self.assertEqual(len(arch.active_supports), 8)
         self.assertTrue(guide.guide_active)
-        self.assertEqual(len(guide.active_supports), 12)
-        # P09/P10 and P17/P18 are the guide-line supports at d=0.
-        self.assertEqual(set(guide.active_supports) - set(arch.active_supports),
-                         {8, 9, 16, 17})
+        self.assertEqual(len(guide.active_supports), 8)
+        # Both initial assembly force stages are at the bridge-tail x=0.
+        self.assertEqual(arch.distance, 0.0)
+        self.assertEqual(guide.distance, 0.0)
+        self.assertEqual(arch.fixed_support, 2)
+        self.assertEqual(guide.fixed_support, 2)
+        # The guide stage has the same initial supports as the main bridge
+        # stage; it differs by the guide structural group and loads.
+        self.assertEqual(
+            set(guide.active_supports) - set(arch.active_supports), set()
+        )
+        self.assertEqual(self.plan.stage_names[:2], ("拼主拱", "拼导梁"))
 
     def test_permanent_piers_are_generated_from_b_coordinates(self) -> None:
         piers = tuple(
@@ -393,16 +401,22 @@ class TestMapiPlan(unittest.TestCase):
         self.assertIn("导梁", new_final.get("DACT_BNGR", []))
 
     def test_contact_y_uses_guide_line_in_guide_assembly(self) -> None:
-        guide_state = self.plan.support_states[1]
-        support_id = 8  # P09
+        plan = plan_launch_mapi_rebuild(
+            self.base_raw, self.geometry, shorter_piers()
+        )
+        guide_state = plan.support_states[1]
+        support = next(
+            item for item in plan.planning.supports
+            if abs(item.x_b - 180.0) < 1e-6 and item.y_b < 0
+        )
+        support_id = support.index
         node_id = guide_state.contact_nodes[support_id]
-        node = self.plan.node_assignments.get(str(node_id))
+        node = plan.node_assignments.get(str(node_id))
         if node is None:
             node = self.base_raw.nodes[str(node_id)]
         x = float(node["X"])
         y = float(node["Y"])
-        s, t = self.plan.planning.frame.project((x, y))
-        support = self.plan.planning.supports[support_id]
+        s, t = plan.planning.frame.project((x, y))
         self.assertAlmostEqual(s, support.x_b, places=4)
         self.assertAlmostEqual(t, support.guide_t, places=4)
 
