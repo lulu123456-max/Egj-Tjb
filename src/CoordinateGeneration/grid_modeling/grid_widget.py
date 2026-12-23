@@ -342,6 +342,18 @@ class GridTab(QWidget):
             "筛选间距均匀的方案，无可行方案时自动放宽并提示")
         ga_form_right.addRow("临时墩间距差容许值", self.sp_spacing_tol)
 
+        self.sp_fitness_tol = QDoubleSpinBox()
+        self.sp_fitness_tol.setRange(0.0, 50.0)
+        self.sp_fitness_tol.setSingleStep(0.5)
+        self.sp_fitness_tol.setDecimals(2)
+        self.sp_fitness_tol.setValue(1.0)
+        self.sp_fitness_tol.setSuffix(" %")
+        self.sp_fitness_tol.setToolTip(
+            "主推荐方案的力学容许偏差：六项指标均不超限且适应度与全局最优"
+            "相对差不超过该百分比时，取其中临时墩数最少的方案；0% 表示"
+            "只在力学得分完全相同的情况下比较墩数")
+        ga_form_right.addRow("力学最优容许偏差", self.sp_fitness_tol)
+
         self.sp_sigma_y = QDoubleSpinBox()
         self.sp_sigma_y.setRange(0.0, 100.0)
         self.sp_sigma_y.setSingleStep(0.5)
@@ -423,7 +435,8 @@ class GridTab(QWidget):
         params_layout.addWidget(fitness_group, 1)
 
         self.b_ga_init = add_button(
-            "⑧ 生成初始种群并导出 JSON", self.generate_initial_population)
+            "⑧ 开始自动优化", self.generate_initial_population)
+        self.auto_optimize_enabled = False
         self.solver = None
 
         self.lbl_info = QLabel("未加载图纸")
@@ -1244,6 +1257,7 @@ class GridTab(QWidget):
             "n_max": self.sp_nmax.value(),
             "min_spacing": self.sp_min_spacing.value(),
             "spacing_tol": self.sp_spacing_tol.value(),
+            "fitness_rel_tol": self.sp_fitness_tol.value() / 100.0,
             # 与“生成候选点位”共用同一个 Y 幅值输入
             "y_amp": self.sp_y_amp.value(),
             "sigma_y": self.sp_sigma_y.value(),
@@ -1285,19 +1299,25 @@ class GridTab(QWidget):
         if n_adjusted or getattr(solver, "spacing_tol_relaxed", False):
             title = ("有效区域不足，已自动降列" if n_adjusted
                      else "间距差容许值已自动放宽")
-            QMessageBox.information(self, title, solver.column_hint)
-
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "导出初始种群坐标 JSON",
-            "exports/GA_InitialPopulation.json",
-            "JSON 文件 (*.json)",
-        )
-        if not path:
-            return
+            if self.auto_optimize_enabled:
+                self.status("{}：{}".format(title, solver.column_hint))
+            else:
+                QMessageBox.information(self, title, solver.column_hint)
 
         # 任务号唯一化：避免多次生成互相覆盖，监控也能区分不同批次
         task_id = "TASK-GA-INIT-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        if self.auto_optimize_enabled:
+            path = os.path.join(
+                "exports", "GA_InitialPopulation_{}.json".format(task_id))
+        else:
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "导出初始种群坐标 JSON",
+                "exports/GA_InitialPopulation.json",
+                "JSON 文件 (*.json)",
+            )
+            if not path:
+                return
         try:
             request = solver.export_population(
                 generation=0,
@@ -1357,9 +1377,9 @@ class GridTab(QWidget):
         else:
             spacing_text = "x {:.2f}".format(solver.pop[0].step)
         self.status(
-            "初始种群已生成：{} 个方案（每方案 {} 个临时墩，{} 列 × 2 排，"
-            "Y 固定 {}, {}；固定永久墩 {} 个），已导出 {}。A 侧 M4 将使用"
-            "上传的 .mcb 模型自动开始计算，结果回填后按六指标计算适应度。".format(
+            "{}：{} 个方案（每方案 {} 个临时墩，{} 列 × 2 排，"
+            "Y 固定 {}, {}；固定永久墩 {} 个），已导出 {}。{}".format(
+                "自动优化已启动" if self.auto_optimize_enabled else "初始种群已生成",
                 len(request["cases"]),
                 solver.pop[0].n_x * 2,
                 solver.pop[0].n_x,
@@ -1367,19 +1387,49 @@ class GridTab(QWidget):
                 spacing_text,
                 len(self.grid.permanent_piers),
                 os.path.basename(path),
+                "将自动迭代至收敛并给出推荐方案" if self.auto_optimize_enabled
+                else "A 侧 M4 将使用上传的 .mcb 模型自动开始计算，结果回填后按六指标计算适应度",
             )
         )
-        QMessageBox.information(
-            self,
-            "初始种群已导出",
-            "已生成 {} 个方案，仅含坐标（无钢筋用料编码）：\n{}\n\n"
-            "文件为 B → A 的 AnalysisRequest；\n"
-            "已切换到「进度监控」页，A 侧将自动开始 M4 计算；"
-            "若尚未上传 .mcb 模型，会提示选择模型。".format(
-                len(request["cases"]), path),
-        )
+        if not self.auto_optimize_enabled:
+            QMessageBox.information(
+                self,
+                "初始种群已导出",
+                "已生成 {} 个方案，仅含坐标（无钢筋用料编码）：\n{}\n\n"
+                "文件为 B → A 的 AnalysisRequest；\n"
+                "已切换到「进度监控」页，A 侧将自动开始 M4 计算；"
+                "若尚未上传 .mcb 模型，会提示选择模型。".format(
+                    len(request["cases"]), path),
+            )
         # 通知主窗口切换到监控页、轮询该任务并自动启动 M4
         self.population_exported.emit(task_id, str(exchange_dir))
+
+    def highlight_recommendation(self, scheme):
+        """在图纸上高亮推荐方案的临时墩（永久墩由常驻图元单独绘制）。"""
+        self._clear_candidate_items()
+        temporary = [p for p in scheme.get("piers", [])
+                     if p.get("pier_type", "temporary") == "temporary"]
+        if self.affine is None:
+            return
+        xs = sorted({round(float(p["x"]), 6) for p in temporary})
+        x_index = {value: idx + 1 for idx, value in enumerate(xs)}
+        for pier in temporary:
+            x, y = float(pier["x"]), float(pier["y"])
+            image_point = self.affine.to_image(x, y)
+            item = QGraphicsEllipseItem(
+                image_point[0] - 6, image_point[1] - 6, 12, 12)
+            item.setPen(QPen(QColor(0, 160, 120), 2))
+            item.setBrush(QBrush(QColor(0, 160, 120, 150)))
+            item.setToolTip(
+                "推荐方案 X={:.2f}(第{}列), Y={:.2f}".format(
+                    x, x_index.get(round(x, 6), 0), y))
+            self.scene.addItem(item)
+            self.candidate_items.append(item)
+        self.candidate_points = [(float(p["x"]), float(p["y"]))
+                                 for p in temporary]
+        self.status("已在图上高亮推荐方案：{}（{} 个临时墩，适应度 {:.4f}）".format(
+            scheme.get("label", ""), len(temporary),
+            scheme.get("fitness", float("inf"))))
 
     # ---------------- 导入 ----------------
     # 说明：「导出栅格约束 JSON」与「导出 MIDAS 坐标 JSON」已按需求移除。

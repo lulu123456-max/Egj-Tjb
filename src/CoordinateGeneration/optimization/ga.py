@@ -980,6 +980,15 @@ class GeneticSolver:
         self.archive = sorted(non_dom, key=lambda x: (x.pier_count, x.fitness))
         return self.archive
 
+    def evaluated_individuals(self):
+        """跨代档案 ∪ 当前种群中所有已评价个体（按布局签名去重）。"""
+        items = list(self.archive)
+        items.extend(self.pop[i] for i in self._finite_indices())
+        unique = {}
+        for ind in items:
+            unique.setdefault(ind.signature(), ind)
+        return list(unique.values())
+
     def pareto_front(self, indices=None):
         """返回 Pareto 前沿（非支配解列表），按 (墩数, 力学得分) 升序。
 
@@ -987,17 +996,12 @@ class GeneticSolver:
         批下标内筛选（用于单代前沿）。
         """
         if indices is None:
-            candidates = list(self.archive)
-            candidates.extend(self.pop[i] for i in self._finite_indices())
+            items = self.evaluated_individuals()
         else:
-            candidates = [self.pop[i] for i in indices
-                          if math.isfinite(self.pop[i].fitness)]
-        if not candidates:
+            items = [self.pop[i] for i in indices
+                     if math.isfinite(self.pop[i].fitness)]
+        if not items:
             return []
-        unique = {}
-        for ind in candidates:
-            unique.setdefault(ind.signature(), ind)
-        items = list(unique.values())
         fronts = fast_non_dominated_sort(items)
         front = [items[i] for i in fronts[0]] if fronts else []
         return sorted(front, key=lambda x: (x.pier_count, x.fitness))
