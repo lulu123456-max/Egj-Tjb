@@ -27,7 +27,7 @@ configure_qt_environment()
 from PyQt5.QtWidgets import QApplication  # noqa: E402
 
 from src.midas_opt import launch_gui  # noqa: E402
-from src.midas_opt.config import MapiConfig  # noqa: E402
+from src.midas_opt.config import MapiConfig, MapiKeyStatus  # noqa: E402
 from src.midas_opt.exchange import (  # noqa: E402
     request_filename,
     response_filename,
@@ -440,6 +440,137 @@ class TestJointWindowAutoRun(unittest.TestCase):
 
             self.assertEqual(window.ed_model.text(), str(model.resolve()))
             prepare.assert_called_once_with(model.resolve())
+
+    def test_startup_shows_masked_mapi_key_status_without_popup(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        status = MapiKeyStatus(
+            available=True, source="registry", masked_key="abcd...wxyz"
+        )
+        with patch(
+            "src.CoordinateGeneration.main.inspect_mapi_key",
+            return_value=status,
+        ), patch(
+            "src.CoordinateGeneration.main.QMessageBox.warning"
+        ) as warning:
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+
+        self.assertIn("已找到", window.lbl_mapi_key.text())
+        self.assertIn("abcd...wxyz", window.lbl_mapi_key.text())
+        self.assertIn("Windows 注册表", window.lbl_mapi_key.text())
+        warning.assert_not_called()
+
+    def test_startup_reads_registry_key_without_manual_input(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        with patch.dict(os.environ, {"MAPI_KEY": ""}, clear=False), patch(
+            "src.midas_opt.config._from_registry",
+            return_value="registry-key-0123456789-abcdef",
+        ), patch(
+            "src.midas_opt.config._from_file", return_value=""
+        ), patch(
+            "src.CoordinateGeneration.main.QMessageBox.warning"
+        ) as warning:
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+
+        self.assertIn("已找到", window.lbl_mapi_key.text())
+        self.assertIn("Windows 注册表", window.lbl_mapi_key.text())
+        self.assertNotIn(
+            "registry-key-0123456789-abcdef", window.lbl_mapi_key.text()
+        )
+        warning.assert_not_called()
+
+    def test_missing_key_at_startup_shows_guidance_without_popup(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        status = MapiKeyStatus(
+            available=False,
+            source="missing",
+            guidance="请先打开 MIDAS Civil NX 并点 Apps > Connect",
+        )
+        with patch(
+            "src.CoordinateGeneration.main.inspect_mapi_key",
+            return_value=status,
+        ), patch(
+            "src.CoordinateGeneration.main.QMessageBox.warning"
+        ) as warning:
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+
+        self.assertIn("未找到", window.lbl_mapi_key.text())
+        self.assertIn("Apps > Connect", window.lbl_mapi_key.text())
+        warning.assert_not_called()
+
+    def test_refresh_key_retries_failed_preparation_without_restart(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        missing = MapiKeyStatus(
+            available=False,
+            source="missing",
+            guidance="请先打开 MIDAS 并 Connect",
+        )
+        available = MapiKeyStatus(
+            available=True, source="registry", masked_key="abcd...wxyz"
+        )
+        with patch(
+            "src.CoordinateGeneration.main.inspect_mapi_key",
+            return_value=missing,
+        ) as inspect_key, patch(
+            "src.CoordinateGeneration.main.QMessageBox.warning"
+        ):
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+            window.ed_model.setText("C:/models/bridge.mcb")
+            window._prepare_failed = True
+            inspect_key.return_value = available
+            with patch.object(window, "_start_midas_preparation") as prepare:
+                window._on_refresh_mapi_key()
+
+        prepare.assert_called_once_with("C:/models/bridge.mcb")
+        self.assertIn("已找到", window.lbl_mapi_key.text())
+
+    def test_refresh_key_does_not_retry_when_busy(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        available = MapiKeyStatus(
+            available=True, source="registry", masked_key="abcd...wxyz"
+        )
+        with patch(
+            "src.CoordinateGeneration.main.inspect_mapi_key",
+            return_value=available,
+        ):
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+            window.ed_model.setText("C:/models/bridge.mcb")
+            window._prepare_failed = True
+            window._m4_busy = True
+            with patch.object(window, "_start_midas_preparation") as prepare:
+                window._on_refresh_mapi_key()
+
+        prepare.assert_not_called()
+
+    def test_refresh_key_warns_again_when_key_still_missing(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        missing = MapiKeyStatus(
+            available=False,
+            source="missing",
+            guidance="请先打开 MIDAS Civil NX 并点 Apps > Connect",
+        )
+        with patch(
+            "src.CoordinateGeneration.main.inspect_mapi_key",
+            return_value=missing,
+        ), patch(
+            "src.CoordinateGeneration.main.QMessageBox.warning"
+        ) as warning:
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+            window._on_refresh_mapi_key()
+
+        warning.assert_called_once()
+        self.assertIn("未找到", window.lbl_mapi_key.text())
 
 
 if __name__ == "__main__":

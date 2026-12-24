@@ -16,6 +16,9 @@ requests.post(base + "/doc/open", headers=headers, json={"Argument": r"D:\...\�
 
 Key 不写进仓库：优先环境变量 `MAPI_KEY`，其次注册表
 `HKCU\Software\MIDAS\CVLwNX_CH\CONNECTION\Key`。
+完整读取顺序是：显式参数 > 环境变量 `MAPI_KEY` > 注册表 > 本地文件
+`_mapi_key.txt`；空白值会继续尝试下一级。联调界面启动时只显示来源和脱敏
+后的 Key，不显示完整 Key；需要时点“刷新 MAPI Key”重新读取注册表。
 
 ### 方式 B：`midas-civil` Python 包
 
@@ -33,6 +36,8 @@ Key 不写进仓库：优先环境变量 `MAPI_KEY`，其次注册表
 报 **`client does not exist`** = 云端没有连上的客户端（没开模型、没点 Connect、Key 不匹配或软件没开），不是网络问题。
 
 联合调试界面（`src/CoordinateGeneration/main.py`）不要求用户手工做上面的准备：上传 `.mcb` 后，若发现没有已连接的 MAPI 客户端，程序会申请一个临时 Key、启动独立 MIDAS 实例并打开该模型，再把临时 Key 交给本次会话使用；原 MIDAS 窗口不关闭。直接运行 HTTP/CLI 脚本时仍遵循上面的连接前提。
+如果先打开了联调界面、之后才打开 MIDAS 并 Connect，可点“刷新 MAPI Key”重新读取，
+无需重启；如果上次准备 MIDAS 因缺少 Key 失败，刷新后会再次尝试准备。
 
 ## 3. HTTP 端点速查（已验证）
 

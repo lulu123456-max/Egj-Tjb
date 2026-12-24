@@ -28,6 +28,7 @@ from src.CoordinateGeneration.optimization.orchestrator import (  # noqa: E402
 from src.midas_opt.launch_gui import (  # noqa: E402
     M4AutoRunner, MidasPrepareWorker, PROJECT_ROOT, resolve_model_path,
 )
+from src.midas_opt.config import inspect_mapi_key  # noqa: E402
 from src.midas_opt.midas_session import log_event  # noqa: E402
 
 
@@ -72,6 +73,7 @@ class JointWindow(QWidget):
         super().__init__(parent)
         self._pending_task = None
         self._prepare_worker: MidasPrepareWorker | None = None
+        self._prepare_failed = False
         self._m4_busy = False
         self._controller = M4AutoRunner(self)
         self._controller.failed.connect(self._on_m4_failed)
@@ -112,6 +114,20 @@ class JointWindow(QWidget):
         model_row.addWidget(self.lbl_midas)
         root.addLayout(model_row)
 
+        mapi_row = QHBoxLayout()
+        self.lbl_mapi_key = QLabel("MAPI Key：检查中…")
+        self.lbl_mapi_key.setToolTip(
+            "程序会自动读取 MIDAS 写入的 Key；这里只显示脱敏信息。"
+        )
+        mapi_row.addWidget(self.lbl_mapi_key, 1)
+        self.b_refresh_mapi_key = QPushButton("刷新 MAPI Key")
+        self.b_refresh_mapi_key.setToolTip(
+            "重新读取 MIDAS 写入的 Key；如果刚才准备失败，会再次尝试准备。"
+        )
+        self.b_refresh_mapi_key.clicked.connect(self._on_refresh_mapi_key)
+        mapi_row.addWidget(self.b_refresh_mapi_key)
+        root.addLayout(mapi_row)
+
         auto_row = QHBoxLayout()
         self.lbl_auto_state = QLabel("自动优化：未开始")
         auto_row.addWidget(self.lbl_auto_state, 1)
@@ -138,6 +154,7 @@ class JointWindow(QWidget):
         self.monitor_tab.snapshot_ready.connect(self._on_auto_snapshot)
         self.setWindowTitle("场地栅格建模、M4 自动计算与进度监控")
         self.resize(1280, 840)
+        self._refresh_mapi_key_status(announce=False)
 
     def _choose_model(self) -> bool:
         path, _ = QFileDialog.getOpenFileName(
@@ -159,6 +176,7 @@ class JointWindow(QWidget):
     def _start_midas_preparation(self, model_path):
         if self._prepare_worker is not None and self._prepare_worker.isRunning():
             return
+        self._prepare_failed = False
         self.lbl_midas.setText("MIDAS：正在启动/打开模型…")
         self._refresh_upload_enabled()
         worker = MidasPrepareWorker(model_path, parent=self)
@@ -175,10 +193,13 @@ class JointWindow(QWidget):
         log_event(message)
 
     def _on_prepare_completed(self, _model_path: str):
+        self._prepare_failed = False
         self.lbl_midas.setText("MIDAS：模型已打开")
 
     def _on_prepare_failed(self, message: str):
+        self._prepare_failed = True
         self.lbl_midas.setText("MIDAS：准备失败")
+        self._refresh_mapi_key_status(announce=False)
         QMessageBox.warning(self, "MIDAS 自动准备失败", message)
 
     def _on_prepare_finished(self):
@@ -204,6 +225,40 @@ class JointWindow(QWidget):
         else:
             self.lbl_midas.setText("MIDAS：未准备")
         self._refresh_upload_enabled()
+
+    def _refresh_mapi_key_status(self, announce: bool = True):
+        status = inspect_mapi_key()
+        if status.available:
+            self.lbl_mapi_key.setText(
+                f"MAPI Key：已找到（{status.source_label}，{status.masked_key}）"
+            )
+            self.lbl_mapi_key.setToolTip(
+                "程序会自动使用这个 Key，不需要手工填写。"
+            )
+            self.lbl_mapi_key.setStyleSheet("")
+        else:
+            self.lbl_mapi_key.setText(
+                "MAPI Key：未找到，请先打开 MIDAS、打开模型并点 Apps > Connect"
+            )
+            self.lbl_mapi_key.setToolTip(status.guidance)
+            self.lbl_mapi_key.setStyleSheet("color: #b91c1c;")
+            if announce:
+                QMessageBox.warning(self, "未找到 MAPI Key", status.guidance)
+        return status
+
+    def _on_refresh_mapi_key(self):
+        status = self._refresh_mapi_key_status(announce=True)
+        if not status.available or self.cb_mock_a.isChecked():
+            return
+        if not self._prepare_failed or not self.ed_model.text().strip():
+            return
+        if self._m4_busy or (
+            self._prepare_worker is not None and self._prepare_worker.isRunning()
+        ):
+            return
+        if self._auto is not None and self._auto.is_running():
+            return
+        self._start_midas_preparation(self.ed_model.text())
 
     def _on_mock_failed(self, message: str):
         log_event("模拟 A 侧失败：{}".format(message))
