@@ -29,6 +29,7 @@ from src.midas_opt.launch_gui import (  # noqa: E402
     M4AutoRunner, MidasPrepareWorker, PROJECT_ROOT, resolve_model_path,
 )
 from src.midas_opt.config import inspect_mapi_key  # noqa: E402
+from src.midas_opt.exchange import response_filename  # noqa: E402
 from src.midas_opt.midas_session import log_event  # noqa: E402
 
 
@@ -74,6 +75,9 @@ class JointWindow(QWidget):
         self._pending_task = None
         self._prepare_worker: MidasPrepareWorker | None = None
         self._prepare_failed = False
+        self._midas_ready = False
+        self._last_m4_task: tuple[str, str] | None = None
+        self._m4_retry_pending = False
         self._m4_busy = False
         self._controller = M4AutoRunner(self)
         self._controller.failed.connect(self._on_m4_failed)
@@ -122,7 +126,7 @@ class JointWindow(QWidget):
         mapi_row.addWidget(self.lbl_mapi_key, 1)
         self.b_refresh_mapi_key = QPushButton("刷新 MAPI Key")
         self.b_refresh_mapi_key.setToolTip(
-            "重新读取 MIDAS 写入的 Key；如果刚才准备失败，会再次尝试准备。"
+            "重新读取 MIDAS 写入的 Key；如果刚才准备或 M4 失败，会重新尝试。"
         )
         self.b_refresh_mapi_key.clicked.connect(self._on_refresh_mapi_key)
         mapi_row.addWidget(self.b_refresh_mapi_key)
@@ -177,6 +181,7 @@ class JointWindow(QWidget):
         if self._prepare_worker is not None and self._prepare_worker.isRunning():
             return
         self._prepare_failed = False
+        self._midas_ready = False
         self.lbl_midas.setText("MIDAS：正在启动/打开模型…")
         self._refresh_upload_enabled()
         worker = MidasPrepareWorker(model_path, parent=self)
@@ -194,10 +199,15 @@ class JointWindow(QWidget):
 
     def _on_prepare_completed(self, _model_path: str):
         self._prepare_failed = False
+        self._midas_ready = True
         self.lbl_midas.setText("MIDAS：模型已打开")
+        if self._m4_retry_pending:
+            self._m4_retry_pending = False
+            self._retry_unfinished_m4_task()
 
     def _on_prepare_failed(self, message: str):
         self._prepare_failed = True
+        self._midas_ready = False
         self.lbl_midas.setText("MIDAS：准备失败")
         self._refresh_mapi_key_status(announce=False)
         QMessageBox.warning(self, "MIDAS 自动准备失败", message)
@@ -250,15 +260,38 @@ class JointWindow(QWidget):
         status = self._refresh_mapi_key_status(announce=True)
         if not status.available or self.cb_mock_a.isChecked():
             return
-        if not self._prepare_failed or not self.ed_model.text().strip():
+        if self._m4_busy or self._controller.busy:
             return
-        if self._m4_busy or (
-            self._prepare_worker is not None and self._prepare_worker.isRunning()
-        ):
+        if not self._midas_ready:
+            model = self.ed_model.text().strip()
+            if not model:
+                return
+            self._m4_retry_pending = (
+                self._m4_retry_pending or self._has_unfinished_m4_task()
+            )
+            if self._prepare_worker is None or not self._prepare_worker.isRunning():
+                self._start_midas_preparation(model)
             return
-        if self._auto is not None and self._auto.is_running():
-            return
-        self._start_midas_preparation(self.ed_model.text())
+        if self._has_unfinished_m4_task():
+            self._retry_unfinished_m4_task()
+
+    def _has_unfinished_m4_task(self) -> bool:
+        if self._last_m4_task is None:
+            return False
+        task_id, exchange_dir = self._last_m4_task
+        response = Path(exchange_dir) / response_filename(task_id)
+        return not response.is_file()
+
+    def _retry_unfinished_m4_task(self) -> bool:
+        if self._m4_busy or self._controller.busy or self.cb_mock_a.isChecked():
+            return False
+        if not self._midas_ready or not self._has_unfinished_m4_task():
+            return False
+        task_id, exchange_dir = self._last_m4_task
+        self.monitor_tab.watch(
+            task_id, exchange_dir, self.grid_tab._collect_fitness_config()
+        )
+        return self._start_m4(task_id, exchange_dir)
 
     def _on_mock_failed(self, message: str):
         log_event("模拟 A 侧失败：{}".format(message))
@@ -298,6 +331,7 @@ class JointWindow(QWidget):
         started = self._controller.start(task_id, exchange_dir, model)
         if started:
             self._pending_task = None
+            self._last_m4_task = (str(task_id), str(exchange_dir))
         return started
 
     def _on_population_exported(self, task_id: str, exchange_dir: str):
@@ -423,6 +457,7 @@ class JointWindow(QWidget):
             self._auto.stop()
         self._auto_timeout.stop()
         self._pending_task = None
+        self._m4_retry_pending = False
 
     def _on_auto_generation_done(self, summary: dict):
         log_event(

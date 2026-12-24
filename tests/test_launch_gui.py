@@ -551,6 +551,101 @@ class TestJointWindowAutoRun(unittest.TestCase):
 
         prepare.assert_not_called()
 
+    def test_refresh_key_retries_unfinished_m4_task(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        available = MapiKeyStatus(
+            available=True, source="registry", masked_key="abcd...wxyz"
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "src.CoordinateGeneration.main.inspect_mapi_key",
+            return_value=available,
+        ):
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+            window.ed_model.setText("C:/models/bridge.mcb")
+            window._midas_ready = True
+            window._last_m4_task = ("T-QUEUED", directory)
+            with patch.object(window, "_start_m4") as start:
+                window._on_refresh_mapi_key()
+
+        start.assert_called_once_with("T-QUEUED", directory)
+
+    def test_starting_m4_remembers_task_for_recovery(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "bridge.mcb"
+            model.write_bytes(b"not-a-real-model")
+            window.ed_model.setText(str(model))
+            with patch.object(window._controller, "start", return_value=True):
+                self.assertTrue(window._start_m4("T-SUBMITTED", directory))
+
+        self.assertEqual(window._last_m4_task, ("T-SUBMITTED", directory))
+
+    def test_preparation_completion_retries_queued_m4_task(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "src.CoordinateGeneration.main.inspect_mapi_key",
+            return_value=MapiKeyStatus(
+                available=True, source="registry", masked_key="abcd...wxyz"
+            ),
+        ):
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+            window._last_m4_task = ("T-QUEUED", directory)
+            window._m4_retry_pending = True
+            with patch.object(window, "_start_m4") as start:
+                window._on_prepare_completed("C:/models/bridge.mcb")
+
+        start.assert_called_once_with("T-QUEUED", directory)
+
+    def test_refresh_key_does_not_retry_task_with_final_response(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        available = MapiKeyStatus(
+            available=True, source="registry", masked_key="abcd...wxyz"
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "src.CoordinateGeneration.main.inspect_mapi_key",
+            return_value=available,
+        ):
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+            (Path(directory) / response_filename("T-DONE")).write_text(
+                "{}", encoding="utf-8"
+            )
+            window._midas_ready = True
+            window._last_m4_task = ("T-DONE", directory)
+            with patch.object(window, "_start_m4") as start:
+                window._on_refresh_mapi_key()
+
+        start.assert_not_called()
+
+    def test_refresh_key_retries_queued_task_while_auto_waiting(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        available = MapiKeyStatus(
+            available=True, source="registry", masked_key="abcd...wxyz"
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "src.CoordinateGeneration.main.inspect_mapi_key",
+            return_value=available,
+        ):
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+            window._midas_ready = True
+            window._last_m4_task = ("T-QUEUED", directory)
+            window._auto = Mock()
+            window._auto.is_running.return_value = True
+            with patch.object(window, "_start_m4") as start:
+                window._on_refresh_mapi_key()
+
+        start.assert_called_once_with("T-QUEUED", directory)
+
     def test_refresh_key_warns_again_when_key_still_missing(self):
         from src.CoordinateGeneration.main import JointWindow
 
