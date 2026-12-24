@@ -28,7 +28,7 @@ from src.CoordinateGeneration.optimization.orchestrator import (  # noqa: E402
 from src.midas_opt.launch_gui import (  # noqa: E402
     M4AutoRunner, MidasPrepareWorker, PROJECT_ROOT, resolve_model_path,
 )
-from src.midas_opt.config import inspect_mapi_key  # noqa: E402
+from src.midas_opt.config import clear_stored_mapi_key, inspect_mapi_key  # noqa: E402
 from src.midas_opt.exchange import response_filename  # noqa: E402
 from src.midas_opt.midas_session import log_event  # noqa: E402
 
@@ -122,6 +122,7 @@ class JointWindow(QWidget):
         self.lbl_mapi_key = QLabel("MAPI Key：检查中…")
         self.lbl_mapi_key.setToolTip(
             "程序会自动读取 MIDAS 写入的 Key；这里只显示脱敏信息。"
+            "关闭程序时会删除注册表中的 Key，下次运行前请重新打开 MIDAS 并 Connect。"
         )
         mapi_row.addWidget(self.lbl_mapi_key, 1)
         self.b_refresh_mapi_key = QPushButton("刷新 MAPI Key")
@@ -520,6 +521,11 @@ class JointWindow(QWidget):
             event.ignore()
             return
         self.monitor_tab._poller.shutdown()
+        try:
+            if not clear_stored_mapi_key():
+                log_event("关闭程序时删除注册表 MAPI Key 失败")
+        except Exception as exc:  # noqa: BLE001 - 退出清理不能阻塞关闭
+            log_event(f"关闭程序时删除注册表 MAPI Key 失败：{exc}")
         super().closeEvent(event)
 
 

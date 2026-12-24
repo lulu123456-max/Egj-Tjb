@@ -29,6 +29,33 @@ def _isolated_sources(env="", registry="", file_text=""):
     return stack
 
 
+class _FakeWinregHandle:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+
+class _FakeWinreg:
+    HKEY_CURRENT_USER = object()
+    KEY_SET_VALUE = 2
+
+    def __init__(self, delete_error=None):
+        self.delete_error = delete_error
+        self.deleted = []
+        self.open_args = None
+
+    def OpenKey(self, root, path, reserved, access):
+        self.open_args = (root, path, reserved, access)
+        return _FakeWinregHandle()
+
+    def DeleteValue(self, handle, name):
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted.append(name)
+
+
 class TestMapiKeyResolution(unittest.TestCase):
     def test_explicit_wins_over_other_sources(self):
         with _isolated_sources(
@@ -115,6 +142,29 @@ class TestMapiKeyResolution(unittest.TestCase):
             path.write_bytes(b"\xff\xfe\xff")
             with patch.object(config, "KEY_FILE", path):
                 self.assertEqual(config._from_file(), "")
+
+
+class TestClearStoredMapiKey(unittest.TestCase):
+    def test_clear_deletes_only_the_key_value(self):
+        fake = _FakeWinreg()
+        with patch.dict(sys.modules, {"winreg": fake}):
+            self.assertTrue(config.clear_stored_mapi_key())
+
+        self.assertEqual(fake.deleted, ["Key"])
+        self.assertEqual(
+            fake.open_args,
+            (fake.HKEY_CURRENT_USER, config.REGISTRY_PATH, 0, fake.KEY_SET_VALUE),
+        )
+
+    def test_missing_key_value_is_treated_as_cleared(self):
+        fake = _FakeWinreg(delete_error=FileNotFoundError())
+        with patch.dict(sys.modules, {"winreg": fake}):
+            self.assertTrue(config.clear_stored_mapi_key())
+
+    def test_registry_permission_error_returns_false(self):
+        fake = _FakeWinreg(delete_error=PermissionError("denied"))
+        with patch.dict(sys.modules, {"winreg": fake}):
+            self.assertFalse(config.clear_stored_mapi_key())
 
 
 if __name__ == "__main__":

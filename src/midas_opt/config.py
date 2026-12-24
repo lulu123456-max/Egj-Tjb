@@ -126,6 +126,27 @@ def inspect_mapi_key(key: str | None = None) -> MapiKeyStatus:
     )
 
 
+def clear_stored_mapi_key() -> bool:
+    """删除 MIDAS 写入注册表的 Key；不存在时视为已清理。"""
+    try:
+        import winreg  # Windows only
+    except ImportError:
+        return False
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            REGISTRY_PATH,
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as handle:
+            winreg.DeleteValue(handle, "Key")
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def load_config(key: str | None = None, base_url: str | None = None) -> MapiConfig:
     resolved_key, _ = _resolve_key(key)
     if not resolved_key:

@@ -667,6 +667,41 @@ class TestJointWindowAutoRun(unittest.TestCase):
         warning.assert_called_once()
         self.assertIn("未找到", window.lbl_mapi_key.text())
 
+    def test_closing_window_clears_registry_mapi_key(self):
+        from PyQt5.QtGui import QCloseEvent
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        event = QCloseEvent()
+        with patch(
+            "src.CoordinateGeneration.main.clear_stored_mapi_key",
+            return_value=True,
+        ) as clear_key:
+            window.closeEvent(event)
+
+        clear_key.assert_called_once()
+        self.assertTrue(event.isAccepted())
+
+    def test_refused_close_does_not_clear_registry_mapi_key(self):
+        from PyQt5.QtGui import QCloseEvent
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window._auto = Mock()
+        window._auto.is_running.return_value = True
+        event = QCloseEvent()
+        with patch(
+            "src.CoordinateGeneration.main.clear_stored_mapi_key"
+        ) as clear_key, patch(
+            "src.CoordinateGeneration.main.QMessageBox.warning"
+        ):
+            window.closeEvent(event)
+
+        clear_key.assert_not_called()
+        self.assertFalse(event.isAccepted())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
