@@ -276,25 +276,110 @@ def anchor_segment_table(grid, anchors, y_amp, min_spacing,
     return table
 
 
+def segment_has_alt(table):
+    """逐段返回是否存在可行的 ``k >= 2``（该段能否布设临时墩）。
+
+    ``k = 1`` 表示该段不布临时墩；只有因段宽不足、禁区或永久墩避让导致
+    放不下一个临时墩时，该段才允许置空。
+    """
+    if not table:
+        return []
+    return [any(int(k) >= 2 and ok for k, ok in row.items()) for row in table]
+
+
+def anchor_scan_allocations(anchors, table, n_min, n_max, d_step=0.05):
+    """按「生成候选点位（分段等距×2行）」的目标间距扫描法生成段基因候选。
+
+    与 :func:`anchor_allocations` 同源：扫描目标间距 ``d_target``，逐段取
+    ``k = max(1, round(w / d_target))``，若该等分数被禁区 / 永久墩挡住则
+    逐段下调到最近可行值（受段级可行表约束）。该扫描法天然不会把可布墩
+    的宽段置空，且给出的段间距普遍接近，作为混合可行池的主选来源。
+
+    返回去重后的 ``counts`` 列表（不排序）。
+    """
+    anchors = [float(a) for a in anchors]
+    if len(anchors) < 2 or len(table) != len(anchors) - 1:
+        return []
+    widths = [hi - lo for lo, hi in zip(anchors, anchors[1:])]
+    n_min = max(1, int(n_min))
+    n_max = max(n_min, int(n_max))
+    span = sum(widths)
+    d_hi = span / n_min * 1.05
+    # 从最小可行段间距起步：w / k_max 略大于最小间距，避免无效的大 k 试探
+    d_lo = min((w / max(row) for w, row in zip(widths, table) if row),
+               default=0.01)
+    d = max(0.01, d_lo)
+    step = max(0.01, float(d_step))
+    seen = set()
+    found = []
+    while d <= d_hi + 1e-9:
+        counts = []
+        for w, row in zip(widths, table):
+            k = max(1, int(round(w / d)))
+            while k > 1 and not row.get(k, False):
+                k -= 1
+            counts.append(k)
+        key = tuple(counts)
+        total = sum(k - 1 for k in counts)
+        if (key not in seen and n_min <= total <= n_max
+                and all(table[i].get(k, False)
+                        for i, k in enumerate(counts))):
+            seen.add(key)
+            found.append(key)
+        d += step
+    return found
+
+
+def _stratified_truncate(cands, limit):
+    """按总列数分层轮转截断，避免只保留相互近似的少数结构。"""
+    groups = {}
+    for c in cands:
+        groups.setdefault(c["total"], []).append(c)
+    keys = sorted(groups)
+    picked = []
+    idx = 0
+    while len(picked) < limit:
+        added = False
+        for key in keys:
+            if idx < len(groups[key]):
+                picked.append(groups[key][idx])
+                added = True
+                if len(picked) >= limit:
+                    break
+        if not added:
+            break
+        idx += 1
+    picked.sort(key=lambda c: (c["support_spread"], c["spread"],
+                               c["max_gap"], c["cv"], c["total"], c["counts"]))
+    return picked
+
+
 def anchor_feasible_allocations(anchors, table, n_min, n_max,
                                 spacing_tol=None, max_candidates=200,
                                 tol=1e-4, max_vectors=50000):
-    """从段级可行表枚举全部合法 ``counts`` 向量并按间距均匀性排序。
+    """混合生成全部合法 ``counts`` 向量（扫描法为主 + 全枚举补充）。
 
-    枚举满足 ``table[i][k_i]`` 且总列数 ``Σ(k_i - 1) ∈ [n_min, n_max]``
-    的全部段基因向量（DFS 按总列数剪枝）；排序优先级：
-    全线相邻支承间距极差 → 段内间距极差 → 最大间距 → CV → 总列数。
+    1. 全枚举 DFS 得到满足 ``table[i][k_i]`` 且总列数
+       ``Σ(k_i - 1) ∈ [n_min, n_max]`` 的全部段基因向量（保证交叉/变异
+       具备局部可达性）；
+    2. 用「生成候选点位」的目标间距扫描法（:func:`anchor_scan_allocations`）
+       生成工程上更均匀的分配，合并去重并标记 ``scan``，作为主选来源；
+    3. **宽段不空**：若某段存在可行的 ``k >= 2``，则优选池只保留该段已布
+       临时墩的方案——避免"空段"因剩余支承等距而拿到最小间距极差反被排到
+       最前。仅当列数范围 / 几何 / 禁区使任何方案都无法覆盖所有可布墩段时，
+       才放宽并置 ``meta["wide_empty_relaxed"] = True``，在
+       ``meta["empty_segments"]`` 中记录被迫置空的段；
+    4. 排序优先级：全线相邻支承间距极差 → 段内间距极差 → 最大间距 →
+       CV → 总列数；``spacing_tol``（临时墩间距差容许值，m）在覆盖约束之后
+       过滤，故无解时只放宽容许值（``meta["tol_relaxed"] = True``），绝不以
+       牺牲"每段有墩"为代价；
+    5. 超出 ``max_candidates`` 时按总列数分层轮转截断，保留多样性。
 
-    ``spacing_tol``（临时墩间距差容许值，m）不为 None 时，只保留
-    ``支承间距极差 ≤ spacing_tol`` 的向量；若没有任何满足者，则保留
-    全部候选并置 ``meta["tol_relaxed"] = True``（取极差最小者并提示）。
     找不到满足 ``n_min`` 的向量时自动降列（``[1, n_max]``）并置
-    ``meta["adjusted"] = True``。
-
-    返回 ``(candidates, meta)``；candidate 字段与 :func:`anchor_allocations`
-    兼容（``counts`` / ``spacings`` / ``total`` / ``d_target`` /
-    ``spread`` / ``max_gap`` / ``cv``），并增加 ``support_spread`` /
-    ``support_min`` / ``support_max`` / ``support_cv``。
+    ``meta["adjusted"] = True``。返回 ``(candidates, meta)``；candidate
+    字段与 :func:`anchor_allocations` 兼容，并增加 ``support_spread`` /
+    ``support_min`` / ``support_max`` / ``support_cv`` / ``empty_wide`` /
+    ``scan``。
     """
     anchors = [float(a) for a in anchors]
     widths = [hi - lo for lo, hi in zip(anchors, anchors[1:])]
@@ -302,8 +387,10 @@ def anchor_feasible_allocations(anchors, table, n_min, n_max,
     n_min = max(1, int(n_min))
     n_max = max(n_min, int(n_max))
     meta = {"adjusted": False, "tol_relaxed": False,
+            "wide_empty_relaxed": False, "empty_segments": [],
             "spacing_tol": None if spacing_tol is None
-            else float(spacing_tol), "truncated": False}
+            else float(spacing_tol), "truncated": False,
+            "scan_count": 0, "enum_only": 0}
     if n_seg == 0 or len(table) != n_seg:
         return [], meta
 
@@ -314,36 +401,41 @@ def anchor_feasible_allocations(anchors, table, n_min, n_max,
             return [], meta
         options.append(opts)
 
+    has_alt = segment_has_alt(table)
     count_seen = 0
+
+    def _eval(counts, scan=False):
+        xs = anchor_candidate_xs(anchors, counts)
+        stat = support_spacing_stats(xs, anchors)
+        spacings = [widths[i] / counts[i] if counts[i] > 0 else 0.0
+                    for i in range(n_seg)]
+        active = [s for s, k in zip(spacings, counts) if k > 1]
+        if not active:
+            return None
+        mean = sum(active) / len(active)
+        cv = ((sum((s - mean) ** 2 for s in active) / len(active))
+              ** 0.5 / mean) if mean > 0 else 0.0
+        return {
+            "d_target": mean,
+            "counts": tuple(counts),
+            "spacings": tuple(spacings),
+            "total": sum(k - 1 for k in counts),
+            "spread": max(active) - min(active),
+            "max_gap": max(active),
+            "cv": cv,
+            "support_spread": stat["spread"],
+            "support_min": stat["min"],
+            "support_max": stat["max"],
+            "support_cv": stat["cv"],
+            "empty_wide": tuple(
+                i for i in range(n_seg)
+                if counts[i] <= 1 and has_alt[i]),
+            "scan": bool(scan),
+        }
 
     def _collect(low_n):
         nonlocal count_seen
         found = []
-
-        def _eval(counts):
-            xs = anchor_candidate_xs(anchors, counts)
-            stat = support_spacing_stats(xs, anchors)
-            spacings = [widths[i] / counts[i] if counts[i] > 0 else 0.0
-                        for i in range(n_seg)]
-            active = [s for s, k in zip(spacings, counts) if k > 1]
-            if not active:
-                return None
-            mean = sum(active) / len(active)
-            cv = ((sum((s - mean) ** 2 for s in active) / len(active))
-                  ** 0.5 / mean) if mean > 0 else 0.0
-            return {
-                "d_target": mean,
-                "counts": tuple(counts),
-                "spacings": tuple(spacings),
-                "total": sum(k - 1 for k in counts),
-                "spread": max(active) - min(active),
-                "max_gap": max(active),
-                "cv": cv,
-                "support_spread": stat["spread"],
-                "support_min": stat["min"],
-                "support_max": stat["max"],
-                "support_cv": stat["cv"],
-            }
 
         def _dfs(i, counts, total):
             nonlocal count_seen
@@ -368,15 +460,38 @@ def anchor_feasible_allocations(anchors, table, n_min, n_max,
         _dfs(0, [], 0)
         return found
 
-    cands = _collect(n_min)
+    low_n = n_min
+    cands = _collect(low_n)
     if not cands:
-        cands = _collect(1)
+        low_n = 1
+        cands = _collect(low_n)
         meta["adjusted"] = bool(cands)
     if not cands:
         return [], meta
 
+    # 混合：扫描法候选优先标记，全枚举补齐局部可达结构，按 counts 去重
+    by_counts = {c["counts"]: c for c in cands}
+    for key in anchor_scan_allocations(anchors, table, low_n, n_max):
+        if key in by_counts:
+            by_counts[key]["scan"] = True
+        else:
+            cand = _eval(list(key), scan=True)
+            if cand is not None:
+                by_counts[key] = cand
+    all_cands = list(by_counts.values())
+
+    # 宽段不空优先于间距差容许值
+    covered = [c for c in all_cands if not c["empty_wide"]]
+    if covered:
+        cands = covered
+    else:
+        meta["wide_empty_relaxed"] = True
+        meta["empty_segments"] = sorted(
+            {i for c in all_cands for i in c["empty_wide"]})
+        cands = all_cands
+
     cands.sort(key=lambda c: (c["support_spread"], c["spread"],
-                              c["max_gap"], c["cv"], c["total"]))
+                              c["max_gap"], c["cv"], c["total"], c["counts"]))
     meta["min_spread"] = cands[0]["support_spread"]
     if spacing_tol is not None:
         keep = [c for c in cands
@@ -385,7 +500,12 @@ def anchor_feasible_allocations(anchors, table, n_min, n_max,
             cands = keep
         else:
             meta["tol_relaxed"] = True
-    return cands[:max_candidates], meta
+    if len(cands) > max_candidates:
+        cands = _stratified_truncate(cands, max_candidates)
+        meta["truncated"] = True
+    meta["scan_count"] = sum(1 for c in cands if c["scan"])
+    meta["enum_only"] = len(cands) - meta["scan_count"]
+    return cands, meta
 
 
 def drop_conflicting_end_columns(xs, ys, grid, permanent_piers, min_spacing,
@@ -608,14 +728,16 @@ class GridModel:
     def combination_candidate_points(
             self, y_amp=15.8, min_spacing=None, min_x_count=3,
             max_x_count=8, max_try=500, permanent_piers=None, out=None,
-            variant_index=0):
+            variant_index=0, spacing_tol=None):
         """按“X 等间距点 × Y 两个相反数”组合生成临时墩坐标。
 
         避让策略：
         - **有永久墩（FP-B-05-02 锚点延拓）**：将永久墩按 x 聚合为固定
           锚点，锚点序列 ``[x_min] + 永久墩列 + [x_max]`` 的每一段按整数
-          等分，段内点布临时墩（不含锚点）；在列数范围内自动寻优目标间距，
-          使各段间距极差最小，两列永久墩之间稳定有临时墩；
+          等分，段内点布临时墩（不含锚点）。与遗传算法共用同一套混合可行池
+          （:func:`anchor_feasible_allocations`：分段等距扫描法为主 + 全枚举
+          补充）：同一组内按全线相邻支承间距极差排序，每个可布墩段必有
+          临时墩；重复点击可通过 ``variant_index`` 轮换全部可行结构；
         - **无永久墩（旧行为）**：在场地内按列数等间距均布，若与禁区冲突
           则剔除冲突的首列或末列。
 
@@ -624,9 +746,13 @@ class GridModel:
         - permanent_piers：可选永久墩坐标列表（(x, y) 或 {"x","y"} 字典）；
         - out：可选 dict，回传 ``available_intervals``、``column_adjusted``、
           ``requested_min_count``、``actual_min_count``、``reason``、
-          ``variant_index``、``variant_count`` 等诊断信息；
+          ``variant_index``、``variant_count``、``pool_hint``、``pool_meta``、
+          ``tol_relaxed``、``wide_empty_relaxed``、``empty_segments``、
+          ``scan`` 等诊断信息；
         - variant_index：锚点模式下第几组可行分配（0 为间距最均匀的最优解），
-          UI 重复点击时据此轮换其他可行方案。
+          UI 重复点击时据此轮换其他可行方案；
+        - spacing_tol：临时墩间距差容许值（m），与遗传算法同一口径；
+          None 表示不按容许值过滤，直接按极差排序输出全部可行结构。
 
         返回点列表 [(x, y), ...]，先按 x、再按 y 排序；
         y_amp 不满足约束、场地不横跨 y=0 或可用半宽不足时返回 []。
@@ -692,19 +818,33 @@ class GridModel:
                 return False
             return True
 
-        # 永久墩锚点模式：以永久墩 x 列为固定锚点，向两侧等分延拓临时墩；
-        # 在 [min_x_count, max_x_count] 内自动寻优目标间距，使各段间距尽量接近。
+        # 永久墩锚点模式：与遗传算法共用「扫描法为主 + 全枚举补充」混合可行池，
+        # 保证每个可布墩段必有临时墩，并按全线相邻支承间距极差排序。
         perm_x_cols = anchor_x_columns(permanents)
         if perm_x_cols:
             anchors = anchor_bounds(x_min, x_max, perm_x_cols)
-            cands, adjusted = anchor_allocations(
-                anchors, min_spacing, min_x_count, max_x_count)
+            table = anchor_segment_table(
+                self, anchors, y_amp, min_spacing, permanents)
+            cands, pool_meta = anchor_feasible_allocations(
+                anchors, table, min_x_count, max_x_count,
+                spacing_tol=spacing_tol)
             if not cands:
                 info["reason"] = (
                     "有效区域不足：以永久墩为锚点等分后，"
                     "无法在列数范围内布置临时墩")
                 return []
             info["anchor_xs"] = anchors
+            info["pool_meta"] = pool_meta
+            info["spacing_tol"] = pool_meta["spacing_tol"]
+            info["tol_relaxed"] = pool_meta["tol_relaxed"]
+            info["wide_empty_relaxed"] = pool_meta["wide_empty_relaxed"]
+            info["empty_segments"] = pool_meta["empty_segments"]
+            info["pool_hint"] = (
+                "可行布墩结构 {} 种（分段等距主选 {} 种 + 全枚举补充 {} 种，"
+                "每个可布墩区段均有临时墩）".format(
+                    len(cands), pool_meta["scan_count"],
+                    pool_meta["enum_only"]))
+            adjusted = bool(pool_meta["adjusted"])
             info["column_adjusted"] = adjusted
             if adjusted:
                 info["requested_min_count"] = min_x_count
@@ -731,7 +871,11 @@ class GridModel:
                 "spacing_max": max(active) if active else 0.0,
                 "spacing_cv": cand["cv"],
                 "spacing_spread": cand["spread"],
+                "support_spread": cand["support_spread"],
+                "support_min": cand["support_min"],
+                "support_max": cand["support_max"],
                 "total_columns": cand["total"],
+                "scan": cand["scan"],
             })
             return [(x, y) for x in xs for y in ys]
 

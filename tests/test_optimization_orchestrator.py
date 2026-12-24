@@ -373,8 +373,10 @@ class TestUIIntegration(unittest.TestCase):
             {"x": 30.0, "y": 0.0, "pier_type": "permanent"},
             {"x": 60.0, "y": 0.0, "pier_type": "permanent"},
         ]
+        # 2 m 容许值下该禁区场景仅 1 种可行结构（去重后只提交 1 个 case，
+        # mock 15% 失败率会造成整代全灭）；放宽至 6 m 验证多方案自动闭环。
         params = dict(pop_size=8, max_gen=4, min_spacing=10.0, n_min=2,
-                      n_max=12, spacing_tol=2.0, y_amp=15.8, seed=42)
+                      n_max=12, spacing_tol=6.0, y_amp=15.8, seed=42)
         solver = GeneticSolver(grid, ga=params, permanent_piers=perms)
         window.grid_tab.solver = solver
 

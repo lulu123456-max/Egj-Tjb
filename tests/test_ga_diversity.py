@@ -53,10 +53,14 @@ MECHANICS = {
 }
 
 
-def _make_solver(pop_size=4, max_gen=3, seed=42, n_max=12, elite=2):
+def _make_solver(pop_size=4, max_gen=3, seed=42, n_max=12, elite=2,
+                 spacing_tol=8.0):
+    # 注：2 m 容许值下该实测场景仅 2 种可行结构（宽段均布墩、第 3 段
+    # 宽 11.9 m 几何上放不下临时墩），无法验证多样性算子；放宽容许值后
+    # 混合可行池扩充到 10 种，与界面提示的行为一致。
     grid = GridModel(0.0, -30.0, 400.0, 60.0, grid_size=1.0)
     ga = dict(pop_size=pop_size, max_gen=max_gen, min_spacing=10.0,
-              n_min=3, n_max=n_max, spacing_tol=2.0, y_amp=15.8,
+              n_min=3, n_max=n_max, spacing_tol=spacing_tol, y_amp=15.8,
               elite=elite, pc=0.9, pm=1.0, seed=seed)
     return GeneticSolver(grid, ga=ga, permanent_piers=PERMANENTS), grid
 
@@ -244,6 +248,154 @@ class TestNoSimilarLayouts(unittest.TestCase):
             self.assertLessEqual(max(counts.values()), 3,
                                  "子代出现过多相同结构: {}".format(
                                      dict(sorted(counts.items()))))
+
+
+class TestHybridNoEmptyWideSegments(unittest.TestCase):
+    """混合可行池：宽段不空、扫描法主选 + 全枚举补充、重复解不浪费 MIDAS。"""
+
+    def test_hybrid_pool_has_scan_primary_and_enum_supplement(self):
+        solver, _ = _make_solver(pop_size=12, spacing_tol=8.0)
+        self.assertGreater(solver.scan_count, 0)
+        self.assertGreater(solver.enum_only, 0)
+        self.assertEqual(solver.structure_count, len(solver.anchor_allocations))
+        self.assertIn("可行布墩结构", solver.pool_hint)
+        has_alt = solver._segment_has_alt()
+        self.assertEqual(has_alt, [True, True, False],
+                         "前两段可布墩，第 3 段宽 11.9 m 几何上放不下")
+        for cand in solver.anchor_allocations:
+            for i, k in enumerate(cand["counts"]):
+                if has_alt[i]:
+                    self.assertGreaterEqual(k, 2, "可布墩宽段被置空")
+            self.assertLessEqual(cand["support_spread"], 8.0 + 1e-4)
+
+    def test_tight_tolerance_never_empties_wide_segment_and_hints(self):
+        solver, _ = _make_solver(pop_size=4, spacing_tol=2.0)
+        self.assertEqual(solver.structure_count, 2)
+        self.assertFalse(solver.wide_empty_relaxed)
+        self.assertFalse(solver.spacing_tol_relaxed)
+        self.assertTrue(solver.diversity_hint)
+        self.assertIn("仅提交一次", solver.diversity_hint)
+        for ind in solver.pop:
+            counts = tuple(solver._counts_of(ind))
+            self.assertEqual(counts[2], 1, "第 3 段几何过窄，自然置空")
+            self.assertGreaterEqual(counts[0], 2)
+            self.assertGreaterEqual(counts[1], 2)
+        # 仅 2 种结构时导出必须去重，避免重复提交 MIDAS
+        req = solver.export_population(generation=0, task_id="T-TIGHT")
+        self.assertEqual(len(req["cases"]), 2)
+        self.assertEqual(len(solver._duplicate_alias), solver.pop_size - 2)
+
+    def test_population_and_steps_cover_every_wide_segment(self):
+        solver, _ = _make_solver(pop_size=8, spacing_tol=8.0)
+        has_alt = solver._segment_has_alt()
+
+        def _assert_covered(ind):
+            for i, k in enumerate(solver._counts_of(ind)):
+                if has_alt[i]:
+                    self.assertGreaterEqual(k, 2)
+
+        for ind in solver.pop:
+            _assert_covered(ind)
+        for _ in range(2):
+            _assign_proxy_fitness(solver)
+            solver.step()
+            for ind in solver.pop:
+                _assert_covered(ind)
+
+    def test_forced_empty_wide_segment_reports_hint(self):
+        """列数上限使任何方案都无法覆盖所有可布墩段时，放宽并明确提示。"""
+        grid = GridModel(0.0, -30.0, 100.0, 60.0, grid_size=1.0)
+        for x, y in [(30.0, 15.8), (30.0, -15.8),
+                     (60.0, 15.8), (60.0, -15.8)]:
+            grid.add_permanent_pier(x, y)
+        # 三段均可布墩，最少需 3 列；把最大列数压到 2 即被迫出现空段
+        solver = GeneticSolver(grid, ga=dict(
+            pop_size=4, max_gen=3, min_spacing=10.0, n_min=1, n_max=2,
+            spacing_tol=8.0, y_amp=15.8, seed=11))
+        self.assertTrue(solver.wide_empty_relaxed)
+        self.assertTrue(solver._segment_has_alt())
+        self.assertIn("无法布设临时墩", solver.column_hint)
+
+
+class TestCandidateButtonHybridPool(unittest.TestCase):
+    """「生成候选点位」按钮应与遗传算法共用同一套混合可行池与提示。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._app = QApplication.instance() or QApplication([])
+
+    def _grid(self):
+        return GridModel(0.0, -30.0, 400.0, 60.0, grid_size=1.0)
+
+    def test_combination_points_use_same_hybrid_pool_as_ga(self):
+        grid = self._grid()
+        for tol in (2.0, 8.0):
+            info = {}
+            pts = grid.combination_candidate_points(
+                y_amp=15.8, min_spacing=10.0, min_x_count=3, max_x_count=12,
+                spacing_tol=tol, permanent_piers=PERMANENTS, out=info)
+            solver = GeneticSolver(grid, ga=dict(
+                pop_size=4, max_gen=3, min_spacing=10.0, n_min=3, n_max=12,
+                spacing_tol=tol, y_amp=15.8, seed=42),
+                permanent_piers=PERMANENTS)
+            self.assertTrue(pts)
+            self.assertEqual(info["segment_counts"],
+                             solver.anchor_allocations[0]["counts"])
+            self.assertAlmostEqual(
+                info["support_spread"],
+                solver.anchor_allocations[0]["support_spread"], places=6)
+            self.assertLessEqual(info["support_spread"], tol + 1e-4)
+            self.assertIn("可行布墩结构", info["pool_hint"])
+            self.assertEqual(
+                info["pool_meta"]["scan_count"],
+                sum(1 for c in solver.anchor_allocations if c["scan"]))
+            self.assertFalse(info["wide_empty_relaxed"])
+            self.assertEqual(info["empty_segments"], [])
+            xs = sorted({round(x, 6) for x, _ in pts})
+            self.assertGreater(sum(1 for x in xs if x < 226.228), 0)
+            self.assertGreater(
+                sum(1 for x in xs if 226.228 < x < 387.574), 0)
+            self.assertLessEqual(len(xs), 12)
+
+        variants = set()
+        for idx in range(8):
+            info = {}
+            grid.combination_candidate_points(
+                y_amp=15.8, min_spacing=10.0, min_x_count=3, max_x_count=12,
+                spacing_tol=8.0, permanent_piers=PERMANENTS, out=info,
+                variant_index=idx)
+            variants.add(info["segment_counts"])
+        self.assertGreater(len(variants), 3)
+
+    def test_ui_button_shows_hybrid_pool_hint(self):
+        from src.CoordinateGeneration.grid_modeling import grid_widget
+        from src.CoordinateGeneration.grid_modeling.affine import AffineTransformer
+
+        grid = self._grid()
+        grid.affine = AffineTransformer(sx=1.0, sy=1.0, dx=0.0, dy=0.0)
+        tab = grid_widget.GridTab()
+        tab.grid = grid
+        tab.affine = grid.affine
+        tab.scene.addItem(tab.hover_item)
+        for p in PERMANENTS:
+            grid.add_permanent_pier(p["x"], p["y"])
+        orig_info = grid_widget.QMessageBox.information
+        orig_warning = grid_widget.QMessageBox.warning
+        grid_widget.QMessageBox.information = staticmethod(lambda *a, **k: None)
+        grid_widget.QMessageBox.warning = staticmethod(lambda *a, **k: None)
+        try:
+            tab.sp_nmax.setValue(12)
+            tab.sp_spacing_tol.setValue(8.0)
+            tab.b_random.click()
+            text = tab.lbl_info.text()
+            self.assertIn("可行布墩结构", text)
+            self.assertIn("分段等距主选", text)
+            self.assertIn("全枚举补充", text)
+            self.assertIn("全线相邻支承间距极差", text)
+        finally:
+            grid_widget.QMessageBox.information = orig_info
+            grid_widget.QMessageBox.warning = orig_warning
+            tab.close()
 
 
 class TestDefaultsAndLegacy(unittest.TestCase):
