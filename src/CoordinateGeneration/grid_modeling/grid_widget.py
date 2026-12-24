@@ -339,8 +339,8 @@ class GridTab(QWidget):
         self.sp_spacing_tol.setSuffix(" m")
         self.sp_spacing_tol.setToolTip(
             "临时墩间距差容许值：有永久墩时，全线相邻支承间距（临时墩与"
-            "永久墩锚点）的极差上限，默认 2.0 m；自动优化与初始种群按此"
-            "筛选间距均匀的方案，无可行方案时自动放宽并提示")
+            "永久墩锚点）的极差上限，默认 2.0 m；「生成候选点位」、初始种群"
+            "与自动优化共用此值筛选间距均匀的方案，无可行方案时自动放宽并提示")
         ga_form_right.addRow("临时墩间距差容许值", self.sp_spacing_tol)
 
         self.sp_fitness_tol = QDoubleSpinBox()
@@ -1114,6 +1114,7 @@ class GridTab(QWidget):
             self.grid.grid_size,
             self.sp_y_amp.value(), self.sp_min_spacing.value(),
             self.sp_nmin.value(), self.sp_nmax.value(),
+            self.sp_spacing_tol.value(),
             tuple(self.grid.permanent_piers),
             tuple(forbidden_rows),
         )
@@ -1125,6 +1126,7 @@ class GridTab(QWidget):
             min_spacing=self.sp_min_spacing.value(),
             min_x_count=self.sp_nmin.value(),
             max_x_count=self.sp_nmax.value(),
+            spacing_tol=self.sp_spacing_tol.value(),
             permanent_piers=self.grid.permanent_piers,
             out=out,
             variant_index=variant_index,
@@ -1169,6 +1171,21 @@ class GridTab(QWidget):
                 "自动降为 {} 列；如需更多列，请减小最小间距或调整永久墩位置。".format(
                     info.get("requested_min_count", self.sp_nmin.value()),
                     info.get("actual_min_count", 0)))
+        if info.get("wide_empty_relaxed"):
+            names = "、".join("第 {} 段".format(i + 1)
+                             for i in info.get("empty_segments", []))
+            QMessageBox.information(
+                self, "部分区段无法布设临时墩",
+                "{}受段宽、禁区或永久墩避让限制无法布设临时墩，"
+                "已放宽为该段不布墩；其余可布墩区段均保证有临时墩。".format(names))
+        if info.get("tol_relaxed"):
+            QMessageBox.information(
+                self, "间距差容许值已自动放宽",
+                "临时墩间距差容许值 {:.2f} m 无可行解，已按全线相邻支承"
+                "间距极差最小（{:.2f} m）输出方案，未牺牲「每个可布墩区段"
+                "均有临时墩」约束。".format(
+                    self.sp_spacing_tol.value(),
+                    info.get("support_spread", 0.0)))
 
         self._clear_candidate_items()
         self.candidate_points = points
@@ -1198,14 +1215,20 @@ class GridTab(QWidget):
             if variant_count > 1 else 0)
 
         if info.get("anchor_xs"):
+            pool_hint = (
+                "；" + info["pool_hint"] if info.get("pool_hint") else "")
+            source = "分段等距主选" if info.get("scan") else "全枚举补充"
             self.status(
                 "已生成 {} 个候选点位 = {} 个 X × {} 个 Y（以 {} 个永久墩列为锚点"
-                "向两侧等分延拓，各段间距 {:.2f}~{:.2f} m，极差 {:.2f} m{}）；"
+                "向两侧等分延拓{}；当前为{}，各段间距 {:.2f}~{:.2f} m，"
+                "全线相邻支承间距极差 {:.2f} m（容许 {:.2f} m）{}）；"
                 "X 列：{}".format(
                     len(points), len(xs), len(ys),
                     max(0, len(info["anchor_xs"]) - 2),
+                    pool_hint, source,
                     info.get("spacing_min", 0.0), info.get("spacing_max", 0.0),
-                    info.get("spacing_spread", 0.0), variant_hint,
+                    info.get("support_spread", info.get("spacing_spread", 0.0)),
+                    self.sp_spacing_tol.value(), variant_hint,
                     [round(x, 2) for x in xs]))
         else:
             self.status(
@@ -1295,11 +1318,16 @@ class GridTab(QWidget):
                 + "\n".join(solver.permanent_violations))
             return
 
-        # 有效区域不足时自动降列 / 间距差容许值无解放宽，均明确提示
+        # 有效区域不足自动降列 / 间距差容许值无解放宽 / 宽段被迫置空，均明确提示
         n_adjusted = getattr(solver, "n_min_adjusted", False)
-        if n_adjusted or getattr(solver, "spacing_tol_relaxed", False):
-            title = ("有效区域不足，已自动降列" if n_adjusted
-                     else "间距差容许值已自动放宽")
+        if (n_adjusted or getattr(solver, "spacing_tol_relaxed", False)
+                or getattr(solver, "wide_empty_relaxed", False)):
+            if n_adjusted:
+                title = "有效区域不足，已自动降列"
+            elif getattr(solver, "spacing_tol_relaxed", False):
+                title = "间距差容许值已自动放宽"
+            else:
+                title = "部分区段无法布墩，已自动放宽"
             if self.auto_optimize_enabled:
                 self.status("{}：{}".format(title, solver.column_hint))
             else:
@@ -1369,17 +1397,21 @@ class GridTab(QWidget):
                                         solver.best_allocation["counts"]) if k > 1]
             spacing_text = (
                 "锚点等分，最优间距 {:.2f}~{:.2f} m（间距极差 {:.2f} m，"
-                "容许 {:.2f} m）".format(
+                "容许 {:.2f} m，可行结构 {} 种）".format(
                     min(active) if active else 0.0,
                     max(active) if active else 0.0,
                     solver.best_allocation.get(
                         "support_spread", solver.best_allocation["spread"]),
-                    getattr(solver, "spacing_tol", 0.0)))
+                    getattr(solver, "spacing_tol", 0.0),
+                    getattr(solver, "structure_count", 0)))
         else:
             spacing_text = "x {:.2f}".format(solver.pop[0].step)
+        hint_text = " ".join(
+            h for h in (getattr(solver, "pool_hint", ""),
+                        getattr(solver, "diversity_hint", "")) if h)
         self.status(
             "{}：{} 个方案（每方案 {} 个临时墩，{} 列 × 2 排，"
-            "Y 固定 {}, {}；固定永久墩 {} 个），已导出 {}。{}".format(
+            "Y 固定 {}, {}；固定永久墩 {} 个），已导出 {}。{}{}".format(
                 "自动优化已启动" if self.auto_optimize_enabled else "初始种群已生成",
                 len(request["cases"]),
                 solver.pop[0].n_x * 2,
@@ -1390,6 +1422,7 @@ class GridTab(QWidget):
                 os.path.basename(path),
                 "将自动迭代至收敛并给出推荐方案" if self.auto_optimize_enabled
                 else "A 侧 M4 将使用上传的 .mcb 模型自动开始计算，结果回填后按六指标计算适应度",
+                (" " + hint_text) if hint_text else "",
             )
         )
         if not self.auto_optimize_enabled:
@@ -1399,8 +1432,11 @@ class GridTab(QWidget):
                 "已生成 {} 个方案，仅含坐标（无钢筋用料编码）：\n{}\n\n"
                 "文件为 B → A 的 AnalysisRequest；\n"
                 "已切换到「进度监控」页，A 侧将自动开始 M4 计算；"
-                "若尚未上传 .mcb 模型，会提示选择模型。".format(
-                    len(request["cases"]), path),
+                "若尚未上传 .mcb 模型，会提示选择模型。{}{}".format(
+                    len(request["cases"]), path,
+                    ("\n\n提示：" + hint_text) if hint_text else "",
+                    ("\n注意：" + solver.column_hint)
+                    if getattr(solver, "column_hint", "") else ""),
             )
         # 通知主窗口切换到监控页、轮询该任务并自动启动 M4
         self.population_exported.emit(task_id, str(exchange_dir))

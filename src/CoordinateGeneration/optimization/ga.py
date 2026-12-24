@@ -59,6 +59,7 @@ from ..grid_modeling.grid_model import (
     decode_anchor_counts,
     drop_conflicting_end_columns,
     permanent_forbidden_x_bands,
+    segment_has_alt,
     support_spacing_stats,
 )
 from .config import default_fitness_config
@@ -487,10 +488,18 @@ class GeneticSolver:
         self.segment_table = None
         self.feasible_allocations = []
         self.spacing_tol_relaxed = False
+        self.wide_empty_relaxed = False   # 被迫存在空段（已提示）
         self._pool_key = None
         self._pool_meta = {}
+        self._has_alt_cache = []
+        self._has_alt_key = None
         self.anchor_allocations = []
         self.best_allocation = None
+        self.structure_count = 0
+        self.scan_count = 0
+        self.enum_only = 0
+        self.pool_hint = ""
+        self.diversity_hint = ""
 
         # 永久墩避让后的可用 x 区间（无永久墩时的主采样域）
         self.available_x = self._available_x_intervals(
@@ -499,7 +508,7 @@ class GeneticSolver:
                               if self.available_x else None)
 
         if self.anchor_xs is not None:
-            # 段级可行表枚举全部合法 counts（含禁区 / 欧氏距离 / 间距差容许值）
+            # 混合可行池：扫描法为主 + 全枚举补充（宽段不空优先于间距容许值）
             pool = self._segment_pool()
             if not pool:
                 raise ValueError(
@@ -507,6 +516,11 @@ class GeneticSolver:
                     "无法容纳任何临时墩列".format(self.min_spacing))
             self.anchor_allocations = list(pool)
             self.best_allocation = self.anchor_allocations[0]
+            self.wide_empty_relaxed = bool(
+                self._pool_meta.get("wide_empty_relaxed"))
+            self.structure_count = len(pool)
+            self.scan_count = int(self._pool_meta.get("scan_count", 0))
+            self.enum_only = int(self._pool_meta.get("enum_only", 0))
             self._feasible_n = sorted({c["total"] for c in pool})
             self.effective_n_min = min(self._feasible_n)
             self.effective_n_max = max(self._feasible_n)
@@ -534,9 +548,32 @@ class GeneticSolver:
         if self.anchor_xs is not None and self.spacing_tol_relaxed:
             note = (
                 "相邻支承间距极差容许值 {:.2f} m 无可行解，已自动放宽并取"
-                "极差最小的方案".format(self.spacing_tol))
+                "极差最小的方案（保证可布墩区段均有临时墩）".format(
+                    self.spacing_tol))
             self.column_hint = (self.column_hint + "；" + note
                                 if self.column_hint else note)
+        if self.anchor_xs is not None and self.wide_empty_relaxed:
+            segs = self._pool_meta.get("empty_segments", [])
+            names = "、".join("第 {} 段".format(i + 1) for i in segs) or "部分区段"
+            note = (
+                "{}受列数上限、段宽、禁区或永久墩避让限制无法布设临时墩，"
+                "已放宽为该段不布墩".format(names))
+            self.column_hint = (self.column_hint + "；" + note
+                                if self.column_hint else note)
+        if self.anchor_xs is not None:
+            self.pool_hint = (
+                "可行布墩结构 {} 种（分段等距主选 {} 种 + 全枚举补充 {} 种，"
+                "每个可布墩区段均有临时墩）".format(
+                    self.structure_count, self.scan_count, self.enum_only))
+            if self.structure_count < self.pop_size:
+                self.diversity_hint = (
+                    "可行结构少于种群规模 {}，相同布局仅提交一次 MIDAS 计算；"
+                    "可适当放宽「临时墩间距差容许值」增加结构多样性".format(
+                        self.pop_size))
+            elif self.structure_count <= 5:
+                self.diversity_hint = (
+                    "当前仅 {} 种可行结构，多样性受限；可适当放宽"
+                    "「临时墩间距差容许值」".format(self.structure_count))
         self.repair_failures = 0
 
         self.pop = []
@@ -571,9 +608,22 @@ class GeneticSolver:
                 spacing_tol=self.spacing_tol, max_candidates=200)
             self.feasible_allocations = pool
             self.spacing_tol_relaxed = bool(meta.get("tol_relaxed"))
+            self.wide_empty_relaxed = bool(meta.get("wide_empty_relaxed"))
+            self.structure_count = len(pool)
+            self.scan_count = int(meta.get("scan_count", 0))
+            self.enum_only = int(meta.get("enum_only", 0))
             self._pool_meta = meta
             self._pool_key = key
         return self.feasible_allocations
+
+    def _segment_has_alt(self):
+        """各段是否存在可行的 ``k >= 2``（该段能否布设临时墩）。"""
+        if self.anchor_xs is None or not self.segment_table:
+            return []
+        if self._has_alt_key != self._pool_key:
+            self._has_alt_cache = segment_has_alt(self.segment_table)
+            self._has_alt_key = self._pool_key
+        return self._has_alt_cache
 
     def _exploration_prob(self):
         """全局重采样（强探索）概率：随代数从 0.20 线性退火到 0.05。"""
@@ -587,7 +637,7 @@ class GeneticSolver:
         return decode_anchor_counts(ind.xs, self.anchor_xs)
 
     def _is_valid_counts(self, counts):
-        """段级可行表 + 总列数范围 + 间距差容许值是否均满足。"""
+        """段级可行表 + 总列数范围 + 宽段不空 + 间距差容许值是否均满足。"""
         if self.anchor_xs is None or self.segment_table is None:
             return False
         if len(counts) != len(self.segment_table):
@@ -598,6 +648,12 @@ class GeneticSolver:
         total = sum(int(k) - 1 for k in counts)
         if not (min(self.n_min, self.effective_n_min) <= total <= self.n_max):
             return False
+        if not self.wide_empty_relaxed:
+            # 可布墩的区段不得置空：只有几何 / 禁区 / 列数上限确实放不下时才放宽
+            has_alt = self._segment_has_alt()
+            for i, k in enumerate(counts):
+                if int(k) <= 1 and i < len(has_alt) and has_alt[i]:
+                    return False
         if self.spacing_tol_relaxed:
             # 容许值本身无可行解：已放宽为「取极差最小的方案」，不再拦极差
             return True
@@ -742,11 +798,13 @@ class GeneticSolver:
 
     def _sample_allocation(self, n=None, exclude=None, used_structs=None,
                            use_counter=None, gap=2, pool=None):
-        """按列数分层抽取段级可行池候选。
+        """按列数分层抽取段级可行池候选（扫描法主选 + 全枚举补充）。
 
         - ``exclude``：已使用的 counts 集合（精确去重）；
         - ``used_structs``：已使用的结构签名列表；存在差异度 ≥ ``gap``
           的候选时优先在这些候选中分层抽样，尽量避免生成近似方案；
+        - 优先 0.6 概率从扫描法主选子集取样，主选子集已被排除时自动回退
+          到全枚举补充子集，兼顾均匀性与结构多样性；
         - 候选被用尽时按使用次数最少轮转，使重复均匀分布而不是集中到
           某一个方案上。
         """
@@ -754,10 +812,15 @@ class GeneticSolver:
             pool = self.anchor_allocations
         if not pool:
             return None
-        remaining = [c for c in pool if tuple(c["counts"]) not in (exclude or ())]
-        if not remaining:
+        all_remaining = [c for c in pool
+                         if tuple(c["counts"]) not in (exclude or ())]
+        if not all_remaining:
             # 池候选已全部用完：按使用次数最少轮转补足
             return self._least_used_allocation(pool, use_counter)
+        scan_remaining = [c for c in all_remaining if c.get("scan")]
+        remaining = (scan_remaining
+                     if scan_remaining and self.rng.random() < 0.6
+                     else all_remaining)
         if used_structs:
             diverse = []
             for cand in remaining:
@@ -769,6 +832,9 @@ class GeneticSolver:
             # 避免某些可行候选被系统性跳过。
             if diverse and self.rng.random() < 0.8:
                 remaining = diverse
+            elif remaining is scan_remaining:
+                # 主选子集内无差异候选时，允许全枚举补充提供新结构
+                remaining = all_remaining
         if n is not None:
             return self.rng.choice(self._allocations_for_n(n, remaining))
         totals = sorted({c["total"] for c in remaining})
@@ -843,13 +909,11 @@ class GeneticSolver:
         pool = self._segment_pool(a=a)
         if not pool:
             return False
-        # 已在可行域内（含相位微移产生的段内平移）则原样保留
+        # 已在可行域内（含相位微移产生的段内平移，且宽段不空）则原样保留
         layout = check_layout(ind.genes, self.grid, self.min_spacing,
                               permanent_piers=self.permanent_piers)
-        if layout["valid"] and (
-                self.spacing_tol_relaxed
-                or support_spacing_stats(ind.xs, self.anchor_xs)["spread"]
-                <= self.spacing_tol + 1e-4):
+        counts = self._counts_of(ind)
+        if layout["valid"] and self._is_valid_counts(counts):
             return True
         counts = self._counts_of(ind)
         fixed = self._nearest_feasible_counts(counts, pool=pool)
@@ -1306,13 +1370,15 @@ class GeneticSolver:
         """
         pool = pool or self._segment_pool()
         counts = list(self._counts_of(ind))
+        has_alt = self._segment_has_alt()
         order = list(range(len(counts)))
         self.rng.shuffle(order)
         for i in order:
             k = counts[i]
             row = self.segment_table[i]
             opts = []
-            if row.get(k - 1, False):
+            if row.get(k - 1, False) and not (
+                    k - 1 <= 1 and i < len(has_alt) and has_alt[i]):
                 opts.append((k - 1, 0.55))
             if row.get(k + 1, False):
                 opts.append((k + 1, 0.45))
@@ -1376,6 +1442,12 @@ class GeneticSolver:
                        mean_d * self.rng.uniform(0.75, 1.30))
         sub_anchors = self.anchor_xs[start:start + width + 1]
         ks, _ = anchor_segment_counts(sub_anchors, d_target, self.min_spacing)
+        has_alt = self._segment_has_alt()
+        for rel, k in enumerate(ks):
+            seg = start + rel
+            if (k <= 1 and seg < len(has_alt) and has_alt[seg]
+                    and self.segment_table[seg].get(2, False)):
+                ks[rel] = 2
         cand = counts[:start] + list(ks) + counts[start + width:]
         if self._assign_counts(ind, cand, pool):
             return

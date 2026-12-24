@@ -185,7 +185,10 @@ class TestExportGuard(unittest.TestCase):
         solver = GeneticSolver(grid, ga=GA)
         perm = grid.permanent_piers_dict()
         request = solver.export_population(generation=0, permanent_piers=perm)
-        self.assertEqual(len(request["cases"]), GA["pop_size"])
+        # 坐标完全相同的个体只提交一次（A 侧不重复计算）
+        unique = len({ind.signature() for ind in solver.pop})
+        self.assertEqual(len(request["cases"]), unique)
+        self.assertLessEqual(len(request["cases"]), GA["pop_size"])
         for case in request["cases"]:
             permanents = [p for p in case["piers"]
                           if p.get("pier_type") == "permanent"]
@@ -526,6 +529,8 @@ class TestGridTabCandidateRotation(unittest.TestCase):
         grid_widget.QMessageBox.warning = staticmethod(lambda *a, **k: None)
         grid_widget.QMessageBox.information = staticmethod(lambda *a, **k: None)
         try:
+            # 容许值放宽后有多种可行结构，用于验证重复点击轮换
+            tab.sp_spacing_tol.setValue(8.0)
             # 界面「最多 x 列数」应同时约束候选点位按钮
             tab.sp_nmax.setValue(3)
             tab.b_random.click()
@@ -553,6 +558,7 @@ class TestGridTabCandidateRotation(unittest.TestCase):
                 y_amp=tab.sp_y_amp.value(),
                 min_spacing=tab.sp_min_spacing.value(),
                 permanent_piers=grid.permanent_piers,
+                spacing_tol=tab.sp_spacing_tol.value(),
                 out=dbg,
                 variant_index=expected_idx)
             tab.b_random.click()
@@ -579,6 +585,7 @@ class TestGridTabCandidateRotation(unittest.TestCase):
                 y_amp=tab.sp_y_amp.value(),
                 min_spacing=tab.sp_min_spacing.value(),
                 permanent_piers=grid.permanent_piers,
+                spacing_tol=tab.sp_spacing_tol.value(),
                 out=new_info, variant_index=0)
             if new_pts:
                 self.assertEqual(

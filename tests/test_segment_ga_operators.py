@@ -30,6 +30,7 @@ from src.CoordinateGeneration.grid_modeling.grid_model import (  # noqa: E402
     anchor_bounds,
     anchor_candidate_xs,
     anchor_feasible_allocations,
+    anchor_scan_allocations,
     anchor_segment_table,
     anchor_x_columns,
     decode_anchor_counts,
@@ -109,11 +110,15 @@ class TestSegmentGeneAndFeasiblePool(unittest.TestCase):
         self.assertTrue(cands)
         self.assertFalse(meta["tol_relaxed"])
         self.assertFalse(meta["adjusted"])
-        totals = [c["total"] for c in cands]
+        self.assertFalse(meta["wide_empty_relaxed"])
         self.assertIn((2, 2, 3), [c["counts"] for c in cands])
         self.assertNotIn((2, 3, 3), [c["counts"] for c in cands],
                          "极差 4.75 m 超过容许值 2.0 m，应被过滤")
+        # 宽段（本可以布墩的段）不得被置空
+        self.assertNotIn((2, 2, 1), [c["counts"] for c in cands],
+                         "第 3 段宽 39.5 m 可以布墩，不应被置空")
         for c in cands:
+            self.assertEqual(c["empty_wide"], ())
             self.assertGreaterEqual(c["total"], 2)
             self.assertLessEqual(c["total"], 8)
             self.assertLessEqual(c["support_spread"], 2.0 + 1e-4)
@@ -124,11 +129,19 @@ class TestSegmentGeneAndFeasiblePool(unittest.TestCase):
             self.assertTrue(check_layout(
                 genes, grid, MS,
                 permanent_piers=grid.permanent_piers)["valid"])
-        # 列数覆盖多个总列数，保证个数目标可探索
-        self.assertGreaterEqual(len(set(totals)), 2)
+        # 放宽容许值后列数覆盖多个层级，保证个数目标可探索
+        wide, _ = anchor_feasible_allocations(
+            anchors, table, 2, 8, spacing_tol=8.0)
+        self.assertGreaterEqual(len({c["total"] for c in wide}), 2)
+        self.assertGreaterEqual(meta["scan_count"], 1)
+        self.assertTrue(anchor_scan_allocations(anchors, table, 2, 8),
+                        "扫描法应提供工程上更均匀的分配候选")
+        for c in wide:
+            self.assertEqual(c["empty_wide"], (),
+                             "混合池不应置空可布墩段：{}".format(c["counts"]))
 
     def test_tolerance_relaxed_when_infeasible(self):
-        # 禁布 x=40 使 S2 的 k=3 不可行，最小可达极差为 0.25（(2,2,1) 方案）
+        # 禁布 x=40 使 S2 的 k=3 不可行；容许值 0.01 m 下无可行解，自动放宽
         grid = _grid(forbid=[(40.0, 15.8)])
         anchors = _anchors(grid)
         table = anchor_segment_table(
@@ -138,10 +151,14 @@ class TestSegmentGeneAndFeasiblePool(unittest.TestCase):
             anchors, table, 2, 8, spacing_tol=0.01)
         self.assertTrue(cands)
         self.assertTrue(meta["tol_relaxed"])
+        self.assertFalse(meta["wide_empty_relaxed"])
         spreads = [c["support_spread"] for c in cands]
         self.assertEqual(spreads, sorted(spreads))
-        self.assertAlmostEqual(cands[0]["support_spread"], 0.25, places=4)
-        self.assertAlmostEqual(meta["min_spread"], 0.25, places=4)
+        # 宽段不空优先：最小极差来自三段都布墩的 (2, 2, 3)，而非缺段 (2, 2, 1)
+        self.assertAlmostEqual(cands[0]["support_spread"], 1.8333, places=3)
+        self.assertAlmostEqual(meta["min_spread"], 1.8333, places=3)
+        for c in cands:
+            self.assertEqual(c["empty_wide"], ())
 
 
 class TestSegmentCrossover(unittest.TestCase):
@@ -233,16 +250,27 @@ class TestSegmentMutation(unittest.TestCase):
         return spread
 
     def test_count_segment_changes_single_segment(self):
+        # 容许值 2 m 下仅 (2,2,3) 一种可行结构，单段 k±1 必然被拒；
+        # 放宽容许值后验证局部性（只改一段、宽段不空）。
+        solver = GeneticSolver(self.grid, ga=_ga(spacing_tol=8.0))
         hamming1 = 0
         for _ in range(40):
-            ind = self._ind((2, 2, 3))
-            self.solver._mutate_count_segment(ind)
-            self._assert_layout_ok(ind)
+            ind = Individual(anchor_candidate_xs(self.anchors, (2, 2, 3)),
+                             Y_AMP)
+            solver._mutate_count_segment(ind)
+            res = check_layout(ind.genes, self.grid, MS,
+                               permanent_piers=self.grid.permanent_piers)
+            self.assertTrue(res["valid"], res["violations"])
+            self.assertLessEqual(
+                support_spacing_stats(ind.xs, self.anchors)["spread"],
+                8.0 + 1e-4)
             new_counts = decode_anchor_counts(ind.xs, self.anchors)
             ham = sum(1 for a, b in zip((2, 2, 3), new_counts) if a != b)
             if ham == 1:
                 hamming1 += 1
             self.assertLessEqual(ham, 1)
+            self.assertTrue(all(k >= 2 for k in new_counts),
+                            "宽段不应被减到空段：{}".format(new_counts))
         self.assertGreater(hamming1, 0, "k±1 应产生只改一段的变异")
 
     def test_phase_shift_keeps_uniformity_and_tolerance(self):
@@ -314,8 +342,9 @@ class TestSegmentStepSafety(unittest.TestCase):
 
     def test_step_children_all_feasible_under_forbidden(self):
         grid = self._grid_with_forbidden()
-        solver = GeneticSolver(grid, ga=_ga(pop_size=12, spacing_tol=3.0))
+        solver = GeneticSolver(grid, ga=_ga(pop_size=12, spacing_tol=6.0))
         self.assertFalse(solver.spacing_tol_relaxed)
+        self.assertFalse(solver.wide_empty_relaxed)
         for ind in solver.pop:
             res = check_layout(ind.genes, grid, MS,
                                permanent_piers=solver.permanent_piers)
@@ -331,7 +360,7 @@ class TestSegmentStepSafety(unittest.TestCase):
                 self.assertTrue(res["valid"], res["violations"])
                 spread = support_spacing_stats(
                     ind.xs, solver.anchor_xs)["spread"]
-                self.assertLessEqual(spread, 3.0 + 1e-4)
+                self.assertLessEqual(spread, 6.0 + 1e-4)
                 counts = decode_anchor_counts(ind.xs, solver.anchor_xs)
                 r2 = check_layout(ind.genes, grid, MS,
                                   permanent_piers=solver.permanent_piers)
@@ -443,6 +472,40 @@ class TestSpacingTolUI(unittest.TestCase):
                 3.5, places=6)
         finally:
             tab.close()
+
+    def test_initial_population_shows_pool_and_diversity_hint(self):
+        """生成初始种群时应明确提示可行结构数、构成与多样性限制。"""
+        import tempfile
+        from unittest.mock import patch
+        from pathlib import Path
+        from src.CoordinateGeneration.grid_modeling import grid_widget
+        from src.CoordinateGeneration.grid_modeling.affine import (
+            AffineTransformer)
+
+        grid = _grid()
+        grid.affine = AffineTransformer(sx=1.0, sy=1.0, dx=0.0, dy=0.0)
+        tab = grid_widget.GridTab()
+        tab.grid = grid
+        tab.affine = grid.affine
+        tab.sp_spacing_tol.setValue(2.0)
+        tab.sp_pop.setValue(4)
+        messages = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / "GA_InitialPopulation.json")
+            with patch.object(grid_widget.QFileDialog, "getSaveFileName",
+                              return_value=(out, "")), \
+                    patch.object(grid_widget.QMessageBox, "information",
+                                 side_effect=lambda *a, **kw:
+                                 messages.append(a[2] if len(a) > 2
+                                                 else kw.get("text", ""))), \
+                    patch.object(grid_widget, "default_exchange_dir",
+                                 return_value=Path(tmp)), \
+                    patch.object(grid_widget, "export_analysis_request"):
+                tab.generate_initial_population()
+        text = "\n".join(messages) + "\n" + tab.lbl_info.text()
+        self.assertIn("可行布墩结构", text)
+        self.assertIn("仅提交一次", text)
+        tab.close()
 
 
 class TestNoPermanentLegacy(unittest.TestCase):
