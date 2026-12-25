@@ -404,6 +404,12 @@ class MidasSession:
             self._shutdown_owned_process_locked()
             self._cleanup_orphaned_owned_instances_locked()
 
+    def close_dedicated_instance(self) -> None:
+        """只关闭本会话启动的专用实例，不清理同进程其他 worker 的实例。"""
+        with self._lock:
+            self._config = None
+            self._shutdown_owned_process_locked()
+
     # -- internal -----------------------------------------------------------
     @property
     def pid(self) -> int | None:
