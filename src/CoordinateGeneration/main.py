@@ -10,14 +10,15 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from src.CoordinateGeneration.qt_runtime import configure_qt_environment  # noqa: E402
+from src.CoordinateGeneration.ui_theme import apply_theme  # noqa: E402
 
 configure_qt_environment()
 
 from PyQt5.QtCore import QThread, QTimer, pyqtSignal  # noqa: E402
 from PyQt5.QtGui import QFont  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
-    QApplication, QCheckBox, QHBoxLayout, QLabel,
-    QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel,
+    QMessageBox, QProgressBar, QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from src.CoordinateGeneration.grid_modeling.grid_widget import GridTab  # noqa: E402
@@ -106,44 +107,67 @@ class JointWindow(QWidget):
 
     def _setup_ui(self):
         root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
 
-        model_row = QHBoxLayout()
-        model_row.addWidget(QLabel("A 侧 M4 基础模型"))
+        # ---- 应用顶栏：软件名 / MIDAS 状态 / 当前模型 / 检测与模拟开关 ----
+        top_bar = QFrame(self)
+        top_bar.setObjectName("top_bar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(12, 8, 12, 8)
+        title = QLabel("临时支墩布设与顶推优化")
+        title.setObjectName("lbl_app_title")
+        top_layout.addWidget(title)
+        self.lbl_midas = QLabel("MIDAS：未准备")
+        self.lbl_midas.setObjectName("lbl_midas")
+        self.lbl_midas.setToolTip("显示 MIDAS 准备与连接状态")
+        top_layout.addWidget(self.lbl_midas)
+        top_layout.addStretch(1)
         self.lbl_model = QLabel("正在检测 MIDAS 当前模型…")
+        self.lbl_model.setObjectName("lbl_model")
         self.lbl_model.setToolTip(
             "显示 MIDAS 当前打开的基础 .mcb 路径，不支持手工输入或选择文件。"
         )
-        model_row.addWidget(self.lbl_model, 1)
+        top_layout.addWidget(self.lbl_model, 1)
         self.b_detect_model = QPushButton("重新检测 MIDAS 模型")
         self.b_detect_model.setToolTip(
             "读取 MIDAS 当前打开的模型；未打开时请先在 MIDAS 中打开模型。"
         )
         self.b_detect_model.clicked.connect(self._on_detect_model_clicked)
-        model_row.addWidget(self.b_detect_model)
+        top_layout.addWidget(self.b_detect_model)
         self.cb_mock_a = QCheckBox("模拟 A 侧（mock，无需 MIDAS）")
         self.cb_mock_a.setToolTip(
             "勾选后由 scripts/mock_a_side.py 在后台逐代模拟 A 侧响应，"
             "用于无 MIDAS 环境下验证自动优化闭环；真实计算请取消勾选。"
         )
         self.cb_mock_a.toggled.connect(self._on_mock_toggled)
-        model_row.addWidget(self.cb_mock_a)
-        self.lbl_midas = QLabel("MIDAS：未准备")
-        model_row.addWidget(self.lbl_midas)
-        root.addLayout(model_row)
+        top_layout.addWidget(self.cb_mock_a)
+        root.addWidget(top_bar)
 
-        auto_row = QHBoxLayout()
+        # ---- 全局进度条：自动优化状态 + 进度 + 暂停 / 停止 ----
+        status_bar = QFrame(self)
+        status_bar.setObjectName("status_bar")
+        status_layout = QHBoxLayout(status_bar)
+        status_layout.setContentsMargins(12, 5, 12, 5)
         self.lbl_auto_state = QLabel("自动优化：未开始")
-        auto_row.addWidget(self.lbl_auto_state, 1)
+        self.lbl_auto_state.setObjectName("lbl_auto_state")
+        status_layout.addWidget(self.lbl_auto_state)
+        self.progress_auto = QProgressBar(self)
+        self.progress_auto.setRange(0, 100)
+        self.progress_auto.setValue(0)
+        self.progress_auto.setTextVisible(False)
+        self.progress_auto.setFixedHeight(8)
+        status_layout.addWidget(self.progress_auto, 1)
         self.b_auto_pause = QPushButton("暂停自动优化")
         self.b_auto_pause.setCheckable(True)
         self.b_auto_pause.setEnabled(False)
         self.b_auto_pause.clicked.connect(self._on_auto_pause_clicked)
-        auto_row.addWidget(self.b_auto_pause)
+        status_layout.addWidget(self.b_auto_pause)
         self.b_auto_stop = QPushButton("停止自动优化")
         self.b_auto_stop.setEnabled(False)
         self.b_auto_stop.clicked.connect(self._on_auto_stop_clicked)
-        auto_row.addWidget(self.b_auto_stop)
-        root.addLayout(auto_row)
+        status_layout.addWidget(self.b_auto_stop)
+        root.addWidget(status_bar)
 
         self.tabs = QTabWidget()
         self.grid_tab = GridTab()
@@ -157,8 +181,8 @@ class JointWindow(QWidget):
         self.monitor_tab.snapshot_ready.connect(self._on_auto_snapshot)
         self.monitor_tab.enter_midas_requested.connect(
             self._on_enter_midas_requested)
-        self.setWindowTitle("场地栅格建模、M4 自动计算与进度监控")
-        self.resize(1280, 840)
+        self.setWindowTitle("临时支墩布设与顶推优化")
+        self.resize(1440, 900)
 
     def _set_model_message(self, message: str, tooltip: str | None = None):
         self.lbl_model.setText(message)
@@ -550,6 +574,11 @@ class JointWindow(QWidget):
         self.b_auto_stop.setEnabled(running or state == STATE_PAUSED)
         self.grid_tab.b_ga_init.setEnabled(
             not (self._m4_busy or running or state == STATE_PAUSED))
+        if running or state == STATE_PAUSED:
+            self.progress_auto.setRange(0, 0)
+        else:
+            self.progress_auto.setRange(0, 100)
+            self.progress_auto.setValue(0)
 
     def _on_auto_pause_clicked(self, checked: bool):
         if self._auto is None:
@@ -634,6 +663,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("临时支墩智能布置优化设计程序 — 合作开发版")
     app.setFont(QFont("Microsoft YaHei", 9))
+    apply_theme(app)
 
     window = JointWindow()
     window.show()
