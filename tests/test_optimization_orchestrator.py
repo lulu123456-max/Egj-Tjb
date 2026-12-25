@@ -324,6 +324,10 @@ class TestUIIntegration(unittest.TestCase):
         calls = []
         window._start_m4 = lambda *a: (calls.append(a), True)[1]
         with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "bridge.mcb"
+            model.write_bytes(b"model")
+            window._model_path = model.resolve()
+            window._model_ready = True
             window._controller._worker = object()  # busy 属性只读，模拟 M4 仍忙
             window._auto_submit("T-QUEUED-G001", {}, tmp)
             self.assertEqual(calls, [])
@@ -359,7 +363,7 @@ class TestUIIntegration(unittest.TestCase):
         self.addCleanup(window.monitor_tab._poller.shutdown)
         window.monitor_tab._poller.interval_ms = 100
         window.cb_mock_a.setChecked(True)
-        self.assertFalse(window.b_upload_model.isEnabled())
+        self.assertFalse(window.b_detect_model.isEnabled())
         self.assertEqual(window.lbl_midas.text(), "MIDAS：模拟模式（mock_a_side）")
 
         m4_calls = []

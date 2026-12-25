@@ -58,12 +58,12 @@ def _absolute_path(value: str | Path, base: Path = PROJECT_ROOT) -> Path:
 
 
 def resolve_model_path(text: str | Path | None) -> Path:
-    """校验用户输入/选择的 .mcb 基础模型，返回绝对路径。"""
+    """校验基础 .mcb 模型路径，返回绝对路径。"""
     raw = str(text or "").strip()
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
         raw = raw[1:-1].strip()
     if not raw:
-        raise ValueError("请先选择或输入基础 .mcb 模型文件")
+        raise ValueError("未检测到可用的基础 .mcb 模型文件")
     path = _absolute_path(raw)
     if not path.is_file():
         raise ValueError(f"基础模型文件不存在：{path}")
@@ -211,7 +211,7 @@ class M4RunWorker(QThread):
 
 
 class MidasPrepareWorker(QThread):
-    """模型上传后后台启动/连接 MIDAS 并打开模型，供后续计算复用。"""
+    """检测到 MIDAS 当前模型后，后台启动/连接 MIDAS 并打开模型。"""
 
     log = pyqtSignal(str)
     completed = pyqtSignal(str)
@@ -228,7 +228,7 @@ class MidasPrepareWorker(QThread):
             get_midas_session().prepare_model(self.model_path)
         except Exception as exc:  # noqa: BLE001 - 按钮状态/错误提示统一交给界面
             message = str(exc) or type(exc).__name__
-            log_event(f"上传模型后准备 MIDAS 失败：{message}")
+            log_event(f"准备 MIDAS 失败：{message}")
             self.log.emit(message)
             self.failed.emit(message)
         else:
@@ -239,7 +239,7 @@ class MidasPrepareWorker(QThread):
 
 
 class M4AutoRunner(QObject):
-    """串行管理后台 M4 任务；界面只用模型选择来准备，不暴露运行按钮。"""
+    """串行管理后台 M4 任务；界面使用 MIDAS 当前模型，不暴露运行按钮。"""
 
     started = pyqtSignal(str)
     completed = pyqtSignal(object)

@@ -286,6 +286,17 @@ class TestMonitorTabUI(unittest.TestCase):
         tab.chart.set_scores([0.8])
         tab.repaint()
 
+    def test_enter_midas_button_emits_signal(self):
+        from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
+
+        tab = MonitorTab()
+        self.addCleanup(tab._poller.shutdown)
+        emitted = []
+        tab.enter_midas_requested.connect(lambda: emitted.append(True))
+        self.assertEqual(tab.b_enter_midas.text(), "进入Midas")
+        tab.b_enter_midas.click()
+        self.assertEqual(emitted, [True])
+
 
 class TestProgressPoller(unittest.TestCase):
     """回归测试：连续多轮扫描不得触碰已释放的 QThread。"""
