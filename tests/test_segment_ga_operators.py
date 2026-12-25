@@ -508,6 +508,151 @@ class TestSpacingTolUI(unittest.TestCase):
         tab.close()
 
 
+class TestStepButtonBinding(unittest.TestCase):
+    def test_step_card_pops_at_canvas_left_edge_and_card_actions(self):
+        import tempfile
+        from unittest.mock import patch
+        from PyQt5.QtGui import QImage
+        from PyQt5.QtWidgets import QApplication
+        from src.CoordinateGeneration.grid_modeling import grid_widget
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        tab = grid_widget.GridTab()
+        try:
+            tab.resize(1200, 800)
+            tab.show()
+            QApplication.processEvents()
+            self.assertEqual(len(tab.step_labels), 7)
+            card = tab._step_card
+            # 功能卡是画布子控件，贴在画布左缘（即紧邻左栏）
+            self.assertIs(card.parentWidget(), tab._canvas)
+            self.assertLessEqual(card.geometry().left(), 12)
+            self.assertLessEqual(card.geometry().top(), 12)
+            nav = tab.step_labels[0].parentWidget()
+            gap = tab._canvas.geometry().left() - (nav.geometry().right() + 1)
+            self.assertLessEqual(gap, 12)
+            self.assertLessEqual(card.width(), 270)
+
+            # 点击左栏步骤按钮：只做互斥选中并弹出/切换功能卡，不直接执行动作
+            with patch.object(grid_widget.QFileDialog, "getOpenFileName",
+                              return_value=("", "")) as dlg:
+                for i, button in enumerate(tab.step_labels):
+                    button.click()
+                    self.assertEqual(
+                        [j for j, b in enumerate(tab.step_labels)
+                         if b.isChecked()], [i])
+                    self.assertEqual(tab._step_stack.currentIndex(), i)
+                    self.assertEqual(
+                        tab._step_card_title.text(), tab._step_titles[i])
+                    self.assertFalse(card.isHidden())
+                self.assertEqual(dlg.call_count, 0)
+            self.assertEqual(tab.mode, grid_widget.MODE_NONE)
+
+            # 关闭按钮收起功能卡，再点步骤立即重新弹出
+            tab._step_card_close.click()
+            self.assertTrue(card.isHidden())
+            tab.step_labels[3].click()
+            self.assertFalse(card.isHidden())
+            self.assertEqual(tab._step_stack.currentIndex(), 3)
+
+            # ①②③ 的动作按钮在各自卡片内，可见且可执行
+            for i, widget in ((0, tab.b_load), (1, tab.b_region),
+                              (2, tab.b_calib)):
+                tab.step_labels[i].click()
+                self.assertFalse(widget.isHidden())
+                self.assertTrue(widget.isEnabled())
+            with patch.object(grid_widget.QFileDialog, "getOpenFileName",
+                              return_value=("", "")) as dlg:
+                tab.step_labels[0].click()
+                tab.b_load.click()
+                self.assertEqual(dlg.call_count, 1)
+            tab.step_labels[1].click()
+            tab.b_region.click()
+            self.assertEqual(tab.mode, grid_widget.MODE_SELECT)
+            tab.step_labels[2].click()
+            tab.b_calib.click()
+            self.assertEqual(tab.mode, grid_widget.MODE_CALIB)
+
+            pages = [tab._step_stack.widget(i) for i in range(7)]
+            for widget, page in ((tab.b_load, 0), (tab.b_region, 1),
+                                 (tab.b_calib, 2), (tab.b_grid, 3),
+                                 (tab.sp_grid, 3), (tab.b_mark, 4),
+                                 (tab.b_mark_permanent, 4), (tab.b_clear, 4),
+                                 (tab.b_random, 5)):
+                self.assertIn(widget, pages[page].findChildren(type(widget)))
+
+            # 共用参数与主按钮常驻左栏/底部，不随步骤切换消失
+            for widget in (tab.sp_nmin, tab.sp_nmax,
+                           tab.sp_spacing_tol, tab.sp_fitness_tol,
+                           tab.b_ga_init):
+                self.assertFalse(widget.isHidden())
+                for page in pages:
+                    self.assertNotIn(widget, page.findChildren(type(widget)))
+
+            tab.set_mode(grid_widget.MODE_SELECT)
+            self.assertTrue(tab.step_labels[1].isChecked())
+            self.assertEqual(tab._step_stack.currentIndex(), 1)
+            self.assertFalse(card.isHidden())
+
+            # 加载图纸成功后自动推进到②并弹出②的功能卡
+            with tempfile.TemporaryDirectory() as tmp:
+                img = str(Path(tmp) / "plan.png")
+                self.assertTrue(QImage(16, 16, QImage.Format_RGB32).save(img))
+                with patch.object(grid_widget.QFileDialog, "getOpenFileName",
+                                  return_value=(img, "")):
+                    tab.load_image()
+            self.assertTrue(tab.step_labels[1].isChecked())
+            self.assertEqual(tab._step_stack.currentIndex(), 1)
+            self.assertFalse(card.isHidden())
+        finally:
+            tab.close()
+
+    def test_advanced_params_button_opens_independent_dialog(self):
+        from PyQt5.QtWidgets import QApplication
+        from src.CoordinateGeneration.grid_modeling import grid_widget
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        tab = grid_widget.GridTab()
+        try:
+            tab.resize(1200, 800)
+            tab.show()
+            QApplication.processEvents()
+            nav = tab.step_labels[0].parentWidget()
+            self.assertIs(tab.b_advanced.parentWidget(), nav)
+            self.assertEqual(tab.b_advanced.text(), "高级参数设置…")
+            # 按钮位于「优化约束」最下方输入框之下
+            tol_bottom = tab.sp_fitness_tol.mapTo(
+                nav, tab.sp_fitness_tol.rect().bottomLeft()).y()
+            self.assertGreaterEqual(tab.b_advanced.geometry().top(), tol_bottom)
+
+            dialog = tab._advanced_dialog
+            self.assertFalse(dialog.isVisible())
+            self.assertFalse(dialog.isModal())
+            self.assertIn("高级参数", dialog.windowTitle())
+            # 高级参数控件全部收进独立窗口，不占主界面布局
+            self.assertIs(tab.sp_pop.window(), dialog)
+            for key in tab._fitness_metric_keys:
+                self.assertIs(tab._fitness_weight_boxes[key].window(), dialog)
+                self.assertIs(tab._fitness_limit_boxes[key].window(), dialog)
+            self.assertIs(tab.lbl_weight_sum.window(), dialog)
+            self.assertEqual(tab.layout().indexOf(dialog), -1)
+
+            tab.b_advanced.click()
+            QApplication.processEvents()
+            self.assertTrue(dialog.isVisible())
+            self.assertIs(tab._advanced_dialog, dialog)
+            tab.b_advanced.click()
+            QApplication.processEvents()
+            self.assertEqual(
+                [w for w in tab.findChildren(
+                    grid_widget.QDialog, "advanced_dialog")], [dialog])
+            dialog.close()
+            QApplication.processEvents()
+            self.assertFalse(dialog.isVisible())
+        finally:
+            tab.close()
+
+
 class TestNoPermanentLegacy(unittest.TestCase):
     def test_no_permanent_keeps_legacy_path(self):
         grid = GridModel(0.0, -30.0, 100.0, 60.0, 1.0)

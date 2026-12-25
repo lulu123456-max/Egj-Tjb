@@ -282,7 +282,7 @@ class TestUIIntegration(unittest.TestCase):
 
         window = JointWindow()
         self.addCleanup(window.monitor_tab._poller.shutdown)
-        self.assertEqual(window.grid_tab.b_ga_init.text(), "⑧ 开始自动优化")
+        self.assertEqual(window.grid_tab.b_ga_init.text(), "⑦ 开始自动优化")
         self.assertTrue(window.grid_tab.auto_optimize_enabled)
         self.assertTrue(window.b_auto_pause.isEnabled() is False)
         self.assertTrue(window.b_auto_stop.isEnabled() is False)

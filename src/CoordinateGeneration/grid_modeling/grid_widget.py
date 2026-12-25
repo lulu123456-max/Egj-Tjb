@@ -18,16 +18,16 @@ from ..qt_runtime import configure_qt_environment
 
 configure_qt_environment()
 
-from PyQt5.QtCore import Qt, QRectF, QPointF, pyqtSignal  # noqa: E402
+from PyQt5.QtCore import QEvent, Qt, QRectF, QPointF, pyqtSignal  # noqa: E402
 from PyQt5.QtGui import (
     QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PyQt5.QtWidgets import (
-    QButtonGroup, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPushButton,
-    QVBoxLayout, QWidget, QGraphicsScene, QGraphicsView,
-    QGraphicsRectItem, QGraphicsPathItem, QGraphicsPixmapItem,
-    QGraphicsEllipseItem, QSpinBox, QScrollArea,
+    QButtonGroup, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+    QGroupBox, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
+    QInputDialog, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QGraphicsScene, QGraphicsView, QGraphicsRectItem, QGraphicsPathItem,
+    QGraphicsPixmapItem, QGraphicsEllipseItem, QSpinBox, QStackedWidget,
 )
 
 from ..optimization.exchange_bridge import (
@@ -147,51 +147,234 @@ class GridTab(QWidget):
     # ---------------- UI ----------------
     def _setup_ui(self):
         root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
 
-        # 上部：左侧操作流程 + 右侧图纸显示区
         content = QHBoxLayout()
+        content.setSpacing(10)
         root.addLayout(content, 1)
 
-        panel = QGroupBox("栅格建模工具")
-        panel.setFixedWidth(280)
-        tool_layout = QVBoxLayout(panel)
-        tool_layout.setSpacing(6)
-        tool_layout.setContentsMargins(8, 8, 8, 8)
-
-        # 下部：参数设置横排铺满窗口宽度，避免窄栏内文字挤压
-        params_panel = QWidget()
-        params_layout = QHBoxLayout(params_panel)
-        params_layout.setContentsMargins(0, 0, 0, 0)
-
-        def add_button(text, slot, checkable=False):
+        # ---- 左栏：操作流程步骤按钮 + 图例 + 优化约束 ----
+        nav = QFrame(self)
+        nav.setObjectName("nav_panel")
+        nav.setFixedWidth(184)
+        nav_layout = QVBoxLayout(nav)
+        nav_layout.setContentsMargins(10, 12, 10, 12)
+        nav_layout.setSpacing(4)
+        nav_title = QLabel("操作流程")
+        nav_title.setObjectName("lbl_section_title")
+        nav_layout.addWidget(nav_title)
+        self.step_labels = []
+        self.step_group = QButtonGroup(self)
+        self.step_group.setExclusive(True)
+        for index, text in enumerate((
+                "① 加载施工图纸", "② 框选研究区域", "③ 控制点标定",
+                "④ 生成栅格", "⑤ 禁布 / 永久墩标记",
+                "⑥ 生成候选点位", "⑦ 开始自动优化")):
             button = QPushButton(text)
-            button.setCheckable(checkable)
-            button.clicked.connect(slot)
-            tool_layout.addWidget(button)
-            return button
+            button.setObjectName("btn_step")
+            button.setCheckable(True)
+            button.setMinimumHeight(32)
+            self.step_group.addButton(button, index)
+            button.clicked.connect(
+                lambda _checked=False, idx=index: self._on_step_clicked(idx)
+            )
+            nav_layout.addWidget(button)
+            self.step_labels.append(button)
+        legend_title = QLabel("图例")
+        legend_title.setObjectName("lbl_section_title")
+        nav_layout.addSpacing(12)
+        nav_layout.addWidget(legend_title)
+        legend = QLabel(
+            "● 红圆=临时候选点　■ 紫方块=永久墩（双排 ±Y 成对）")
+        legend.setObjectName("lbl_step_hint")
+        legend.setWordWrap(True)
+        nav_layout.addWidget(legend)
 
-        self.b_load = add_button("① 加载施工图纸", self.load_image)
+        # 常驻优化约束：紧跟图例下方，与流程导航、图例合成完整左栏
+        constraint_title = QLabel("优化约束")
+        constraint_title.setObjectName("lbl_section_title")
+        nav_layout.addSpacing(12)
+        nav_layout.addWidget(constraint_title)
+        constraint_box = QWidget(nav)
+        constraint_layout = QVBoxLayout(constraint_box)
+        constraint_layout.setContentsMargins(0, 0, 0, 0)
+        constraint_layout.setSpacing(3)
 
-        view_layout = QHBoxLayout()
+        def add_constraint(label_text, widget):
+            caption = QLabel(label_text)
+            caption.setObjectName("lbl_step_hint")
+            constraint_layout.addWidget(caption)
+            constraint_layout.addWidget(widget)
+
+        self.sp_nmin = QSpinBox()
+        self.sp_nmin.setRange(1, 50)
+        self.sp_nmin.setValue(3)
+        add_constraint("最少 x 列数", self.sp_nmin)
+
+        self.sp_nmax = QSpinBox()
+        self.sp_nmax.setRange(1, 50)
+        self.sp_nmax.setValue(8)
+        add_constraint("最多 x 列数", self.sp_nmax)
+
+        self.sp_spacing_tol = QDoubleSpinBox()
+        self.sp_spacing_tol.setRange(0.0, 50.0)
+        self.sp_spacing_tol.setSingleStep(0.5)
+        self.sp_spacing_tol.setDecimals(2)
+        self.sp_spacing_tol.setValue(2.0)
+        self.sp_spacing_tol.setSuffix(" m")
+        self.sp_spacing_tol.setToolTip(
+            "临时墩间距差容许值：有永久墩时，全线相邻支承间距（临时墩与"
+            "永久墩锚点）的极差上限，默认 2.0 m；「生成候选点位」、初始种群"
+            "与自动优化共用此值筛选间距均匀的方案，无可行方案时自动放宽并提示")
+        add_constraint("临时墩间距差容许值", self.sp_spacing_tol)
+
+        self.sp_fitness_tol = QDoubleSpinBox()
+        self.sp_fitness_tol.setRange(0.0, 50.0)
+        self.sp_fitness_tol.setSingleStep(0.5)
+        self.sp_fitness_tol.setDecimals(2)
+        self.sp_fitness_tol.setValue(1.0)
+        self.sp_fitness_tol.setSuffix(" %")
+        self.sp_fitness_tol.setToolTip(
+            "主推荐方案的力学容许偏差：六项指标均不超限且适应度与全局最优"
+            "相对差不超过该百分比时，取其中临时墩数最少的方案；0% 表示"
+            "只在力学得分完全相同的情况下比较墩数")
+        add_constraint("力学最优容许偏差", self.sp_fitness_tol)
+        nav_layout.addWidget(constraint_box)
+
+        # 高级参数收进独立窗口，左栏只留一个入口按钮，避免主界面折叠跳动
+        self.b_advanced = QPushButton("高级参数设置…")
+        self.b_advanced.setObjectName("btn_advanced")
+        self.b_advanced.setToolTip(
+            "打开独立窗口设置遗传算法参数与六项力学限值 / 权重")
+        self.b_advanced.clicked.connect(self.open_advanced_params)
+        nav_layout.addSpacing(8)
+        nav_layout.addWidget(self.b_advanced)
+        nav_layout.addStretch(1)
+        content.addWidget(nav)
+
+        # ---- 中栏：图纸画布 + 悬浮缩放工具 + 非模态提示条 ----
+        center = QVBoxLayout()
+        center.setSpacing(8)
+        canvas = QFrame(self)
+        canvas.setObjectName("canvas_frame")
+        self._canvas = canvas
+        canvas_grid = QGridLayout(canvas)
+        canvas_grid.setContentsMargins(0, 0, 0, 0)
+        self.scene = QGraphicsScene(self)
+        self.view = GridGraphicsView(self)
+        self.view.setScene(self.scene)
+        canvas_grid.addWidget(self.view, 0, 0)
+
+        zoom_bar = QFrame(canvas)
+        zoom_bar.setObjectName("zoom_bar")
+        zoom_layout = QHBoxLayout(zoom_bar)
+        zoom_layout.setContentsMargins(6, 6, 6, 6)
+        zoom_layout.setSpacing(4)
         b_fit = QPushButton("适应窗口")
         b_fit.setToolTip("恢复整图显示；滚轮缩放，中键拖动平移")
         b_fit.clicked.connect(lambda: self.view.fit_image())
         b_in = QPushButton("＋")
-        b_in.setFixedWidth(32)
+        b_in.setFixedWidth(30)
         b_in.clicked.connect(lambda: self.view.scale(1.2, 1.2))
         b_out = QPushButton("－")
-        b_out.setFixedWidth(32)
+        b_out.setFixedWidth(30)
         b_out.clicked.connect(lambda: self.view.scale(1 / 1.2, 1 / 1.2))
-        view_layout.addWidget(b_fit)
-        view_layout.addWidget(b_in)
-        view_layout.addWidget(b_out)
-        tool_layout.addLayout(view_layout)
+        zoom_layout.addWidget(b_fit)
+        zoom_layout.addWidget(b_in)
+        zoom_layout.addWidget(b_out)
+        canvas_grid.addWidget(zoom_bar, 0, 0, Qt.AlignTop | Qt.AlignRight)
+        center.addWidget(canvas, 1)
+
+        # ---- 功能卡：贴着左栏、浮在画布左缘弹出 ----
+        self._step_titles = (
+            "① 加载施工图纸", "② 框选研究区域", "③ 控制点标定",
+            "④ 生成栅格", "⑤ 禁布 / 永久墩标记",
+            "⑥ 生成候选点位", "⑦ 开始自动优化")
+        self._active_step = 0
+        self._step_card = QFrame(canvas)
+        self._step_card.setObjectName("step_card")
+        self._step_card.setFixedWidth(252)
+        shadow = QGraphicsDropShadowEffect(self._step_card)
+        shadow.setBlurRadius(18)
+        shadow.setOffset(2, 4)
+        shadow.setColor(QColor(15, 35, 55, 70))
+        self._step_card.setGraphicsEffect(shadow)
+        card_layout = QVBoxLayout(self._step_card)
+        card_layout.setContentsMargins(10, 8, 10, 10)
+        card_layout.setSpacing(6)
+        card_header = QHBoxLayout()
+        card_header.setSpacing(4)
+        self._step_card_title = QLabel(self._step_titles[0])
+        self._step_card_title.setObjectName("step_card_title")
+        card_header.addWidget(self._step_card_title, 1)
+        self._step_card_close = QPushButton("×")
+        self._step_card_close.setObjectName("step_card_close")
+        self._step_card_close.setFixedSize(22, 22)
+        self._step_card_close.setToolTip("收起功能卡（点击左栏步骤可再次弹出）")
+        self._step_card_close.clicked.connect(self._hide_step_card)
+        card_header.addWidget(self._step_card_close)
+        card_layout.addLayout(card_header)
+        card_divider = QFrame(self._step_card)
+        card_divider.setObjectName("step_card_divider")
+        card_divider.setFixedHeight(1)
+        card_layout.addWidget(card_divider)
+        self._step_stack = QStackedWidget(self._step_card)
+        self._step_stack.setObjectName("step_card_stack")
+        card_layout.addWidget(self._step_stack)
+        canvas.installEventFilter(self)
+
+        page_layouts = []
+        for _ in range(7):
+            page = QWidget(self._step_stack)
+            page.setObjectName("step_card_page")
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(0, 2, 0, 0)
+            page_layout.setSpacing(6)
+            self._step_stack.addWidget(page)
+            page_layouts.append(page_layout)
+
+        def add_button(layout, text, slot, checkable=False):
+            button = QPushButton(text)
+            button.setCheckable(checkable)
+            button.clicked.connect(slot)
+            layout.addWidget(button)
+            return button
+
+        def add_hint(layout, text):
+            hint = QLabel(text)
+            hint.setObjectName("lbl_step_hint")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+            return hint
+
+        # ①②③ 的动作入口放在卡片内：点击卡片主按钮执行，左栏步骤只负责切换卡片
+        load_page = page_layouts[0]
+        self.b_load = add_button(load_page, "加载施工图纸", self.load_image)
+        self.b_load.setObjectName("btn_card_action")
+        add_hint(load_page,
+                 "选择工程图纸文件（PNG / JPG 等）；"
+                 "加载成功后自动进入 ② 框选研究区域。")
 
         self.b_region = add_button(
-            "② 框选研究区域", lambda: self.set_mode(MODE_SELECT), True)
+            page_layouts[1], "框选研究区域",
+            lambda: self.set_mode(MODE_SELECT), True)
+        self.b_region.setObjectName("btn_card_action")
+        add_hint(page_layouts[1],
+                 "点击后在画布上按住左键拖拽矩形区域；"
+                 "松开完成后自动进入 ③ 控制点标定。")
+
         self.b_calib = add_button(
-            "③ 控制点标定（2 点）", lambda: self.set_mode(MODE_CALIB), True)
-        self.b_grid = add_button("④ 生成栅格", self.build_grid)
+            page_layouts[2], "控制点标定（2 点）",
+            lambda: self.set_mode(MODE_CALIB), True)
+        self.b_calib.setObjectName("btn_card_action")
+        add_hint(page_layouts[2],
+                 "点击后依次在图上点选 2 个已知控制点并输入工程坐标；"
+                 "标定完成后自动进入 ④ 生成栅格。")
+
+        grid_page = page_layouts[3]
+        self.b_grid = add_button(grid_page, "生成栅格", self.build_grid)
+        self.b_grid.setObjectName("btn_card_action")
 
         form = QFormLayout()
         self.sp_grid = QDoubleSpinBox()
@@ -225,30 +408,28 @@ class GridTab(QWidget):
         self.sp_dir.setValue(0.0)
         self.sp_dir.setSuffix(" °")
         form.addRow("顶推方向方位角", self.sp_dir)
-        tool_layout.insertLayout(tool_layout.indexOf(self.b_grid), form)
+        grid_page.addLayout(form)
 
-        mark_group = QGroupBox("⑤ 禁布 / 可行标记")
-        mark_layout = QHBoxLayout(mark_group)
+        # ⑤ 禁布 / 永久墩标记：两列紧凑排布，卡片内一屏显示
+        mark_page = page_layouts[4]
+        mark_grid = QGridLayout()
+        mark_grid.setSpacing(5)
         self.grp_mode = QButtonGroup(self)
         self.b_mark = QPushButton("标记禁布")
         self.b_erase = QPushButton("恢复可行")
         for index, button in enumerate((self.b_mark, self.b_erase)):
             button.setCheckable(True)
             self.grp_mode.addButton(button, index)
-            mark_layout.addWidget(button)
         self.b_mark.setChecked(True)
         self.grp_mode.buttonClicked.connect(
             lambda: self.set_mode(
                 MODE_MARK if self.b_mark.isChecked() else MODE_ERASE
             )
         )
-        tool_layout.addWidget(mark_group)
+        mark_grid.addWidget(self.b_mark, 0, 0)
+        mark_grid.addWidget(self.b_erase, 0, 1)
 
-        # ---- 永久墩标记（决策 D12：UI 标记，差异化显示，随任务保存）----
-        permanent_group = QGroupBox("⑤ 永久墩标记（既有永久支承）")
-        permanent_layout = QVBoxLayout(permanent_group)
-        permanent_layout.setSpacing(4)
-        self.b_mark_permanent = QPushButton("进入永久墩标记模式")
+        self.b_mark_permanent = QPushButton("永久墩标记模式")
         self.b_mark_permanent.setCheckable(True)
         self.b_mark_permanent.setToolTip(
             "在图上点选永久墩的 X 位置，自动成对生成 ±Y 双排永久墩（自由坐标，不吸附格栅）")
@@ -266,21 +447,65 @@ class GridTab(QWidget):
         self.b_input_permanent.clicked.connect(self.input_permanent_pier)
         self.b_clear_permanent = QPushButton("清除全部永久墩")
         self.b_clear_permanent.clicked.connect(self.clear_permanent_piers)
-        permanent_layout.addWidget(self.b_mark_permanent)
-        permanent_layout.addWidget(self.b_finish_permanent)
-        permanent_layout.addWidget(self.b_input_permanent)
-        permanent_layout.addWidget(self.b_clear_permanent)
-        legend = QLabel(
-            "图例：● 红圆=临时候选点　■ 紫方块=永久墩（双排 ±Y 成对）")
-        legend.setWordWrap(True)
-        permanent_layout.addWidget(legend)
-        tool_layout.addWidget(permanent_group)
+        mark_grid.addWidget(self.b_mark_permanent, 1, 0)
+        mark_grid.addWidget(self.b_finish_permanent, 1, 1)
+        mark_grid.addWidget(self.b_input_permanent, 2, 0)
+        mark_grid.addWidget(self.b_clear_permanent, 2, 1)
+        self.b_clear = QPushButton("清空禁布标记")
+        self.b_clear.clicked.connect(self.clear_marks)
+        mark_grid.addWidget(self.b_clear, 3, 0, 1, 2)
+        mark_page.addLayout(mark_grid)
 
-        self.b_clear = add_button("清空禁布标记", self.clear_marks)
-        self.b_random = add_button("生成候选点位（分段等距×2行）", self.random_points)
-        # 导出栅格约束 JSON / 导出 MIDAS 坐标 JSON 按钮已按需求移除；
-        # 栅格与坐标导出改由「生成初始种群」按钮统一完成。
-        self.b_load_grid = add_button("载入栅格约束 JSON", self.import_grid)
+        candidate_page = page_layouts[5]
+        self.b_random = QPushButton("生成候选点位（分段等距×2行）")
+        self.b_random.setObjectName("btn_card_action")
+        self.b_random.clicked.connect(self.random_points)
+        self.b_load_grid = QPushButton("载入栅格约束 JSON")
+        self.b_load_grid.clicked.connect(self.import_grid)
+        for button in (self.b_random, self.b_load_grid):
+            candidate_page.addWidget(button)
+        add_hint(candidate_page,
+                 "按「临时墩间距差容许值」与列数范围生成候选点位，重复点击可轮换方案。")
+
+        optimize_page = page_layouts[6]
+        add_hint(optimize_page,
+                 "在左栏常驻的「优化约束」中设置列数与间距差容许值，"
+                 "点击右下角「⑦ 开始自动优化」启动；优化进度与三方案推荐"
+                 "在「② 数据交换与计算进度」页查看。")
+
+        for layout in page_layouts:
+            layout.addStretch(1)
+
+        # 主按钮固定在画布右下，与提示条同一行
+        self.b_ga_init = QPushButton("⑦ 开始自动优化")
+        self.b_ga_init.setObjectName("b_ga_init")
+        self.b_ga_init.setMinimumWidth(190)
+        self.b_ga_init.clicked.connect(self.generate_initial_population)
+        self.auto_optimize_enabled = False
+        self.solver = None
+
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
+        self.lbl_info = QLabel("未加载图纸")
+        self.lbl_info.setObjectName("lbl_hint_bar")
+        self.lbl_info.setWordWrap(True)
+        bottom_row.addWidget(self.lbl_info, 1)
+        bottom_row.addWidget(self.b_ga_init)
+        center.addLayout(bottom_row)
+        content.addLayout(center, 1)
+
+        # ---- 高级参数独立窗口（非模态，不占用主界面布局）----
+        dialog = QDialog(self)
+        dialog.setObjectName("advanced_dialog")
+        dialog.setWindowTitle(
+            "高级参数设置 — 遗传算法 · 六项力学限值与权重")
+        dialog.setModal(False)
+        dialog_layout = QVBoxLayout(dialog)
+        dialog_layout.setContentsMargins(14, 12, 14, 12)
+        dialog_layout.setSpacing(10)
+        advanced_layout = QHBoxLayout()
+        advanced_layout.setSpacing(10)
+        dialog_layout.addLayout(advanced_layout, 1)
 
         # ---- 遗传算法参数 ----
         ga_group = QGroupBox("遗传算法参数")
@@ -321,40 +546,6 @@ class GridTab(QWidget):
         self.sp_pm.setToolTip("y 与 x 两类变异各自以此概率触发")
         ga_form.addRow("变异概率", self.sp_pm)
 
-        self.sp_nmin = QSpinBox()
-        self.sp_nmin.setRange(1, 50)
-        self.sp_nmin.setValue(3)
-        ga_form_right.addRow("最少 x 列数", self.sp_nmin)
-
-        self.sp_nmax = QSpinBox()
-        self.sp_nmax.setRange(1, 50)
-        self.sp_nmax.setValue(8)
-        ga_form_right.addRow("最多 x 列数", self.sp_nmax)
-
-        self.sp_spacing_tol = QDoubleSpinBox()
-        self.sp_spacing_tol.setRange(0.0, 50.0)
-        self.sp_spacing_tol.setSingleStep(0.5)
-        self.sp_spacing_tol.setDecimals(2)
-        self.sp_spacing_tol.setValue(2.0)
-        self.sp_spacing_tol.setSuffix(" m")
-        self.sp_spacing_tol.setToolTip(
-            "临时墩间距差容许值：有永久墩时，全线相邻支承间距（临时墩与"
-            "永久墩锚点）的极差上限，默认 2.0 m；「生成候选点位」、初始种群"
-            "与自动优化共用此值筛选间距均匀的方案，无可行方案时自动放宽并提示")
-        ga_form_right.addRow("临时墩间距差容许值", self.sp_spacing_tol)
-
-        self.sp_fitness_tol = QDoubleSpinBox()
-        self.sp_fitness_tol.setRange(0.0, 50.0)
-        self.sp_fitness_tol.setSingleStep(0.5)
-        self.sp_fitness_tol.setDecimals(2)
-        self.sp_fitness_tol.setValue(1.0)
-        self.sp_fitness_tol.setSuffix(" %")
-        self.sp_fitness_tol.setToolTip(
-            "主推荐方案的力学容许偏差：六项指标均不超限且适应度与全局最优"
-            "相对差不超过该百分比时，取其中临时墩数最少的方案；0% 表示"
-            "只在力学得分完全相同的情况下比较墩数")
-        ga_form_right.addRow("力学最优容许偏差", self.sp_fitness_tol)
-
         self.sp_sigma_y = QDoubleSpinBox()
         self.sp_sigma_y.setRange(0.0, 100.0)
         self.sp_sigma_y.setSingleStep(0.5)
@@ -380,7 +571,7 @@ class GridTab(QWidget):
         self.sp_seed.setToolTip("-1 表示不固定随机种子（每次不同）")
         ga_form_right.addRow("随机种子", self.sp_seed)
 
-        params_layout.addWidget(ga_group, 1)
+        advanced_layout.addWidget(ga_group, 1)
 
         # ---- 适应度函数参数（六项力学指标限值/权重 + 超限惩罚系数）----
         fitness_group = QGroupBox("适应度函数参数")
@@ -433,33 +624,30 @@ class GridTab(QWidget):
         self.lbl_weight_sum.setWordWrap(True)
         fitness_layout.addWidget(self.lbl_weight_sum)
         self._update_weight_sum()
-        params_layout.addWidget(fitness_group, 1)
+        advanced_layout.addWidget(fitness_group, 1)
 
-        self.b_ga_init = add_button(
-            "⑧ 开始自动优化", self.generate_initial_population)
-        self.auto_optimize_enabled = False
-        self.solver = None
+        advanced_hint = QLabel("修改即时生效，关闭本窗口即可。")
+        advanced_hint.setObjectName("lbl_step_hint")
+        advanced_hint.setWordWrap(True)
+        dialog_layout.addWidget(advanced_hint)
+        advanced_footer = QHBoxLayout()
+        advanced_footer.addStretch(1)
+        b_close_advanced = QPushButton("关闭")
+        b_close_advanced.setObjectName("btn_card_action")
+        b_close_advanced.setMinimumWidth(88)
+        b_close_advanced.clicked.connect(dialog.close)
+        advanced_footer.addWidget(b_close_advanced)
+        dialog_layout.addLayout(advanced_footer)
+        dialog.setMinimumWidth(860)
+        dialog.adjustSize()
+        self._advanced_dialog = dialog
 
-        self.lbl_info = QLabel("未加载图纸")
-        self.lbl_info.setWordWrap(True)
-        tool_layout.addWidget(self.lbl_info)
-        tool_layout.addStretch(1)
-
-        # 工具面板内容较多，放进滚动区，避免窗口高度不足时按钮被压扁重叠
-        tool_scroll = QScrollArea()
-        tool_scroll.setWidgetResizable(True)
-        tool_scroll.setFrameShape(QScrollArea.NoFrame)
-        tool_scroll.setFixedWidth(296)
-        tool_scroll.setWidget(panel)
-        content.addWidget(tool_scroll)
-
-        self.scene = QGraphicsScene(self)
-        self.view = GridGraphicsView(self)
-        self.view.setScene(self.scene)
-        content.addWidget(self.view, 1)
-
-        # 参数区不拉伸，按自身高度固定在显示区下方；显示区优先获得剩余空间
-        root.addWidget(params_panel, 0)
+        for button, idx in ((self.b_load, 0), (self.b_grid, 3),
+                            (self.b_random, 5), (self.b_load_grid, 5),
+                            (self.b_ga_init, 6)):
+            button.clicked.connect(
+                lambda _checked=False, i=idx: self._update_step_highlight(i))
+        self._update_step_highlight(0)
 
         self.hover_item = QGraphicsRectItem()
         self.hover_item.setPen(QPen(QColor(255, 140, 0), 1.5))
@@ -492,6 +680,99 @@ class GridTab(QWidget):
         self.forbid_path_item = None
 
     # ---------------- 状态 ----------------
+    def eventFilter(self, obj, event):
+        if (obj is getattr(self, "_canvas", None)
+                and event.type() == QEvent.Resize):
+            self._position_step_card()
+        return super().eventFilter(obj, event)
+
+    def _position_step_card(self):
+        """把功能卡贴到画布左缘（紧邻左栏），高度随内容并在画布内收敛。"""
+        card = getattr(self, "_step_card", None)
+        canvas = getattr(self, "_canvas", None)
+        if card is None or canvas is None:
+            return
+        card.setMaximumHeight(max(120, canvas.height() - 20))
+        card.adjustSize()
+        card.move(10, 10)
+        card.raise_()
+
+    def _show_step_card(self):
+        card = getattr(self, "_step_card", None)
+        if card is None:
+            return
+        self._position_step_card()
+        card.show()
+        card.raise_()
+
+    def _hide_step_card(self):
+        card = getattr(self, "_step_card", None)
+        if card is not None:
+            card.hide()
+
+    def _fit_step_card_height(self):
+        """让功能卡高度贴合当前步骤内容，避免短步骤底部出现大片留白。"""
+        stack = getattr(self, "_step_stack", None)
+        card = getattr(self, "_step_card", None)
+        if stack is None or card is None:
+            return
+        page = stack.currentWidget()
+        if page is None:
+            return
+        layout = page.layout()
+        page_width = max(120, card.width() - 20)
+        if layout is not None:
+            layout.activate()
+            if layout.hasHeightForWidth():
+                height = layout.heightForWidth(page_width)
+            else:
+                height = layout.sizeHint().height()
+        else:
+            height = page.sizeHint().height()
+        stack.setFixedHeight(max(40, int(height)))
+        card.adjustSize()
+
+    def _update_step_highlight(self, index):
+        """切换左栏步骤按钮选中态，并在画布左缘弹出对应步骤的功能卡。"""
+        if not (0 <= index < len(getattr(self, "step_labels", ()))):
+            return
+        self._active_step = index
+        for i, button in enumerate(self.step_labels):
+            active = (i == index)
+            button.setChecked(active)
+            button.setObjectName(
+                "btn_step_active" if active else "btn_step")
+            button.style().unpolish(button)
+            button.style().polish(button)
+        stack = getattr(self, "_step_stack", None)
+        if stack is not None and index < stack.count():
+            stack.setCurrentIndex(index)
+        title = getattr(self, "_step_card_title", None)
+        if title is not None:
+            title.setText(self._step_titles[index])
+        self._fit_step_card_height()
+        self._show_step_card()
+
+    def _on_step_clicked(self, index):
+        """点击左栏步骤按钮：仅高亮该步骤并弹出对应功能卡，具体动作在卡内执行。"""
+        self._update_step_highlight(index)
+
+    def open_advanced_params(self):
+        """打开高级参数独立窗口（非模态，始终复用同一实例，不挤动主界面）。"""
+        dialog = getattr(self, "_advanced_dialog", None)
+        if dialog is None:
+            return
+        if not dialog.isVisible():
+            dialog.adjustSize()
+            parent = self.window()
+            if parent is not None and parent.isVisible():
+                center = parent.frameGeometry().center()
+                dialog.move(center.x() - dialog.width() // 2,
+                            center.y() - dialog.height() // 2)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def set_mode(self, mode):
         self.mode = mode
         for button in (self.b_region, self.b_calib, self.b_mark, self.b_erase,
@@ -531,6 +812,12 @@ class GridTab(QWidget):
             if getattr(self, "permanent_cursor_item", None) is not None:
                 self.permanent_cursor_item.hide()
             self.view.setCursor(Qt.ArrowCursor)
+        step_by_mode = {
+            MODE_SELECT: 1, MODE_CALIB: 2, MODE_MARK: 4,
+            MODE_ERASE: 4, MODE_PERMANENT: 4,
+        }
+        if mode in step_by_mode:
+            self._update_step_highlight(step_by_mode[mode])
 
     def _set_grid_visible(self, visible):
         """切换格栅线与禁布阴影的可见性（仅视觉冻结，不影响栅格数据）。"""
@@ -624,6 +911,7 @@ class GridTab(QWidget):
                 os.path.basename(path), pixmap.width(), pixmap.height()
             )
         )
+        self._update_step_highlight(1)
 
     # ---------------- 鼠标交互 ----------------
     def _scene_pos(self, event):
@@ -738,6 +1026,7 @@ class GridTab(QWidget):
                 # 框选是一次性动作：完成后退出 SELECT，避免下一次点击重新框选
                 self.set_mode(MODE_NONE)
                 self.status("已框选区域（绿色边框），请进行控制点标定或直接生成栅格")
+                self._update_step_highlight(2)
             elif self.region_img is not None:
                 self._show_region()
                 self.status("框选区域过小，已保留上一次的框选区域")
@@ -787,6 +1076,7 @@ class GridTab(QWidget):
                 sx * 100, sy * 100
             )
         )
+        self._update_step_highlight(3)
 
     # ---------------- 栅格生成与绘制 ----------------
     def build_grid(self):
