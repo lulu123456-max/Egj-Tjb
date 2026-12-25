@@ -28,10 +28,16 @@ from src.CoordinateGeneration.optimization.orchestrator import (  # noqa: E402
 from src.midas_opt.launch_gui import (  # noqa: E402
     M4AutoRunner, MidasPrepareWorker, resolve_model_path,
 )
+from src.midas_opt.contracts import Pier  # noqa: E402
+from src.midas_opt.launch_geometry import ModelLaunchProfile  # noqa: E402
+from src.midas_opt.launch_stage_plan import (  # noqa: E402
+    permanent_pier_warning as check_permanent_pier_warning,
+)
 from src.midas_opt.midas_desktop import (  # noqa: E402
     find_current_model,
     open_or_focus_midas,
 )
+from src.midas_opt.mct_doc import MctDocument  # noqa: E402
 from src.midas_opt.midas_session import log_event  # noqa: E402
 
 
@@ -85,6 +91,7 @@ class JointWindow(QWidget):
         self._mock_worker = None
         self._model_path: Path | None = None
         self._model_ready = False
+        self._permanent_check_done = False
         self._auto_timeout = QTimer(self)
         self._auto_timeout.setInterval(5000)
         self._auto_timeout.timeout.connect(self._check_auto_timeout)
@@ -325,6 +332,64 @@ class JointWindow(QWidget):
         if self._model_path is None and not self.cb_mock_a.isChecked():
             QTimer.singleShot(1000, self._poll_midas_model)
 
+    def _permanent_pier_warning(self) -> str | None:
+        """一次性检查当前模型几何与 B 永久墩跨距；读取同目录 .mct。"""
+
+        model_path = self._model_path
+        grid = self.grid_tab.grid
+        if model_path is None or grid is None or not grid.permanent_piers:
+            return None
+        mct_path = model_path.with_suffix(".mct")
+        if not mct_path.is_file():
+            log_event(f"永久墩校验跳过：未找到同名 .mct：{mct_path}")
+            return None
+        try:
+            model = MctDocument.read(mct_path)
+            piers = [
+                Pier(x=float(x), y=float(y), pier_type="permanent")
+                for x, y in grid.permanent_piers
+            ]
+            profile = ModelLaunchProfile.load(model_path)
+            warning = check_permanent_pier_warning(
+                model, piers, profile=profile, launch_direction=(1.0, 0.0)
+            )
+        except Exception as exc:  # noqa: BLE001 - 校验失败不能阻断建模页
+            log_event(f"永久墩校验失败：{type(exc).__name__}: {exc}")
+            return None
+        if warning:
+            log_event(f"永久墩参数警告：{warning}")
+        return warning
+
+    def _confirm_permanent_pier_warning(self, warning: str) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("永久墩跨距需核实")
+        box.setText("永久墩参数超过当前主桥实体边界校验。")
+        box.setInformativeText(
+            warning
+            + "\n\n继续计算：A 仍按永久墩纵向中线和主桥实体中线对齐，"
+            "永久墩可能落在主桥外。\n"
+            "更改参数：停止本次 A 侧计算，返回建模页核对永久墩坐标或桥长。\n"
+            "本次运行后续代不再重复提示。"
+        )
+        continue_button = box.addButton("继续计算", QMessageBox.AcceptRole)
+        change_button = box.addButton("更改参数", QMessageBox.RejectRole)
+        box.setDefaultButton(change_button)
+        box.exec_()
+        return box.clickedButton() is continue_button
+
+    def _ensure_permanent_pier_check(self) -> bool:
+        if self._permanent_check_done:
+            return True
+        warning = self._permanent_pier_warning()
+        if warning and not self._confirm_permanent_pier_warning(warning):
+            self._pending_task = None
+            self.tabs.setCurrentWidget(self.grid_tab)
+            log_event("用户选择更改永久墩参数，已停止本次 A 侧计算")
+            return False
+        self._permanent_check_done = True
+        return True
+
     def _start_m4(self, task_id: str, exchange_dir: str) -> bool:
         if not self._model_ready or self._model_path is None:
             QMessageBox.warning(
@@ -338,12 +403,17 @@ class JointWindow(QWidget):
         except Exception as exc:  # noqa: BLE001 - 文件/后缀错误
             QMessageBox.warning(self, "模型无效", str(exc))
             return False
+        if not self._ensure_permanent_pier_check():
+            return False
         started = self._controller.start(task_id, exchange_dir, model)
         if started:
             self._pending_task = None
         return started
 
     def _on_population_exported(self, task_id: str, exchange_dir: str):
+        self._permanent_check_done = False
+        if self._model_path is not None and not self._ensure_permanent_pier_check():
+            return
         # 建模页与监控页共用同一份用户输入的适应度配置，保证 score 口径一致。
         self.monitor_tab.watch(
             task_id, exchange_dir, self.grid_tab._collect_fitness_config()

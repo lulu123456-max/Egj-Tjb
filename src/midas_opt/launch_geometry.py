@@ -63,6 +63,7 @@ class ModelLaunchProfile:
     snap_support_y: bool = True
     station_tolerance_m: float = 0.05
     tail_capture_tolerance_m: float = 0.5
+    permanent_support_edge_margin_m: float = 1.0
 
     @classmethod
     def load(cls, model_path: str | Path,

@@ -16,6 +16,7 @@ No MCT is written and no MIDAS API is called here.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
@@ -46,6 +47,16 @@ class BridgeExtents:
     head: float
     guide_front: float
     head_source: str
+    body_tail: float
+    body_head: float
+
+    @property
+    def body_length(self) -> float:
+        return self.body_head - self.body_tail
+
+    @property
+    def body_center(self) -> float:
+        return (self.body_tail + self.body_head) / 2.0
 
 
 @dataclass(frozen=True)
@@ -148,6 +159,76 @@ def _group_node_stations(model: MctDocument, group_name: str,
     return stations
 
 
+def _main_bridge_body_extents(
+    model: MctDocument, profile: ModelLaunchProfile, frame: LaunchFrame,
+) -> tuple[float, float]:
+    """Return the main-bridge extents excluding the guide beam."""
+
+    stations: list[float] = []
+    for group_name in dict.fromkeys((profile.tie_group, "主拱")):
+        stations.extend(_group_node_stations(model, group_name, frame))
+    if not stations:
+        raise LaunchModelError(
+            "无法从主桥结构组确定主桥实体范围（不含导梁）",
+            code="MODEL_REBUILD_FAILED",
+        )
+    tail = min(stations)
+    head = max(stations)
+    if head - tail <= 0.0:
+        raise LaunchModelError(
+            "主桥实体范围不合法（长度不大于 0）",
+            code="MODEL_REBUILD_FAILED",
+        )
+    return tail, head
+
+
+def _permanent_pier_center(piers: Sequence[Pier]) -> float | None:
+    xs = [float(pier.x) for pier in piers if pier.pier_type == "permanent"]
+    if not xs:
+        return None
+    return (min(xs) + max(xs)) / 2.0
+
+
+def permanent_pier_warning(
+    model: MctDocument,
+    piers: Sequence[Pier],
+    profile: ModelLaunchProfile | None = None,
+    launch_direction: Sequence[float] = (1.0, 0.0),
+) -> str | None:
+    """Return a warning when permanent piers cannot fit inside the main bridge.
+
+    This is a run-level sanity check used by the B-side UI before A starts
+    solving.  It intentionally returns a warning instead of raising: the B
+    operator may choose to continue, in which case A still computes using the
+    permanent-pier centerline as the final launch position.
+    """
+
+    xs = [float(pier.x) for pier in piers if pier.pier_type == "permanent"]
+    if not xs:
+        return None
+    profile = profile or ModelLaunchProfile()
+    _frame, bridge = _resolve_launch_frame(model, profile, launch_direction)
+    edge_margin = float(profile.permanent_support_edge_margin_m)
+    if not math.isfinite(edge_margin) or edge_margin < 0.0:
+        raise LaunchModelError(
+            "永久墩边距参数必须是大于等于 0 的有限数值",
+            code="INVALID_COORDINATE",
+        )
+    permanent_min = min(xs)
+    permanent_max = max(xs)
+    permanent_span = permanent_max - permanent_min
+    allowed_span = bridge.body_length - 2.0 * edge_margin
+    if permanent_span <= allowed_span + 1e-9:
+        return None
+    return (
+        f"永久墩纵向跨度 {permanent_span:.3f}m 超过允许值 "
+        f"{allowed_span:.3f}m（主桥实体长 {bridge.body_length:.3f}m，"
+        f"两侧各留边距 {edge_margin:.3f}m）；请核对永久墩坐标"
+        f"（最左 x={permanent_min:.3f}，最右 x={permanent_max:.3f}）"
+        "和主桥长度参数"
+    )
+
+
 def bridge_extents(model: MctDocument, profile: ModelLaunchProfile,
                    frame: LaunchFrame) -> BridgeExtents:
     """Get the main-bridge tail/head and guide front in the launch frame."""
@@ -175,8 +256,15 @@ def bridge_extents(model: MctDocument, profile: ModelLaunchProfile,
         )
     if guide_front < head:
         guide_front = head
-    return BridgeExtents(tail=0.0, head=head, guide_front=guide_front,
-                         head_source=head_source)
+    body_tail, body_head = _main_bridge_body_extents(model, profile, frame)
+    return BridgeExtents(
+        tail=0.0,
+        head=head,
+        guide_front=guide_front,
+        head_source=head_source,
+        body_tail=body_tail,
+        body_head=body_head,
+    )
 
 
 def _resolve_launch_frame(model: MctDocument, profile: ModelLaunchProfile,
@@ -366,6 +454,8 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
         )
     normalized_last = raw_last
 
+    permanent_center = _permanent_pier_center(raw_piers)
+
     normalized_piers = tuple(
         Pier(
             x=float(pier.x),
@@ -383,8 +473,18 @@ def plan_launch_stages(model: MctDocument, piers: Sequence[Pier],
     support_front = support_index.s_max
     support_rear = support_index.s_min
 
-    launch_end = normalized_last - bridge.head
+    if permanent_center is not None:
+        launch_end = permanent_center - bridge.body_center
+    else:
+        launch_end = normalized_last - bridge.head
     if launch_end <= 0.0:
+        if permanent_center is not None:
+            raise LaunchModelError(
+                f"永久墩纵向中线（x={permanent_center:.3f}）与主桥实体中线"
+                f"（x={bridge.body_center:.3f}）的顶推距离为 "
+                f"{launch_end:.3f}m，无法形成有效顶推过程",
+                code="INVALID_COORDINATE",
+            )
         raise LaunchModelError(
             f"最后一组支墩（x={normalized_last:.3f}）未超过主桥头部"
             f"（x={bridge.head:.3f}），无法形成有效顶推过程",
