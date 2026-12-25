@@ -82,6 +82,7 @@ class MonitorTab(QWidget):
     """监控页：显示一个任务的数据交换链路与 MIDAS 计算进度。"""
 
     snapshot_ready = pyqtSignal(object)  # TaskSnapshot，供自动优化编排器接管
+    enter_midas_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -110,6 +111,13 @@ class MonitorTab(QWidget):
         self.b_open_dir = QPushButton("打开交换目录")
         self.b_open_dir.clicked.connect(self.open_exchange_dir)
         header.addWidget(self.b_open_dir)
+        self.b_enter_midas = QPushButton("进入Midas")
+        self.b_enter_midas.setToolTip(
+            "打开 MIDAS；已打开时切换到前台。随后请在 MIDAS 中打开模型。"
+        )
+        self.b_enter_midas.clicked.connect(
+            lambda: self.enter_midas_requested.emit())
+        header.addWidget(self.b_enter_midas)
         root.addLayout(header)
 
         status_row = QHBoxLayout()

@@ -29,13 +29,14 @@
 | `src/midas_opt/stress_metrics.py` | BeamStress 表格解析、六项应力聚合和 MPa 换算（纯计算） |
 | `src/midas_opt/launch_eval.py` | M4 批量评价：逐案重建、求解、取数、进度边车和最终响应 |
 | `src/midas_opt/launch_gui.py` | 联调界面后台：`.mcb` 校验、M4 后台执行器和自动启动控制 |
+| `src/midas_opt/midas_desktop.py` | 从 MIDAS 主窗口标题识别当前 `.mcb`，并打开/前置 MIDAS；不读取最近项目 |
 | `src/midas_opt/fea.py` | 旧通用评价编排；复用六项应力纯计算，M4 主流程不经过它 |
 | `src/midas_opt/exchange.py` | JSON 收发层：`AnalysisRequest` / `AnalysisResponse` 的构造、校验与文件读写 |
 | `src/CoordinateGeneration/` | 坐标生成子系统（合作开发版），包含以下模块 |
 | `src/CoordinateGeneration/grid_modeling/` | 场地栅格建模：图纸导入、框选、2 控制点仿射标定、禁区标记、坐标导出（PyQt5） |
 | `src/CoordinateGeneration/contracts/` | A/B 双方 JSON 数据契约：AnalysisRequest 构造与 AnalysisResponse 解析 |
 | `src/CoordinateGeneration/optimization/` | 适应度函数（六个力学指标）与限值/权重配置 |
-| `src/CoordinateGeneration/main.py` | 联合界面入口：上传 `.mcb` 后，B 生成初始种群会自动触发 A 的 M4 |
+| `src/CoordinateGeneration/main.py` | 联合界面入口：读取 MIDAS 当前打开的 `.mcb`，B 生成初始种群后自动触发 A 的 M4 |
 | `scripts/probe_mapi.py` | MAPI 能力探针（连不上时先跑它） |
 | `scripts/exchange_demo.py` | JSON 联调演示（B 提交 → A 回填 → B 按 case_id 取回） |
 | `scripts/mct_outline.py` | 打印 `.mct` 骨架与基线指纹（纯文本解析，不需要 MIDAS） |
@@ -49,6 +50,7 @@
 | `scripts/check_launch_mapi_rebuild.py` | M3 自检/执行：通过 MIDAS API 重建模型（默认只读预检） |
 | `scripts/run_launch_request.py` | M4 批处理：读 B 的请求，逐案求解并写出最终响应和进度边车 |
 | `scripts/check_launch_eval.py` | M4 离线自检：应力口径与 B 侧最终响应/进度格式 |
+| `scripts/check_auto_open_model.py` | A 侧模型来源自检：当前 MIDAS 窗口识别、未运行/无模型提示、排除程序临时副本 |
 | `docs/MIDAS_JSON_API_Spec_v1.1.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
 | `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md` | B 侧规定的 A 侧回填格式、文件名、进度边车和错误码要求 |
 | `docs/拱桥顶推模型规范_v1.0.md` | 自动重构引擎所需模型组名、坐标、事件和固定支座规则 |
@@ -145,9 +147,11 @@ python scripts/probe_mapi.py --model models/tjb/TJB.mcb
 python scripts/run_grid_tool.py
 ```
 
-界面顶部只有「上传模型 (.mcb)」一个 A 侧输入：上传任意 `.mcb` 基础模型后，按 B 原来的方式在「建模与坐标生成」页生成并导出初始种群；导出完成后 A 会自动用该模型开始 M4 计算，无需再点运行按钮，进度和六项应力在「数据交换与计算进度」页显示。
+界面顶部不再提供“上传模型”按钮、模型路径输入框或文件选择对话框。A 侧唯一的基础模型来源是 **MIDAS 当前活动窗口已经打开的 `.mcb`**：用户打开 MIDAS 和模型后，程序会自动识别并准备；识别不到、MIDAS 未运行、MIDAS 没打开模型，或同时有多个 MIDAS 窗口且无法区分当前活动模型时，只给出明确提示，不读取最近项目或历史路径、不猜模型。程序自己生成的准备/M4 临时模型副本（`midas_prepare_*`、`runs/launch_eval` 下）不会被当成用户模型。
 
-A 会在模型上传后后台准备 MIDAS：已有 API 连接时复用；没有连接时自动生成临时 MAPI Key、启动一个独立的专用 MIDAS 实例并打开上传的模型，原 MIDAS 窗口不关闭，因此可能多出一个 MIDAS 窗口。专用实例不依赖你当前窗口停在哪个显示阶段，不需要手工点 Connect 或切 Base Stage。准备或计算失败时会显示实际原因，并把启动/连接过程写到 `runs/logs/midas_session.log`；A 预检失败不会写出最终失败响应，已有最终响应仍按约定拒绝覆盖。
+「数据交换与计算进度」页的“进入Midas”按钮只负责打开 MIDAS 或将已打开的 MIDAS 切到前台，不代用户选择或打开模型。用户在 MIDAS 中自行打开模型后，程序会自动检测并进入现有准备流程；B 生成初始种群后自动开始 A 侧 M4，无需再点运行按钮，进度和六项应力在监控页显示。
+
+检测到模型后程序后台准备 MIDAS：已有 API 连接时复用；没有连接时按现有流程申请临时 MAPI Key、启动一个独立的专用 MIDAS 实例并打开该模型的干净副本，原 MIDAS 窗口不关闭，因此可能多出一个 MIDAS 窗口。专用实例不依赖当前窗口停在哪个显示阶段，不需要手工点 Connect 或切 Base Stage。准备或计算失败时会显示实际原因，并把启动/连接过程写到 `runs/logs/midas_session.log`；A 预检失败不会写出最终失败响应，已有最终响应仍按约定拒绝覆盖。
 
 原型算法仍是交互式输入：`python src/midas_opt/optimizer.py`。
 

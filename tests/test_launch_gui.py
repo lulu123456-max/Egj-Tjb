@@ -40,6 +40,7 @@ from src.midas_opt.launch_gui import (  # noqa: E402
 )
 from src.midas_opt.mapi_client import ClientAbsent  # noqa: E402
 from src.midas_opt.midas_session import MidasSession  # noqa: E402
+from src.midas_opt.midas_desktop import MidasModelStatus  # noqa: E402
 
 SAMPLE_REQUEST = ROOT / "examples" / "analysis_request_sample.json"
 
@@ -360,7 +361,7 @@ class TestMidasSession(unittest.TestCase):
 
 
 class TestMidasPrepareWorker(unittest.TestCase):
-    def test_worker_prepares_uploaded_model(self):
+    def test_worker_prepares_detected_model(self):
         fake_session = Mock()
         logs: list[str] = []
         completed: list[str] = []
@@ -386,18 +387,21 @@ class TestJointWindowAutoRun(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_exported_population_starts_m4_with_uploaded_model(self):
+    def test_exported_population_starts_m4_with_detected_model(self):
         from src.CoordinateGeneration.main import JointWindow
 
         window = JointWindow()
         self.addCleanup(window.monitor_tab._poller.shutdown)
-        self.assertEqual(window.b_upload_model.text(), "上传模型 (.mcb)")
-        self.assertTrue(window.ed_model.isReadOnly())
+        self.addCleanup(lambda: window._model_poll_timer.stop())
+        self.assertFalse(hasattr(window, "b_upload_model"))
+        self.assertFalse(hasattr(window, "ed_model"))
+        self.assertEqual(window.b_detect_model.text(), "重新检测 MIDAS 模型")
 
         with tempfile.TemporaryDirectory() as directory:
             model = Path(directory) / "bridge.mcb"
             model.write_bytes(b"not-a-real-model")
-            window.ed_model.setText(str(model))
+            window._model_path = model.resolve()
+            window._model_ready = True
             calls = []
 
             def fake_start(task_id, exchange_dir, model_path):
@@ -412,34 +416,109 @@ class TestJointWindowAutoRun(unittest.TestCase):
             )
             self.assertIsNone(window._pending_task)
 
-    def test_busy_state_disables_upload_and_population_export(self):
+    def test_busy_state_disables_detect_and_population_export(self):
         from src.CoordinateGeneration.main import JointWindow
 
         window = JointWindow()
         self.addCleanup(window.monitor_tab._poller.shutdown)
+        self.addCleanup(lambda: window._model_poll_timer.stop())
         window._on_busy_changed(True)
-        self.assertFalse(window.b_upload_model.isEnabled())
+        self.assertFalse(window.b_detect_model.isEnabled())
         self.assertFalse(window.grid_tab.b_ga_init.isEnabled())
         window._on_busy_changed(False)
-        self.assertTrue(window.b_upload_model.isEnabled())
+        self.assertTrue(window.b_detect_model.isEnabled())
         self.assertTrue(window.grid_tab.b_ga_init.isEnabled())
 
-    def test_choosing_model_starts_background_preparation(self):
+    def test_detected_midas_model_starts_background_preparation(self):
         from src.CoordinateGeneration.main import JointWindow
 
         window = JointWindow()
         self.addCleanup(window.monitor_tab._poller.shutdown)
+        self.addCleanup(lambda: window._model_poll_timer.stop())
         with tempfile.TemporaryDirectory() as directory:
             model = Path(directory) / "bridge.mcb"
             model.write_bytes(b"not-a-real-model")
+            status = MidasModelStatus(
+                model.resolve(), True, f"已识别 MIDAS 当前模型：{model.resolve()}")
             with patch(
-                "src.CoordinateGeneration.main.QFileDialog.getOpenFileName",
-                return_value=(str(model), ""),
+                "src.CoordinateGeneration.main.find_current_model",
+                return_value=status,
             ), patch.object(window, "_start_midas_preparation") as prepare:
-                self.assertTrue(window._choose_model())
+                self.assertTrue(window._poll_midas_model(show_prompt=True))
 
-            self.assertEqual(window.ed_model.text(), str(model.resolve()))
+            self.assertEqual(window.lbl_model.text(), str(model.resolve()))
             prepare.assert_called_once_with(model.resolve())
+
+    def test_no_midas_model_prompts_without_file_dialog(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        self.addCleanup(lambda: window._model_poll_timer.stop())
+        status = MidasModelStatus(
+            None, False, "未检测到运行中的 MIDAS。请先打开 MIDAS 并打开模型。")
+        prompts = []
+        with patch(
+            "src.CoordinateGeneration.main.find_current_model",
+            return_value=status,
+        ), patch(
+            "src.CoordinateGeneration.main.QMessageBox.information",
+            side_effect=lambda _parent, title, text: prompts.append((title, text)),
+        ), patch(
+            "src.CoordinateGeneration.main.resolve_model_path",
+            side_effect=AssertionError("不应选择或校验文件"),
+        ), patch(
+            "src.CoordinateGeneration.main.open_or_focus_midas",
+        ) as opener:
+            self.assertFalse(window._poll_midas_model(show_prompt=True))
+            window._on_population_exported("T-WAIT", "unused")
+
+        opener.assert_not_called()
+        self.assertFalse(hasattr(window, "_choose_model"))
+        self.assertFalse(hasattr(window, "_on_upload_clicked"))
+        self.assertEqual(window._pending_task, ("T-WAIT", "unused"))
+        self.assertTrue(
+            any(title == "等待 MIDAS 模型" for title, _text in prompts))
+
+    def test_preparation_completion_submits_pending_task(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        self.addCleanup(lambda: window._model_poll_timer.stop())
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "bridge.mcb"
+            model.write_bytes(b"model")
+            window._model_path = model.resolve()
+            window._model_ready = False
+            window._pending_task = ("T-PENDING", directory)
+            calls = []
+            window._start_m4 = lambda *args: (
+                calls.append(args), True)[1]
+
+            window._on_prepare_completed(str(model.resolve()))
+
+            self.assertEqual(calls, [("T-PENDING", directory)])
+            self.assertIsNone(window._pending_task)
+            self.assertTrue(window._model_ready)
+
+    def test_monitor_enter_midas_opens_or_focuses_midas(self):
+        from src.CoordinateGeneration.main import JointWindow
+        from src.midas_opt.midas_desktop import MidasOpenResult
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        self.addCleanup(lambda: window._model_poll_timer.stop())
+        result = MidasOpenResult(
+            True, False, "已打开 MIDAS；请在 MIDAS 中打开模型。")
+        with patch(
+            "src.CoordinateGeneration.main.open_or_focus_midas",
+            return_value=result,
+        ) as opener:
+            window.monitor_tab.b_enter_midas.click()
+
+        opener.assert_called_once_with()
+        self.assertIn("MIDAS", window.lbl_model.text())
 
 
 if __name__ == "__main__":

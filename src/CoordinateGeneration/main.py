@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""合作开发版主程序入口：B 侧生成坐标，A 侧按上传的 .mcb 自动执行 M4。"""
+"""合作开发版主程序入口：B 侧生成坐标，A 侧按 MIDAS 当前模型自动执行 M4。"""
 
 import os
 import sys
@@ -16,7 +16,7 @@ configure_qt_environment()
 from PyQt5.QtCore import QThread, QTimer, pyqtSignal  # noqa: E402
 from PyQt5.QtGui import QFont  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
-    QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QCheckBox, QHBoxLayout, QLabel,
     QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -26,7 +26,11 @@ from src.CoordinateGeneration.optimization.orchestrator import (  # noqa: E402
     OptimizationController, STATE_FINISHED, STATE_FAILED, STATE_PAUSED,
 )
 from src.midas_opt.launch_gui import (  # noqa: E402
-    M4AutoRunner, MidasPrepareWorker, PROJECT_ROOT, resolve_model_path,
+    M4AutoRunner, MidasPrepareWorker, resolve_model_path,
+)
+from src.midas_opt.midas_desktop import (  # noqa: E402
+    find_current_model,
+    open_or_focus_midas,
 )
 from src.midas_opt.midas_session import log_event  # noqa: E402
 
@@ -66,7 +70,7 @@ class _MockSideWorker(QThread):
 
 
 class JointWindow(QWidget):
-    """B 的初始种群导出后，自动用上传的 .mcb 模型启动 A 侧 M4。"""
+    """B 的初始种群导出后，自动用 MIDAS 当前模型启动 A 侧 M4。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -79,28 +83,36 @@ class JointWindow(QWidget):
         self._auto = None
         self._auto_pending_start = None
         self._mock_worker = None
+        self._model_path: Path | None = None
+        self._model_ready = False
         self._auto_timeout = QTimer(self)
         self._auto_timeout.setInterval(5000)
         self._auto_timeout.timeout.connect(self._check_auto_timeout)
         self._pending_retry = QTimer(self)
         self._pending_retry.setInterval(1000)
         self._pending_retry.timeout.connect(self._flush_pending_task)
+        self._model_poll_timer = QTimer(self)
+        self._model_poll_timer.setInterval(2000)
+        self._model_poll_timer.timeout.connect(self._poll_midas_model)
         self._setup_ui()
+        QTimer.singleShot(0, self._poll_midas_model)
 
     def _setup_ui(self):
         root = QVBoxLayout(self)
 
         model_row = QHBoxLayout()
         model_row.addWidget(QLabel("A 侧 M4 基础模型"))
-        self.ed_model = QLineEdit()
-        self.ed_model.setReadOnly(True)
-        self.ed_model.setPlaceholderText(
-            "上传 .mcb 模型；B 生成初始种群后会自动开始 M4 计算"
+        self.lbl_model = QLabel("正在检测 MIDAS 当前模型…")
+        self.lbl_model.setToolTip(
+            "显示 MIDAS 当前打开的基础 .mcb 路径，不支持手工输入或选择文件。"
         )
-        model_row.addWidget(self.ed_model, 1)
-        self.b_upload_model = QPushButton("上传模型 (.mcb)")
-        self.b_upload_model.clicked.connect(self._on_upload_clicked)
-        model_row.addWidget(self.b_upload_model)
+        model_row.addWidget(self.lbl_model, 1)
+        self.b_detect_model = QPushButton("重新检测 MIDAS 模型")
+        self.b_detect_model.setToolTip(
+            "读取 MIDAS 当前打开的模型；未打开时请先在 MIDAS 中打开模型。"
+        )
+        self.b_detect_model.clicked.connect(self._on_detect_model_clicked)
+        model_row.addWidget(self.b_detect_model)
         self.cb_mock_a = QCheckBox("模拟 A 侧（mock，无需 MIDAS）")
         self.cb_mock_a.setToolTip(
             "勾选后由 scripts/mock_a_side.py 在后台逐代模拟 A 侧响应，"
@@ -136,32 +148,38 @@ class JointWindow(QWidget):
 
         self.grid_tab.population_exported.connect(self._on_population_exported)
         self.monitor_tab.snapshot_ready.connect(self._on_auto_snapshot)
+        self.monitor_tab.enter_midas_requested.connect(
+            self._on_enter_midas_requested)
         self.setWindowTitle("场地栅格建模、M4 自动计算与进度监控")
         self.resize(1280, 840)
 
-    def _choose_model(self) -> bool:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "上传 A 侧 M4 基础模型",
-            str(PROJECT_ROOT / "models"),
-            "MIDAS 模型 (*.mcb *.MCB);;所有文件 (*)",
+    def _set_model_message(self, message: str, tooltip: str | None = None):
+        self.lbl_model.setText(message)
+        self.lbl_model.setToolTip(tooltip or message)
+
+    def _preparing_model(self) -> bool:
+        return (
+            self._prepare_worker is not None
+            and self._prepare_worker.isRunning()
         )
-        if not path:
-            return False
-        try:
-            model = resolve_model_path(path)
-        except Exception as exc:  # noqa: BLE001 - 文件/后缀错误
-            QMessageBox.warning(self, "模型无效", str(exc))
-            return False
-        self.ed_model.setText(str(model))
-        self._start_midas_preparation(model)
-        return True
 
     def _start_midas_preparation(self, model_path):
-        if self._prepare_worker is not None and self._prepare_worker.isRunning():
+        if self._preparing_model():
             return
+        try:
+            model = resolve_model_path(model_path)
+        except Exception as exc:  # noqa: BLE001 - 路径/后缀错误
+            self._set_model_message(str(exc))
+            QMessageBox.warning(self, "模型无效", str(exc))
+            return
+        self._model_path = model
+        self._model_ready = False
+        self._model_poll_timer.stop()
+        self._set_model_message(str(model), str(model))
         self.lbl_midas.setText("MIDAS：正在启动/打开模型…")
-        self._refresh_upload_enabled()
-        worker = MidasPrepareWorker(model_path, parent=self)
+        log_event("MIDAS 当前模型：{}，开始准备".format(model))
+        self._refresh_model_controls()
+        worker = MidasPrepareWorker(model, parent=self)
         self._prepare_worker = worker
         worker.log.connect(self._on_prepare_log)
         worker.completed.connect(self._on_prepare_completed)
@@ -169,15 +187,19 @@ class JointWindow(QWidget):
         worker.finished.connect(self._on_prepare_finished)
         worker.finished.connect(worker.deleteLater)
         worker.start()
-        self._refresh_upload_enabled()
+        self._refresh_model_controls()
 
     def _on_prepare_log(self, message: str):
         log_event(message)
 
     def _on_prepare_completed(self, _model_path: str):
+        self._model_ready = True
         self.lbl_midas.setText("MIDAS：模型已打开")
+        self._refresh_model_controls()
+        self._start_pending_task()
 
     def _on_prepare_failed(self, message: str):
+        self._model_ready = False
         self.lbl_midas.setText("MIDAS：准备失败")
         QMessageBox.warning(self, "MIDAS 自动准备失败", message)
 
@@ -185,25 +207,30 @@ class JointWindow(QWidget):
         worker = self.sender()
         if worker is self._prepare_worker:
             self._prepare_worker = None
-        self._refresh_upload_enabled()
+        self._refresh_model_controls()
 
-    def _refresh_upload_enabled(self):
-        preparing = (
-            self._prepare_worker is not None and self._prepare_worker.isRunning()
-        )
+    def _refresh_model_controls(self):
+        preparing = self._preparing_model()
         mock_mode = self.cb_mock_a.isChecked()
-        self.b_upload_model.setEnabled(
+        self.b_detect_model.setEnabled(
             not (mock_mode or self._m4_busy or preparing))
-        self.ed_model.setEnabled(not mock_mode)
         if mock_mode:
             self.lbl_midas.setText("MIDAS：模拟模式（mock_a_side）")
 
     def _on_mock_toggled(self, checked: bool):
         if checked:
+            self._model_poll_timer.stop()
+            self._set_model_message("模拟模式：不读取 MIDAS 模型")
             self.lbl_midas.setText("MIDAS：模拟模式（mock_a_side）")
+        elif self._model_ready and self._model_path is not None:
+            self._set_model_message(str(self._model_path))
+            self.lbl_midas.setText("MIDAS：模型已打开")
         else:
+            self._set_model_message("正在检测 MIDAS 当前模型…")
             self.lbl_midas.setText("MIDAS：未准备")
-        self._refresh_upload_enabled()
+            if self._model_path is None:
+                QTimer.singleShot(0, self._poll_midas_model)
+        self._refresh_model_controls()
 
     def _on_mock_failed(self, message: str):
         log_event("模拟 A 侧失败：{}".format(message))
@@ -226,17 +253,88 @@ class JointWindow(QWidget):
             return True
         return self._start_m4(task_id, exchange_dir)
 
-    def _on_upload_clicked(self):
-        if not self._choose_model():
+    def _on_detect_model_clicked(self):
+        if self.cb_mock_a.isChecked():
             return
-        pending = self._pending_task
-        if pending and not self._controller.busy:
-            self._start_m4(*pending)
-            self._try_start_auto(*pending)
+        if self._m4_busy or self._preparing_model():
+            QMessageBox.information(
+                self, "MIDAS 模型检测",
+                "当前正在准备 MIDAS 或执行 M4 计算，请稍后再重新检测。",
+            )
+            return
+        found = self._poll_midas_model(show_prompt=True)
+        if not found and self._model_path is None:
+            self._model_poll_timer.start()
+
+    def _poll_midas_model(self, show_prompt: bool = False) -> bool:
+        if self.cb_mock_a.isChecked():
+            self._model_poll_timer.stop()
+            return False
+        if self._m4_busy or self._preparing_model():
+            return False
+        if self._model_path is not None and not show_prompt:
+            self._model_poll_timer.stop()
+            return self._model_ready
+
+        status = find_current_model()
+        if status.path is None:
+            if self._model_ready and self._model_path is not None:
+                if show_prompt:
+                    QMessageBox.information(
+                        self, "MIDAS 当前模型",
+                        "{}\n继续使用已准备模型：{}".format(
+                            status.message, self._model_path),
+                    )
+                return False
+            self._set_model_message(status.message)
+            self.lbl_midas.setText("MIDAS：未准备")
+            if show_prompt:
+                QMessageBox.information(
+                    self, "等待 MIDAS 模型",
+                    "{}\n\n可在“② 数据交换与计算进度”点击“进入Midas”，"
+                    "在 MIDAS 中打开模型后会自动检测。".format(status.message),
+                )
+            return False
+
+        path = status.path
+        if self._model_ready and self._model_path == path:
+            self._set_model_message(str(path), str(path))
+            self.lbl_midas.setText("MIDAS：模型已打开")
+            self._model_poll_timer.stop()
+            return True
+        if not self._preparing_model():
+            log_event(status.message)
+            self._set_model_message(str(path), str(path))
+            self._start_midas_preparation(path)
+        return True
+
+    def _on_enter_midas_requested(self):
+        if self._model_path is None and not self.cb_mock_a.isChecked():
+            self._model_poll_timer.start()
+        try:
+            action = open_or_focus_midas()
+        except Exception as exc:  # noqa: BLE001 - 启动失败交给界面
+            log_event("进入 MIDAS 失败：{}".format(exc))
+            QMessageBox.warning(self, "打开 MIDAS 失败", str(exc))
+            return
+        log_event(action.message)
+        if not self._model_ready:
+            self.lbl_midas.setText("MIDAS：{}".format(action.message))
+            if self._model_path is None:
+                self._set_model_message(action.message)
+        if self._model_path is None and not self.cb_mock_a.isChecked():
+            QTimer.singleShot(1000, self._poll_midas_model)
 
     def _start_m4(self, task_id: str, exchange_dir: str) -> bool:
+        if not self._model_ready or self._model_path is None:
+            QMessageBox.warning(
+                self, "MIDAS 模型未就绪",
+                "未检测到 MIDAS 当前打开的模型。请先打开 MIDAS 并打开模型，"
+                "然后点击“重新检测 MIDAS 模型”。",
+            )
+            return False
         try:
-            model = resolve_model_path(self.ed_model.text())
+            model = resolve_model_path(self._model_path)
         except Exception as exc:  # noqa: BLE001 - 文件/后缀错误
             QMessageBox.warning(self, "模型无效", str(exc))
             return False
@@ -264,19 +362,47 @@ class JointWindow(QWidget):
             return
 
         self._pending_task = (task_id, exchange_dir)
-        try:
-            resolve_model_path(self.ed_model.text())
-        except Exception:  # noqa: BLE001 - 还没有上传可用模型
-            if not self._choose_model():
-                QMessageBox.information(
-                    self, "等待上传模型",
-                    "B 请求已生成并进入监控页。上传 .mcb 模型后，"
-                    "会自动开始 A 侧 M4 计算。",
-                )
-                return
+        if self._model_ready and self._model_path is not None:
+            self._start_pending_task()
+            return
+        if self._preparing_model():
+            return
+        if self._model_path is None:
+            self._poll_midas_model()
+        if self._model_path is None:
+            self._model_poll_timer.start()
+            QMessageBox.information(
+                self, "等待 MIDAS 模型",
+                "B 请求已生成并进入监控页。未检测到 MIDAS 当前打开的模型；"
+                "请先打开 MIDAS 并打开模型，可在监控页点击“进入Midas”。"
+                "检测到模型后会自动准备并开始 A 侧 M4 计算。",
+            )
+        elif not self._preparing_model() and not self._model_ready:
+            QMessageBox.information(
+                self, "等待 MIDAS 模型",
+                "当前 MIDAS 模型尚未准备成功：{}。"
+                "请查看 MIDAS 状态，修正后点击“重新检测 MIDAS 模型”。".format(
+                    self._model_path),
+            )
+
+    def _start_pending_task(self) -> bool:
+        if (
+            not self._pending_task
+            or self.cb_mock_a.isChecked()
+            or self._controller.busy
+            or not self._model_ready
+            or self._model_path is None
+        ):
+            return False
+        task_id, exchange_dir = self._pending_task
+        self._pending_retry.stop()
+        self.monitor_tab.watch(
+            task_id, exchange_dir, self.grid_tab._collect_fitness_config())
         started = self._start_m4(task_id, exchange_dir)
         if started:
+            self._pending_task = None
             self._try_start_auto(task_id, exchange_dir)
+        return started
 
     # ---------------- 一键自动优化 ----------------
     def _try_start_auto(self, task_id: str, exchange_dir: str):
@@ -324,15 +450,15 @@ class JointWindow(QWidget):
         return self._start_m4(task_id, exchange_dir)
 
     def _flush_pending_task(self):
-        if self._pending_task and not self._controller.busy:
-            task_id, exchange_dir = self._pending_task
-            self._pending_task = None
+        if not self._pending_task:
             self._pending_retry.stop()
-            self.monitor_tab.watch(
-                task_id, exchange_dir, self.grid_tab._collect_fitness_config())
-            self._start_m4(task_id, exchange_dir)
-        elif not self._pending_task:
-            self._pending_retry.stop()
+            return
+        if self._controller.busy:
+            return
+        self._pending_retry.stop()
+        if not self._start_pending_task():
+            if self._model_path is None:
+                self._model_poll_timer.start()
 
     def _on_auto_snapshot(self, snapshot):
         if self._auto is not None:
@@ -400,7 +526,7 @@ class JointWindow(QWidget):
 
     def _on_busy_changed(self, busy: bool):
         self._m4_busy = bool(busy)
-        self._refresh_upload_enabled()
+        self._refresh_model_controls()
         auto_running = self._auto is not None and self._auto.is_running()
         self.grid_tab.b_ga_init.setEnabled(not (busy or auto_running))
         if not busy:
@@ -429,6 +555,7 @@ class JointWindow(QWidget):
             )
             event.ignore()
             return
+        self._model_poll_timer.stop()
         self.monitor_tab._poller.shutdown()
         super().closeEvent(event)
 

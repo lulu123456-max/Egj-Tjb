@@ -1421,7 +1421,7 @@ class GridTab(QWidget):
                 len(self.grid.permanent_piers),
                 os.path.basename(path),
                 "将自动迭代至收敛并给出推荐方案" if self.auto_optimize_enabled
-                else "A 侧 M4 将使用上传的 .mcb 模型自动开始计算，结果回填后按六指标计算适应度",
+                else "A 侧 M4 将使用 MIDAS 当前打开的 .mcb 模型自动开始计算，结果回填后按六指标计算适应度",
                 (" " + hint_text) if hint_text else "",
             )
         )
@@ -1432,7 +1432,7 @@ class GridTab(QWidget):
                 "已生成 {} 个方案，仅含坐标（无钢筋用料编码）：\n{}\n\n"
                 "文件为 B → A 的 AnalysisRequest；\n"
                 "已切换到「进度监控」页，A 侧将自动开始 M4 计算；"
-                "若尚未上传 .mcb 模型，会提示选择模型。{}{}".format(
+                "若 MIDAS 尚未打开模型，会提示先打开 MIDAS 并打开模型。{}{}".format(
                     len(request["cases"]), path,
                     ("\n\n提示：" + hint_text) if hint_text else "",
                     ("\n注意：" + solver.column_hint)

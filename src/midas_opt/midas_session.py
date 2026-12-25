@@ -3,7 +3,8 @@
 
 优先复用已经连接 API 的 MIDAS。若当前 MIDAS 没连接，则生成一个临时
 MAPI Key，启动一个新的 MIDAS API 实例并把 Key 交给本次会话使用；原来
-打开着的 MIDAS 窗口不会被关闭或覆盖。这样用户只需要上传基础 .mcb。
+打开着的 MIDAS 窗口不会被关闭或覆盖。基础 .mcb 由联调界面从 MIDAS
+当前活动窗口读取。
 
 由本程序启动的准备实例会记录归属；旧进程异常退出后，下一次准备模型时
 只清理已完成归属校验的孤儿实例，不会关闭用户手动打开的 MIDAS。
@@ -280,7 +281,7 @@ def _write_connection(
         raise MidasStartupError(f"修改 MIDAS MAPI 注册表失败：{exc}") from exc
 
 
-def _find_midas_exe() -> Path:
+def find_midas_exe() -> Path:
     configured = os.environ.get("MIDAS_EXE", "").strip()
     if configured:
         path = Path(configured)
@@ -310,6 +311,10 @@ def _find_midas_exe() -> Path:
     raise MidasStartupError(
         "找不到 MIDAS Civil NX 可执行文件；请确认已安装，或设置 MIDAS_EXE。"
     )
+
+
+# 兼容原有内部调用名。
+_find_midas_exe = find_midas_exe
 
 
 def _create_new_key(current_key: str, *, timeout_s: float = 30.0) -> str:
@@ -564,7 +569,7 @@ class MidasSession:
             if path == connection_path:
                 old_key = key
                 break
-        executable = _find_midas_exe()
+        executable = find_midas_exe()
         process: subprocess.Popen | None = None
         attempted_write = False
         try:
@@ -643,6 +648,7 @@ __all__ = [
     "OWNED_INSTANCES_PATH",
     "MidasSession",
     "MidasStartupError",
+    "find_midas_exe",
     "get_midas_session",
     "log_event",
 ]
