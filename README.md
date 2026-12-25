@@ -103,7 +103,7 @@ M4 批量求解并回填（同样要求 MIDAS 打开基础模型、停在 Base S
 python scripts/run_launch_request.py --model models/tjb_simplify/TJB_S35_beams.mcb --request runs/exchange/AnalysisRequest_xxx.json
 ```
 
-默认在 `runs/exchange/` 写出 `AnalysisResponse_<task_id>.json` 和 `AnalysisResponse_<task_id>.progress.json`，并在 `runs/launch_eval/<task_id>/<case_id>/` 保存逐案 `.mcb`（`--no-save-models` 可关闭）。最终响应遵循 B 侧的 `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md`：逐 case 六项应力、失败错误码、进度边车，全部使用原子写；已有最终响应时拒绝覆盖，重算需新的 `task_id`。A 侧如实返回 MIDAS 算出的应力，不做参考限值筛选；超限或数值极大的方案由 B 侧 fitness 判为不可行并淘汰。离线自检（不需要 MIDAS）：
+默认在 `runs/exchange/` 写出 `AnalysisResponse_<task_id>.json` 和 `AnalysisResponse_<task_id>.progress.json`，并在 `runs/launch_eval/m4_state/cases/<task_id>/<case_id>/` 保存逐案 `.mcb` 和分析完成标记（`--no-save-models` 可关闭）。M4 还会把每个 case 的结果原子写入 `runs/launch_eval/m4_state/tasks/<task_id>.json`；同一 task 在最终响应尚未写出时重跑会跳过成功 case，并优先对已有分析结果的 case 只重新取数，不重跑 M3 重建和求解。同一 task 同时只允许一个 A 侧进程运行；已有最终响应时仍拒绝覆盖，重算需新的 `task_id`。最终响应遵循 B 侧的 `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md`：逐 case 六项应力、失败错误码、进度边车，全部使用原子写。A 侧如实返回 MIDAS 算出的应力，不做参考限值筛选；超限或数值极大的方案由 B 侧 fitness 判为不可行并淘汰。离线自检（不需要 MIDAS）：
 
 ```bash
 python scripts/check_launch_eval.py

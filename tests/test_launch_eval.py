@@ -116,6 +116,7 @@ class FakeAnalysisGateway:
         self.table_error = table_error
         self.analyse_calls = 0
         self.table_calls: list[dict] = []
+        self.opened: list[str] = []
         self.current = {
             "NODE": {}, "ELEM": {}, "GRUP": copy.deepcopy(GROUPS),
             "CONS": {}, "BNGR": {}, "STAG": copy.deepcopy(STAGES),
@@ -130,6 +131,10 @@ class FakeAnalysisGateway:
         if self.analyse_error is not None:
             raise self.analyse_error
         return self.analysis_payload
+
+    def open_model(self, path: str):
+        self.opened.append(str(path))
+        return {"message": "MIDAS CIVIL NX command complete"}
 
     def post_table(self, argument: dict, *, timeout=None):
         self.table_calls.append(copy.deepcopy(argument))
@@ -386,6 +391,117 @@ class TestLaunchEvaluator(unittest.TestCase):
         ):
             with self.assertRaises(ClientAbsent):
                 evaluator.evaluate_case(request, request.cases[0])
+
+    def test_reuses_saved_analysis_for_extraction(self) -> None:
+        request = _request(("C1",))
+        with tempfile.TemporaryDirectory() as directory:
+            case_root = Path(directory) / "cases"
+            first_gateway = FakeAnalysisGateway(
+                table_error=MapiError(
+                    "HTTP 404: {'error': {'message': 'Client Disconnected'}}"
+                )
+            )
+            first = LaunchEvaluator(
+                first_gateway,
+                self._base,
+                case_root=case_root,
+                run_dir=Path(directory) / "worker_1",
+            )
+            rebuilt: list[Path] = []
+
+            def rebuild(_gateway, _working_base, _piers, **kwargs):
+                output = Path(kwargs["output_model"])
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(b"analyzed model")
+                output.with_suffix(".CA6").write_bytes(b"analysis result")
+                rebuilt.append(output)
+                return SimpleNamespace(stage_names=STAGE_NAMES)
+
+            with patch(
+                "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+                side_effect=rebuild,
+            ):
+                failed = first.evaluate_case(request, request.cases[0])
+
+            self.assertFalse(failed.ok)
+            self.assertEqual(failed.error_code, "RESULT_EXTRACT_FAILED")
+            marker_path = (
+                case_root / request.task_id / request.cases[0].case_id
+                / "analysis.json"
+            )
+            self.assertTrue(marker_path.is_file())
+
+            second_gateway = FakeAnalysisGateway()
+            second = LaunchEvaluator(
+                second_gateway,
+                self._base,
+                case_root=case_root,
+                run_dir=Path(directory) / "worker_2",
+            )
+            with patch(
+                "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+                side_effect=AssertionError("不应重新构建或重新分析"),
+            ):
+                reused = second.evaluate_case(request, request.cases[0])
+
+            self.assertTrue(reused.ok)
+            self.assertEqual(second_gateway.analyse_calls, 0)
+            self.assertEqual(len(second_gateway.opened), 1)
+            self.assertTrue(second_gateway.opened[0].endswith("model.mcb"))
+            self.assertEqual(
+                reused.metrics["guide_beam.combined_stress_max_abs_mpa"].value,
+                2.0,
+            )
+            self.assertTrue(reused.diagnostics.get("reused_analysis"))
+
+    def test_missing_ca6_falls_back_to_full_case(self) -> None:
+        request = _request(("C1",))
+        with tempfile.TemporaryDirectory() as directory:
+            case_root = Path(directory) / "cases"
+            probe = LaunchEvaluator(
+                FakeAnalysisGateway(),
+                self._base,
+                case_root=case_root,
+                run_dir=Path(directory) / "worker_1",
+            )
+            model_path = probe._case_model_path(
+                request.task_id, request.cases[0].case_id
+            )
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            model_path.write_bytes(b"analyzed model")
+            model_path.with_suffix(".CA6").write_bytes(b"analysis result")
+            probe._write_analysis_marker(
+                request, request.cases[0], model_path,
+                STAGE_NAMES, "MIDAS Civil NX",
+            )
+            model_path.with_suffix(".CA6").unlink()
+
+            gateway = FakeAnalysisGateway()
+            evaluator = LaunchEvaluator(
+                gateway,
+                self._base,
+                case_root=case_root,
+                run_dir=Path(directory) / "worker_2",
+            )
+            calls: list[Path] = []
+
+            def rebuild(_gateway, _working_base, _piers, **kwargs):
+                output = Path(kwargs["output_model"])
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(b"rebuilt model")
+                output.with_suffix(".CA6").write_bytes(b"analysis result")
+                calls.append(output)
+                return SimpleNamespace(stage_names=STAGE_NAMES)
+
+            with patch(
+                "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+                side_effect=rebuild,
+            ):
+                result = evaluator.evaluate_case(request, request.cases[0])
+
+            self.assertTrue(result.ok)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(gateway.analyse_calls, 1)
 
 
 class TestPreflight(unittest.TestCase):

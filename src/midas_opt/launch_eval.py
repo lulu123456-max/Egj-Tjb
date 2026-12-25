@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import time
@@ -36,6 +37,10 @@ from .exchange import (
 )
 from .launch_geometry import LaunchModelError, ModelLaunchProfile
 from .launch_mapi_rebuild import rebuild_launch_model_via_api
+from .launch_state import (
+    base_model_fingerprint,
+    request_fingerprint,
+)
 from .mapi_client import ClientAbsent, MapiError
 from .mapi_model import (
     MapiGateway,
@@ -43,6 +48,7 @@ from .mapi_model import (
     MapiRawModel,
     read_api_model,
 )
+from .midas_session import log_event
 from .stress_metrics import (
     COMBINED_STRESS_COMPONENTS,
     SHEAR_STRESS_COMPONENTS,
@@ -56,6 +62,18 @@ LOAD_CASE = "合计(CS)"
 SOLVER_NAME = "MIDAS Civil NX"
 ANALYSIS_RESULT_RETRY_S = 5.0
 ANALYSIS_RESULT_WAIT_S = 300.0
+ANALYSIS_MARKER_SCHEMA = "m4_case_analysis_v1"
+CLIENT_LOSS_MARKERS = (
+    "client does not exist",
+    "client disconnected",
+    "client absent",
+    "clientabsent",
+    "云端没有连上的 midas 客户端",
+    "connection aborted",
+    "remote end closed connection",
+    "remotedisconnected",
+    "connection reset by peer",
+)
 
 #: 结构组与 AnalysisResponse.mechanics 路径的对应关系。组名必须与模型规范一致。
 BRANCHES: tuple[tuple[str, str], ...] = (
@@ -228,6 +246,7 @@ class LaunchEvaluator:
         *,
         profile: ModelLaunchProfile | None = None,
         run_dir: str | Path = "runs/launch_eval",
+        case_root: str | Path | None = None,
         save_models: bool = True,
         analysis_timeout_s: float = 3600.0,
         table_timeout_s: float = 600.0,
@@ -240,6 +259,12 @@ class LaunchEvaluator:
         # would make the copied base model a relative path and MIDAS rejects
         # it with "The project is not opened".
         self.run_dir = Path(run_dir).expanduser().resolve()
+        self.case_root = (
+            Path(case_root).expanduser().resolve()
+            if case_root is not None
+            else None
+        )
+        self._base_fingerprint: str | None = None
         self.save_models = bool(save_models)
         self.analysis_timeout_s = float(analysis_timeout_s)
         self.table_timeout_s = float(table_timeout_s)
@@ -281,6 +306,26 @@ class LaunchEvaluator:
         stage_count: int | None = None
         rebuild_success = False
         solver: str | None = None
+
+        marker = self._load_analysis_marker(request, case, model_path)
+        if marker is not None:
+            log_event(f"复用已分析模型重取：{request.task_id}/{case.case_id}")
+            try:
+                return self._extract_saved_case(
+                    request, case, marker, model_path, started
+                )
+            except ClientAbsent:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 复用失败可回退完整重算
+                if self._is_connection_error(exc):
+                    raise
+                log_event(
+                    f"已分析模型重取失败，回退完整重算：{request.task_id}/{case.case_id}："
+                    f"{type(exc).__name__}: {exc}"
+                )
+                self._invalidate_analysis_marker(
+                    request.task_id, case.case_id
+                )
 
         try:
             working_base = self._isolated_base_copy(
@@ -342,6 +387,9 @@ class LaunchEvaluator:
                     model_rebuild_success=True, solver=self.solver,
                 )
             solver = self.solver
+            self._write_analysis_marker(
+                request, case, model_path, tuple(result.stage_names), solver
+            )
         except ClientAbsent:
             raise
         except MapiError as exc:
@@ -415,12 +463,151 @@ class LaunchEvaluator:
         )
 
     # ------------------------------------------------------------- internals
-    def _case_model_path(self, task_id: str, case_id: str) -> Path:
+    def _case_dir(self, task_id: str, case_id: str) -> Path:
+        root = self.case_root if self.case_root is not None else self.run_dir
         return (
-            self.run_dir
+            root
             / _safe_component(task_id)
             / _safe_component(case_id)
-            / "model.mcb"
+        )
+
+    def _case_model_path(self, task_id: str, case_id: str) -> Path:
+        return self._case_dir(task_id, case_id) / "model.mcb"
+
+    def _analysis_marker_path(self, task_id: str, case_id: str) -> Path:
+        return self._case_dir(task_id, case_id) / "analysis.json"
+
+    def _base_hash(self) -> str:
+        if self._base_fingerprint is None:
+            try:
+                self._base_fingerprint = base_model_fingerprint(self.base_model)
+            except OSError:
+                return ""
+        return self._base_fingerprint
+
+    def _write_analysis_marker(
+        self,
+        request: ParsedRequest,
+        case: CaseRequest,
+        model_path: Path,
+        stage_names: Sequence[str],
+        solver: str,
+    ) -> None:
+        if not self.save_models:
+            return
+        base_fp = self._base_hash()
+        if not base_fp:
+            return
+        marker = {
+            "schema": ANALYSIS_MARKER_SCHEMA,
+            "task_id": request.task_id,
+            "case_id": case.case_id,
+            "layout_id": request.layout_of(case).layout_id(),
+            "request_fingerprint": request_fingerprint(request),
+            "base_model_fingerprint": base_fp,
+            "stage_names": [str(name) for name in stage_names],
+            "model_path": str(model_path.resolve()),
+            "solver": solver,
+            "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        try:
+            write_json(self._analysis_marker_path(request.task_id, case.case_id), marker)
+        except Exception as exc:  # noqa: BLE001 - 标记失败不影响本次求解
+            log_event(f"写分析完成标记失败（{case.case_id}）：{type(exc).__name__}: {exc}")
+
+    def _load_analysis_marker(
+        self,
+        request: ParsedRequest,
+        case: CaseRequest,
+        model_path: Path,
+    ) -> dict[str, Any] | None:
+        if not self.save_models:
+            return None
+        marker_path = self._analysis_marker_path(request.task_id, case.case_id)
+        if not marker_path.is_file():
+            return None
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(marker, dict):
+            return None
+        base_fp = self._base_hash()
+        if not base_fp:
+            return None
+        if marker.get("schema") != ANALYSIS_MARKER_SCHEMA:
+            return None
+        if marker.get("task_id") != request.task_id:
+            return None
+        if marker.get("case_id") != case.case_id:
+            return None
+        if marker.get("layout_id") != request.layout_of(case).layout_id():
+            return None
+        if marker.get("request_fingerprint") != request_fingerprint(request):
+            return None
+        if marker.get("base_model_fingerprint") != base_fp:
+            return None
+        marker_model = str(marker.get("model_path") or "")
+        if not marker_model or Path(marker_model).resolve() != model_path.resolve():
+            return None
+        stage_names = marker.get("stage_names")
+        if (
+            not isinstance(stage_names, list)
+            or not stage_names
+            or not all(isinstance(name, str) and name.strip() for name in stage_names)
+        ):
+            return None
+        if not model_path.is_file():
+            return None
+        ca6_path = model_path.with_suffix(".CA6")
+        try:
+            if not ca6_path.is_file() or ca6_path.stat().st_size <= 0:
+                return None
+        except OSError:
+            return None
+        return marker
+
+    def _invalidate_analysis_marker(self, task_id: str, case_id: str) -> None:
+        try:
+            self._analysis_marker_path(task_id, case_id).unlink()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _is_connection_error(exc: BaseException) -> bool:
+        if isinstance(exc, ClientAbsent):
+            return True
+        text = f"{type(exc).__name__}: {exc}".lower()
+        return any(marker in text for marker in CLIENT_LOSS_MARKERS)
+
+    def _extract_saved_case(
+        self,
+        request: ParsedRequest,
+        case: CaseRequest,
+        marker: dict[str, Any],
+        model_path: Path,
+        started: float,
+    ) -> EvalResult:
+        stage_names = tuple(str(name) for name in marker["stage_names"])
+        self.gateway.open_model(str(model_path))
+        raw = MapiRawModel.read(self.gateway)
+        metrics, stage_count = self._collect_metrics(
+            raw, stage_names, timeout_s=self.table_timeout_s
+        )
+        missing = [key for key in REQUIRED_METRICS if key not in metrics]
+        if missing:
+            raise _ExtractionError(
+                "复用已分析模型时缺少六项应力指标：" + "、".join(missing)
+            )
+        return EvalResult(
+            layout_id=request.layout_of(case).layout_id(),
+            status=Status.OK,
+            metrics=metrics,
+            elapsed_s=round(time.perf_counter() - started, 3),
+            diagnostics={"reused_analysis": True},
+            stage_count=stage_count,
+            model_rebuild_success=True,
+            solver=str(marker.get("solver") or self.solver),
         )
 
     def _isolated_base_copy(self, label: str) -> Path:
