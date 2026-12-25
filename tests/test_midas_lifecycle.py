@@ -169,6 +169,26 @@ class TestMidasLifecycle(unittest.TestCase):
             self.assertIsNone(session._process)
             self.assertEqual(midas_session._load_owned_instances(path), [])
 
+    def test_close_dedicated_instance_skips_orphan_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "owned.json"
+            midas_session._save_owned_instances(path, [
+                _record(os.getpid(), 100.0, 7002, 200.0),
+            ])
+            process = Mock()
+            process.pid = 7002
+            process.poll.return_value = None
+            session = MidasSession(ownership_path=path)
+            session._process = process
+            session._cleanup_orphaned_owned_instances_locked = Mock()
+
+            session.close_dedicated_instance()
+
+            process.terminate.assert_called_once()
+            session._cleanup_orphaned_owned_instances_locked.assert_not_called()
+            self.assertIsNone(session._process)
+            self.assertEqual(midas_session._load_owned_instances(path), [])
+
     def test_lost_connection_closes_old_owned_instance_before_relaunch(self):
         old = MapiConfig(key="old-key")
         new = MapiConfig(key="new-key")

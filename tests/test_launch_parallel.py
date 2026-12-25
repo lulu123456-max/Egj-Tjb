@@ -38,6 +38,7 @@ from src.midas_opt.launch_parallel import (  # noqa: E402
     run_parallel_analysis_request,
     run_request_with_dedicated_workers,
 )
+from src.midas_opt.mapi_client import ClientAbsent  # noqa: E402
 
 
 def _request(case_ids: tuple[str, ...], task_id: str = "TASK-PARALLEL-TEST"):
@@ -132,6 +133,31 @@ class _FakeSession:
         self.shutdown_calls += 1
 
 
+class _ConnectionDroppingEvaluator(RecordingEvaluator):
+    """第一次处理 case 时模拟 MAPI 客户端掉线。"""
+
+    def __init__(self, name: str, *, as_result: bool = False):
+        super().__init__(name)
+        self.as_result = as_result
+        self.dropped = False
+
+    def evaluate_case(self, request, case):
+        if not self.dropped:
+            self.dropped = True
+            with self._lock:
+                self.seen.append(case.case_id)
+            if self.as_result:
+                return EvalResult.failed(
+                    request.layout_of(case).layout_id(),
+                    Status.FEA_FAILED,
+                    error_code="RESULT_EXTRACT_FAILED",
+                    reason="HTTP 404: {'error': {'message': 'Client Disconnected'}}",
+                    recoverable=True,
+                )
+            raise ClientAbsent("云端没有连上的 MIDAS 客户端")
+        return super().evaluate_case(request, case)
+
+
 class TestParallelRequest(unittest.TestCase):
     def test_distributes_cases_and_writes_expected_files(self):
         request = _request(("C1", "C2", "C3", "C4", "C5", "C6"))
@@ -201,6 +227,78 @@ class TestParallelRequest(unittest.TestCase):
             )
         self.assertEqual(evaluator.seen.count("C1"), 2)
         self.assertTrue(outcome.results["C1"].ok)
+
+    def test_worker_client_loss_restarts_and_requeues_case(self):
+        request = _request(("C1", "C2"))
+        failed = _ConnectionDroppingEvaluator("A")
+        replacement = RecordingEvaluator("B")
+        replacements = []
+
+        def replacer(index, evaluator):
+            replacements.append((index, evaluator))
+            return replacement
+
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = run_parallel_analysis_request(
+                request,
+                (failed,),
+                exchange_dir=directory,
+                case_attempts=1,
+                worker_replacer=replacer,
+                worker_restarts=1,
+            )
+
+        self.assertEqual(replacements, [(1, failed)])
+        self.assertEqual(failed.seen, ["C1"])
+        self.assertEqual(replacement.seen, ["C1", "C2"])
+        self.assertTrue(all(result.ok for result in outcome.results.values()))
+
+    def test_worker_result_disconnect_restarts_and_requeues_case(self):
+        request = _request(("C1", "C2"))
+        failed = _ConnectionDroppingEvaluator("A", as_result=True)
+        replacement = RecordingEvaluator("B")
+        replacements = []
+
+        def replacer(index, evaluator):
+            replacements.append((index, evaluator))
+            return replacement
+
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = run_parallel_analysis_request(
+                request,
+                (failed,),
+                exchange_dir=directory,
+                case_attempts=1,
+                worker_replacer=replacer,
+                worker_restarts=1,
+            )
+
+        self.assertEqual(replacements, [(1, failed)])
+        self.assertEqual(replacement.seen, ["C1", "C2"])
+        self.assertTrue(all(result.ok for result in outcome.results.values()))
+
+    def test_failed_replacement_retires_worker_and_peer_finishes_cases(self):
+        request = _request(("C1", "C2"))
+        failed = _ConnectionDroppingEvaluator("A")
+        peer = RecordingEvaluator("B")
+        replacements = []
+
+        def replacer(index, evaluator):
+            replacements.append((index, evaluator))
+            return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = run_parallel_analysis_request(
+                request,
+                (failed, peer),
+                exchange_dir=directory,
+                case_attempts=1,
+                worker_replacer=replacer,
+                worker_restarts=1,
+            )
+
+        self.assertEqual(len(replacements), 1)
+        self.assertTrue(all(result.ok for result in outcome.results.values()))
 
     def test_existing_final_response_is_not_overwritten(self):
         request = _request(("C1",))
@@ -346,6 +444,53 @@ class TestHighLevelRunner(unittest.TestCase):
                 )
 
         self.assertEqual(launch.call_args.args[0], 1)
+
+    def test_connection_loss_replaces_worker_and_closes_both_sessions(self):
+        request = _request(("C1",))
+        old_session = Mock()
+        new_session = Mock()
+        old_evaluator = RecordingEvaluator("A")
+        new_evaluator = RecordingEvaluator("B")
+        initial = WorkerSet(
+            evaluators=(old_evaluator,), sessions=(old_session,)
+        )
+        replacement = WorkerSet(
+            evaluators=(new_evaluator,), sessions=(new_session,)
+        )
+        sentinel = object()
+        seen_restarts = []
+
+        def fake_run(_parsed, evaluators, **kwargs):
+            self.assertEqual(evaluators, (old_evaluator,))
+            seen_restarts.append(kwargs["worker_restarts"])
+            restarted = kwargs["worker_replacer"](1, evaluators[0])
+            self.assertIs(restarted, new_evaluator)
+            return sentinel
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(
+                launch_parallel,
+                "launch_dedicated_evaluators",
+                side_effect=[initial, replacement],
+            ) as launch, patch.object(
+                launch_parallel,
+                "run_parallel_analysis_request",
+                side_effect=fake_run,
+            ):
+                outcome = run_request_with_dedicated_workers(
+                    request,
+                    "bridge.mcb",
+                    workers=1,
+                    exchange_dir=directory,
+                    worker_restarts=2,
+                )
+
+        self.assertIs(outcome, sentinel)
+        self.assertEqual(seen_restarts, [2])
+        self.assertEqual(launch.call_count, 2)
+        self.assertEqual(launch.call_args_list[1].kwargs["first_worker_index"], 1)
+        old_session.shutdown.assert_called_once()
+        new_session.shutdown.assert_called_once()
 
     def test_no_available_worker_fails_without_writing_final_response(self):
         request = _request(("C1", "C2"))

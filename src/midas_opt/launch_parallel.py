@@ -34,15 +34,28 @@ from .launch_eval import (
     _write_progress,
 )
 from .launch_geometry import ModelLaunchProfile
-from .mapi_client import MapiClient
+from .mapi_client import ClientAbsent, MapiClient
 from .mapi_model import HttpMapiGateway
 from .midas_session import MidasSession, log_event
 
 DEFAULT_WORKERS = 2
 DEFAULT_START_ATTEMPTS = 2
 DEFAULT_CASE_ATTEMPTS = 2
+DEFAULT_WORKER_RESTARTS = 3
 PREFLIGHT_SETTLE_S = 1.0
 PREFLIGHT_ATTEMPTS = 2
+
+_CLIENT_LOSS_MARKERS = (
+    "client does not exist",
+    "client disconnected",
+    "client absent",
+    "clientabsent",
+    "云端没有连上的 midas 客户端",
+    "connection aborted",
+    "remote end closed connection",
+    "remotedisconnected",
+    "connection reset by peer",
+)
 
 
 @dataclass
@@ -58,7 +71,7 @@ class WorkerSet:
     def close(self) -> None:
         for session in self.sessions:
             try:
-                session.shutdown()
+                _close_worker_session(session)
             except Exception as exc:  # noqa: BLE001 - 清理失败不覆盖原结果
                 log_event(f"关闭专用 MIDAS 实例失败：{type(exc).__name__}: {exc}")
 
@@ -76,6 +89,43 @@ def _emit(log: Callable[[str], None] | None, message: str) -> None:
         except Exception:  # noqa: BLE001 - 日志回调不能影响批处理
             pass
     log_event(message)
+
+
+def _close_worker_session(session: Any) -> None:
+    """关闭单个 worker 会话，避免触发同进程其他实例的孤儿清理。"""
+
+    if isinstance(session, MidasSession):
+        session.close_dedicated_instance()
+    else:
+        session.shutdown()
+
+
+def _worker_failure_text(
+    error: BaseException | None, result: EvalResult | None,
+) -> str:
+    if error is not None:
+        return f"{type(error).__name__}: {error}"
+    if result is None:
+        return ""
+    parts = [str(result.error_code or "")]
+    for key in ("reason", "detail", "message"):
+        value = result.diagnostics.get(key)
+        if value:
+            parts.append(str(value))
+    return " ".join(part for part in parts if part)
+
+
+def _is_worker_connection_loss(
+    error: BaseException | None, result: EvalResult | None,
+) -> bool:
+    """判断一次失败是否由 worker 的 MAPI 客户端掉线引起。"""
+
+    if error is None and (result is None or result.ok):
+        return False
+    if isinstance(error, ClientAbsent):
+        return True
+    text = _worker_failure_text(error, result).lower()
+    return any(marker in text for marker in _CLIENT_LOSS_MARKERS)
 
 
 def _new_evaluator(
@@ -111,11 +161,15 @@ def launch_dedicated_evaluators(
     start_attempts: int = DEFAULT_START_ATTEMPTS,
     log: Callable[[str], None] | None = None,
     session_factory: Callable[[], MidasSession] = MidasSession,
+    first_worker_index: int = 1,
 ) -> WorkerSet:
     """启动最多 ``worker_count`` 个专用实例；单个实例失败不终止其余实例。"""
     count = int(worker_count)
     if count < 1:
         raise ValueError("并行 MIDAS 实例数必须至少为 1")
+    first_index = int(first_worker_index)
+    if first_index < 1:
+        raise ValueError("worker 起始编号必须至少为 1")
     base = Path(base_model).expanduser().resolve()
     base_profile = profile or ModelLaunchProfile.load(base)
     run_root = Path(run_dir).expanduser()
@@ -126,7 +180,7 @@ def launch_dedicated_evaluators(
     launch_wall_s = 0.0
     preflight_wall_s = 0.0
 
-    for index in range(1, count + 1):
+    for index in range(first_index, first_index + count):
         last_error: Exception | None = None
         for attempt in range(1, attempts + 1):
             session: MidasSession | None = None
@@ -170,7 +224,7 @@ def launch_dedicated_evaluators(
                 last_error = exc
                 if session is not None:
                     try:
-                        session.shutdown()
+                        _close_worker_session(session)
                     except Exception:  # noqa: BLE001 - 保留原始启动错误
                         pass
                 _emit(
@@ -217,11 +271,16 @@ def run_parallel_analysis_request(
     on_progress: Callable[[int, int, EvalResult], None] | None = None,
     case_attempts: int = DEFAULT_CASE_ATTEMPTS,
     log: Callable[[str], None] | None = None,
+    worker_replacer: Callable[[int, Any], Any | None] | None = None,
+    worker_restarts: int = DEFAULT_WORKER_RESTARTS,
 ) -> RequestRunResult:
     """用多个已就绪 evaluator 并行处理完整请求。
 
     case 按原请求顺序记录；重试只针对抛出异常的 case，确定性的几何/分析
     失败直接写入失败结果，不重复消耗求解时间。
+
+    提供 ``worker_replacer`` 时，检测到 MAPI 客户端掉线会先让当前 case
+    重新排队，再调用它重启对应实例；正常恢复不计入 case 重试次数。
     """
     parsed = (
         request if isinstance(request, ParsedRequest)
@@ -256,6 +315,10 @@ def run_parallel_analysis_request(
     unfinished = {case.case_id for case in parsed.cases}
     retry_counts = {case.case_id: 0 for case in parsed.cases}
     max_case_attempts = max(1, int(case_attempts))
+    max_worker_restarts = max(0, int(worker_restarts))
+    worker_restart_counts = {
+        index: 0 for index in range(1, len(evaluator_list) + 1)
+    }
     condition = threading.Condition(threading.RLock())
 
     def mark(case_id: str, status: str, elapsed_s: float = 0.0) -> None:
@@ -295,6 +358,44 @@ def run_parallel_analysis_request(
                 except Exception as exc:  # noqa: BLE001 - 单案失败不终止整批
                     result = None
                     error = exc
+
+                if (
+                    worker_replacer is not None
+                    and _is_worker_connection_loss(error, result)
+                ):
+                    case_id = current.case_id
+                    with condition:
+                        if current.case_id not in results:
+                            pending.appendleft(current)
+                            mark(current.case_id, "queued", 0.0)
+                            _write_progress(progress_path, parsed.task_id, states)
+                            condition.notify_all()
+                        worker_restart_counts[worker_index] = (
+                            worker_restart_counts.get(worker_index, 0) + 1
+                        )
+                        restart_number = worker_restart_counts[worker_index]
+                    current = None
+                    detail = _worker_failure_text(error, result)
+                    _emit(
+                        log,
+                        f"[实例{worker_index}] {case_id} 检测到 MIDAS "
+                        f"连接断开：{detail}；方案已重新排队",
+                    )
+                    if restart_number > max_worker_restarts:
+                        _emit(
+                            log,
+                            f"实例 {worker_index} 重启次数已达上限 "
+                            f"{max_worker_restarts}，停止该实例",
+                        )
+                        return
+                    _emit(log, f"[实例{worker_index}] 正在重启专用 MIDAS 实例")
+                    replacement = worker_replacer(worker_index, evaluator)
+                    if replacement is None:
+                        _emit(log, f"实例 {worker_index} 重启失败，停止该实例")
+                        return
+                    evaluator = replacement
+                    _emit(log, f"[实例{worker_index}] 已重启，继续处理队列")
+                    continue
 
                 final_result: EvalResult | None = None
                 should_callback = False
@@ -428,6 +529,7 @@ def run_request_with_dedicated_workers(
     table_timeout_s: float = 600.0,
     start_attempts: int = DEFAULT_START_ATTEMPTS,
     case_attempts: int = DEFAULT_CASE_ATTEMPTS,
+    worker_restarts: int = DEFAULT_WORKER_RESTARTS,
     on_progress: Callable[[int, int, EvalResult], None] | None = None,
     log: Callable[[str], None] | None = None,
     session_factory: Callable[[], MidasSession] = MidasSession,
@@ -477,6 +579,55 @@ def run_request_with_dedicated_workers(
         workers_set.close()
         raise LaunchEvalError(message, code="MODEL_REBUILD_FAILED", recoverable=True)
 
+    sessions_by_index = {
+        index: session
+        for index, session in enumerate(workers_set.sessions, start=1)
+    }
+    sessions_lock = threading.Lock()
+
+    def close_worker_session(session: Any) -> None:
+        try:
+            _close_worker_session(session)
+        except Exception as exc:  # noqa: BLE001 - 清理失败不覆盖原结果
+            _emit(
+                log,
+                f"关闭专用 MIDAS 实例失败：{type(exc).__name__}: {exc}",
+            )
+
+    def replace_worker(index: int, _failed_evaluator: Any) -> Any | None:
+        with sessions_lock:
+            old_session = sessions_by_index.pop(index, None)
+        if old_session is not None:
+            close_worker_session(old_session)
+        _emit(log, f"[实例{index}] 正在启动替换的专用 MIDAS 实例")
+        try:
+            replacement = launch_dedicated_evaluators(
+                1,
+                base_model,
+                profile=profile,
+                run_dir=run_dir,
+                save_models=save_models,
+                analysis_timeout_s=analysis_timeout_s,
+                table_timeout_s=table_timeout_s,
+                start_attempts=start_attempts,
+                log=log,
+                session_factory=session_factory,
+                first_worker_index=index,
+            )
+        except Exception as exc:  # noqa: BLE001 - 单个实例重启失败由批次处理
+            _emit(
+                log,
+                f"[实例{index}] 替换实例启动异常：{type(exc).__name__}: {exc}",
+            )
+            return None
+        if not replacement.evaluators:
+            detail = "；".join(replacement.failures) or "未返回可用 evaluator"
+            _emit(log, f"[实例{index}] 替换实例启动失败：{detail}")
+            return None
+        with sessions_lock:
+            sessions_by_index[index] = replacement.sessions[0]
+        return replacement.evaluators[0]
+
     try:
         return run_parallel_analysis_request(
             parsed,
@@ -485,14 +636,21 @@ def run_request_with_dedicated_workers(
             on_progress=on_progress,
             case_attempts=case_attempts,
             log=log,
+            worker_replacer=replace_worker,
+            worker_restarts=worker_restarts,
         )
     finally:
-        workers_set.close()
+        with sessions_lock:
+            active_sessions = list(sessions_by_index.values())
+            sessions_by_index.clear()
+        for session in active_sessions:
+            close_worker_session(session)
 
 
 __all__ = [
     "DEFAULT_CASE_ATTEMPTS",
     "DEFAULT_START_ATTEMPTS",
+    "DEFAULT_WORKER_RESTARTS",
     "DEFAULT_WORKERS",
     "WorkerSet",
     "launch_dedicated_evaluators",
