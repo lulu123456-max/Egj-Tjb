@@ -11,7 +11,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.midas_opt.contracts import Pier  # noqa: E402
-from src.midas_opt.launch_stage_plan import plan_launch_stages  # noqa: E402
+from src.midas_opt.launch_stage_plan import (  # noqa: E402
+    permanent_pier_warning,
+    plan_launch_stages,
+)
 from src.midas_opt.mct_doc import MctDocument  # noqa: E402
 
 
@@ -26,6 +29,14 @@ def demo_piers() -> tuple[Pier, ...]:
     for x in (200, 240):
         for y in (-15.8, 15.8):
             piers.append(Pier(x=x, y=y))
+    return tuple(piers)
+
+
+def demo_piers_with_permanent(x_left: float, x_right: float) -> tuple[Pier, ...]:
+    piers = list(demo_piers())
+    for x in (x_left, x_right):
+        for y in (-15.8, 15.8):
+            piers.append(Pier(x=x, y=y, pier_type="permanent"))
     return tuple(piers)
 
 
@@ -52,6 +63,31 @@ def main() -> int:
     assert abs(guide_support.guide_t + 14.764) < 1e-6
     assert abs(guide_support.tie_t + 15.8) < 1e-6
 
+    valid = plan_launch_stages(
+        model, demo_piers_with_permanent(226.244, 382.244),
+        launch_direction=(1.0, 0.0),
+    )
+    assert abs(valid.bridge.body_length - 158.0) < 1e-6
+    assert abs(valid.bridge.body_center - 78.85) < 1e-6
+    assert abs(valid.launch_end - 225.394) < 1e-6
+    assert abs(valid.stages[-1].d - 225.394) < 1e-6
+    final_tail = valid.bridge.body_tail + valid.launch_end
+    final_head = valid.bridge.body_head + valid.launch_end
+    assert abs(226.244 - final_tail - 1.0) < 1e-6
+    assert abs(final_head - 382.244 - 1.0) < 1e-6
+
+    warning = permanent_pier_warning(
+        model, demo_piers_with_permanent(226.244, 386.634),
+        launch_direction=(1.0, 0.0),
+    )
+    assert warning is not None
+    assert "永久墩纵向跨度 160.390m 超过允许值 156.000m" in warning
+    close_plan = plan_launch_stages(
+        model, demo_piers_with_permanent(226.244, 386.634),
+        launch_direction=(1.0, 0.0),
+    )
+    assert abs(close_plan.launch_end - 227.589) < 1e-6
+
     print(f"model_stage_count={plan.model_stage_count} (ignored by M2)")
     print(f"station_shift={plan.station_shift:.3f} head={plan.bridge.head:.3f} "
           f"D={plan.launch_end:.3f} events={plan.event_count} "
@@ -66,6 +102,10 @@ def main() -> int:
         print(f"  {stage.index:2d} {stage.name:18s} {stage.kind:14s} "
               f"d={stage.d:8.3f} fixed={fixed_id} "
               f"active={len(stage.active_supports)}")
+    print(f"permanent endpoint D={valid.launch_end:.3f} "
+          f"body=[{valid.bridge.body_tail:.3f}, {valid.bridge.body_head:.3f}] "
+          f"span-check=OK")
+    print(f"permanent over-span warning={warning}")
     print("M2 self-check OK")
     return 0
 

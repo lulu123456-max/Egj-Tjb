@@ -416,6 +416,76 @@ class TestJointWindowAutoRun(unittest.TestCase):
             )
             self.assertIsNone(window._pending_task)
 
+    def test_permanent_pier_warning_uses_main_bridge_geometry(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        self.addCleanup(lambda: window._model_poll_timer.stop())
+        window._model_path = (
+            ROOT / "models" / "tjb_simplify" / "TJB_S35_beams.mcb"
+        ).resolve()
+        window.grid_tab.grid = SimpleNamespace(
+            permanent_piers=[
+                (226.244, -15.8), (226.244, 15.8),
+                (386.634, -15.8), (386.634, 15.8),
+            ]
+        )
+        warning = window._permanent_pier_warning()
+        self.assertIsNotNone(warning)
+        self.assertIn("永久墩纵向跨度 160.390m 超过允许值 156.000m", warning)
+
+    def test_permanent_pier_warning_is_asked_once_per_batch(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        self.addCleanup(lambda: window._model_poll_timer.stop())
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "bridge.mcb"
+            model.write_bytes(b"model")
+            window._model_path = model.resolve()
+            window._model_ready = True
+            window.grid_tab.grid = SimpleNamespace(permanent_piers=[(1.0, 0.0)])
+            prompts = []
+            starts = []
+            window._permanent_pier_warning = lambda: "永久墩测试警告"
+            window._confirm_permanent_pier_warning = lambda warning: (
+                prompts.append(warning) or True
+            )
+            window._controller.start = lambda *args: (
+                starts.append(args) or True
+            )
+            window._on_population_exported("T-WARN", directory)
+            self.assertEqual(prompts, ["永久墩测试警告"])
+            self.assertEqual(len(starts), 1)
+            window._start_m4("T-WARN-G001", directory)
+            self.assertEqual(prompts, ["永久墩测试警告"])
+            self.assertEqual(len(starts), 2)
+
+    def test_permanent_pier_warning_change_aborts_before_m4(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        self.addCleanup(lambda: window._model_poll_timer.stop())
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory) / "bridge.mcb"
+            model.write_bytes(b"model")
+            window._model_path = model.resolve()
+            window._model_ready = True
+            window.grid_tab.grid = SimpleNamespace(permanent_piers=[(1.0, 0.0)])
+            starts = []
+            window._permanent_pier_warning = lambda: "永久墩测试警告"
+            window._confirm_permanent_pier_warning = lambda _warning: False
+            window._controller.start = lambda *args: (
+                starts.append(args) or True
+            )
+            window._on_population_exported("T-WARN", directory)
+            self.assertEqual(starts, [])
+            self.assertIsNone(window._pending_task)
+            self.assertIs(window.tabs.currentWidget(), window.grid_tab)
+
     def test_busy_state_disables_detect_and_population_export(self):
         from src.CoordinateGeneration.main import JointWindow
 

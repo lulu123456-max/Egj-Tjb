@@ -289,19 +289,16 @@ class TestMapiPlan(unittest.TestCase):
         self.assertEqual(self.plan.stage_names[:2], ("拼主拱", "拼导梁"))
 
     def test_permanent_piers_are_generated_from_b_coordinates(self) -> None:
-        piers = tuple(
-            Pier(
-                x=pier.x,
-                y=pier.y,
-                pier_type="permanent" if index % 2 == 0 else "temporary",
-            )
-            for index, pier in enumerate(demo_piers())
+        piers = tuple(demo_piers()) + tuple(
+            Pier(x=x, y=y, pier_type="permanent")
+            for x in (226.244, 382.244)
+            for y in (-15.8, 15.8)
         )
         plan = plan_launch_mapi_rebuild(self.base_raw, self.geometry, piers)
         self.assertEqual(len(plan.planning.supports), len(piers))
+        self.assertAlmostEqual(plan.planning.launch_end, 225.394)
+        self.assertEqual(len(plan.stage_names), len(plan.planning.stages) + 3)
         self.assertIn("落梁支座", plan.removed_support_groups)
-        self.assertEqual(len(plan.support_states), len(self.plan.support_states))
-        self.assertEqual(len(plan.stage_names), len(self.plan.stage_names))
         self.assertNotIn(
             "落梁支座",
             {str(item.get("NAME", "")) for item in plan.boundary_group_assignments.values()},

@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
 from src.midas_opt.contracts import Pier  # noqa: E402
 from src.midas_opt.launch_geometry import LaunchModelError, ModelLaunchProfile  # noqa: E402
 from src.midas_opt.launch_stage_plan import (  # noqa: E402
+    permanent_pier_warning,
     plan_launch_stages,
     support_y_at_stage,
 )
@@ -44,6 +45,14 @@ def demo_piers() -> tuple[Pier, ...]:
     return tuple(piers)
 
 
+def demo_piers_with_permanent(x_left: float, x_right: float) -> tuple[Pier, ...]:
+    piers = list(demo_piers())
+    for x in (x_left, x_right):
+        for y in (-15.8, 15.8):
+            piers.append(Pier(x=x, y=y, pier_type="permanent"))
+    return tuple(piers)
+
+
 class TestLaunchStagePlan(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -61,6 +70,10 @@ class TestLaunchStagePlan(unittest.TestCase):
         self.assertEqual(plan.station_groups[0].normalized_min, 20.0)
         self.assertEqual(len(plan.station_groups), 10)
         self.assertAlmostEqual(plan.bridge.head, 157.85)
+        self.assertAlmostEqual(plan.bridge.body_tail, -0.15)
+        self.assertAlmostEqual(plan.bridge.body_head, 157.85)
+        self.assertAlmostEqual(plan.bridge.body_length, 158.0)
+        self.assertAlmostEqual(plan.bridge.body_center, 78.85)
         self.assertAlmostEqual(plan.bridge.guide_front, 188.05)
         self.assertEqual(plan.bridge.head_source, "guide_root")
         self.assertAlmostEqual(plan.bridge.tail, 0.0)
@@ -129,26 +142,40 @@ class TestLaunchStagePlan(unittest.TestCase):
         # at x=200.
         self.assertEqual(self.plan.stages[16].fixed_support, 16)
 
-    def test_permanent_piers_are_included_from_b_coordinates(self):
-        """永久墩不是基础模型旧支座，和临时墩一起由 B 坐标生成支承。"""
-        piers = tuple(
-            Pier(
-                x=pier.x,
-                y=pier.y,
-                pier_type="permanent" if index % 3 == 0 else "temporary",
-            )
-            for index, pier in enumerate(demo_piers())
-        )
+    def test_permanent_piers_still_generate_supports_and_center_endpoint(self):
+        """永久墩参与支承生成，但终点由永久墩中线决定，不再看最远临时墩。"""
+        piers = demo_piers_with_permanent(226.244, 382.244)
         plan = plan_launch_stages(
             self.model, piers, self.profile, self.launch_direction
         )
         self.assertEqual(len(plan.supports), len(piers))
-        self.assertEqual(
-            [support.x_b for support in plan.supports],
-            [support.x_b for support in self.plan.supports],
+        # 永久墩跨距刚好为 158 - 2×1 = 156m，中心在 304.244m。
+        self.assertAlmostEqual(plan.launch_end, 225.394)
+        self.assertAlmostEqual(plan.stages[-1].d, 225.394)
+        final_tail = plan.bridge.body_tail + plan.launch_end
+        final_head = plan.bridge.body_head + plan.launch_end
+        self.assertAlmostEqual(226.244 - final_tail, 1.0)
+        self.assertAlmostEqual(final_head - 382.244, 1.0)
+        permanent_supports = {
+            index for index, support in enumerate(plan.supports)
+            if support.x_b in (226.244, 382.244)
+        }
+        self.assertTrue(permanent_supports.issubset(plan.stages[-1].active_supports))
+
+    def test_permanent_pier_span_over_limit_warns_without_failing(self):
+        piers = demo_piers_with_permanent(226.244, 386.634)
+        warning = permanent_pier_warning(
+            self.model, piers, self.profile, self.launch_direction
         )
-        self.assertEqual(plan.stages, self.plan.stages)
-        self.assertEqual(plan.events, self.plan.events)
+        self.assertIsNotNone(warning)
+        self.assertIn("永久墩纵向跨度 160.390m 超过允许值 156.000m", warning)
+        self.assertIn("请核对永久墩坐标", warning)
+
+        plan = plan_launch_stages(
+            self.model, piers, self.profile, self.launch_direction
+        )
+        self.assertAlmostEqual(plan.launch_end, 227.589)
+        self.assertAlmostEqual(plan.stages[-1].d, 227.589)
 
     def test_support_y_switches_from_guide_to_tie(self):
         support = self.plan.supports[8]
