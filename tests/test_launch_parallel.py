@@ -38,6 +38,13 @@ from src.midas_opt.launch_parallel import (  # noqa: E402
     run_parallel_analysis_request,
     run_request_with_dedicated_workers,
 )
+from src.midas_opt.launch_state import (  # noqa: E402
+    TaskCheckpoint,
+    TaskLock,
+    base_model_fingerprint,
+    request_fingerprint,
+    safe_component,
+)
 from src.midas_opt.mapi_client import ClientAbsent  # noqa: E402
 
 
@@ -71,6 +78,12 @@ def _ok_result(request, case) -> EvalResult:
         model_rebuild_success=True,
         solver="MIDAS Civil NX",
     )
+
+
+def _base_file(directory: str) -> tuple[Path, Path]:
+    base = Path(directory) / "base.mcb"
+    base.write_bytes(b"base model")
+    return base, Path(directory) / "run"
 
 
 class RecordingEvaluator:
@@ -311,6 +324,48 @@ class TestParallelRequest(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.code, "FINAL_RESPONSE_EXISTS")
 
+    def test_preloaded_results_are_not_recomputed(self):
+        request = _request(("C1", "C2"))
+        evaluator = RecordingEvaluator("A")
+        initial = {"C1": _ok_result(request, request.cases[0])}
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = run_parallel_analysis_request(
+                request,
+                (evaluator,),
+                exchange_dir=directory,
+                initial_results=initial,
+            )
+            progress = json.loads(
+                (Path(directory) / progress_filename(request.task_id)).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(evaluator.seen, ["C2"])
+        self.assertEqual([item["status"] for item in progress["cases"]],
+                         ["success", "success"])
+        self.assertTrue(all(result.ok for result in outcome.results.values()))
+
+    def test_result_recorder_receives_final_results(self):
+        request = _request(("C1", "C2"))
+        evaluator = RecordingEvaluator("A")
+        recorded = {}
+
+        def record(case_id, result):
+            recorded[case_id] = result
+
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = run_parallel_analysis_request(
+                request,
+                (evaluator,),
+                exchange_dir=directory,
+                result_recorder=record,
+            )
+
+        self.assertEqual(set(recorded), {"C1", "C2"})
+        self.assertTrue(all(result.ok for result in recorded.values()))
+        self.assertEqual(outcome.results["C1"].layout_id, recorded["C1"].layout_id)
+
 
 class TestWorkerLaunch(unittest.TestCase):
     def test_preflight_failure_retries_and_keeps_healthy_worker(self):
@@ -414,13 +469,15 @@ class TestHighLevelRunner(unittest.TestCase):
         workers = WorkerSet(evaluators=(evaluator,), sessions=(session,))
         sentinel = object()
         with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
             with patch.object(
                 launch_parallel, "launch_dedicated_evaluators", return_value=workers
             ) as launch, patch.object(
                 launch_parallel, "run_parallel_analysis_request", return_value=sentinel
             ) as run:
                 outcome = run_request_with_dedicated_workers(
-                    request, "bridge.mcb", workers=2, exchange_dir=directory
+                    request, base, workers=2, exchange_dir=directory,
+                    run_dir=run_dir,
                 )
 
         self.assertIs(outcome, sentinel)
@@ -434,13 +491,15 @@ class TestHighLevelRunner(unittest.TestCase):
             evaluators=(RecordingEvaluator("A"),), sessions=(Mock(),)
         )
         with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
             with patch.object(
                 launch_parallel, "launch_dedicated_evaluators", return_value=workers
             ) as launch, patch.object(
                 launch_parallel, "run_parallel_analysis_request", return_value=object()
             ):
                 run_request_with_dedicated_workers(
-                    request, "bridge.mcb", workers=4, exchange_dir=directory
+                    request, base, workers=4, exchange_dir=directory,
+                    run_dir=run_dir,
                 )
 
         self.assertEqual(launch.call_args.args[0], 1)
@@ -468,6 +527,7 @@ class TestHighLevelRunner(unittest.TestCase):
             return sentinel
 
         with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
             with patch.object(
                 launch_parallel,
                 "launch_dedicated_evaluators",
@@ -479,9 +539,10 @@ class TestHighLevelRunner(unittest.TestCase):
             ):
                 outcome = run_request_with_dedicated_workers(
                     request,
-                    "bridge.mcb",
+                    base,
                     workers=1,
                     exchange_dir=directory,
+                    run_dir=run_dir,
                     worker_restarts=2,
                 )
 
@@ -492,16 +553,118 @@ class TestHighLevelRunner(unittest.TestCase):
         old_session.shutdown.assert_called_once()
         new_session.shutdown.assert_called_once()
 
+    def test_resumes_completed_cases_from_checkpoint(self):
+        request = _request(("C1", "C2"))
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+            checkpoint = TaskCheckpoint(
+                path=run_dir / "m4_state" / "tasks"
+                / f"{safe_component(request.task_id)}.json",
+                task_id=request.task_id,
+                request_fingerprint=request_fingerprint(request),
+                base_model_fingerprint=base_model_fingerprint(base),
+            )
+            checkpoint.record("C1", _ok_result(request, request.cases[0]))
+            evaluator = RecordingEvaluator("A")
+            workers = WorkerSet(evaluators=(evaluator,), sessions=(Mock(),))
+            with patch.object(
+                launch_parallel,
+                "launch_dedicated_evaluators",
+                return_value=workers,
+            ) as launch:
+                outcome = run_request_with_dedicated_workers(
+                    request,
+                    base,
+                    workers=1,
+                    exchange_dir=directory,
+                    run_dir=run_dir,
+                )
+            response = json.loads(
+                (Path(directory) / response_filename(request.task_id)).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(evaluator.seen, ["C2"])
+        self.assertEqual(set(outcome.results), {"C1", "C2"})
+        self.assertTrue(all(item["status"] == "success" for item in response["results"]))
+        self.assertEqual(
+            launch.call_args.kwargs["case_root"],
+            run_dir / "m4_state" / "cases",
+        )
+
+    def test_same_task_lock_blocks_duplicate_run(self):
+        request = _request(("C1", "C2"))
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+            lock = TaskLock(
+                run_dir / "m4_state" / "tasks"
+                / f"{safe_component(request.task_id)}.lock"
+            )
+            lock.acquire()
+            try:
+                with patch.object(
+                    launch_parallel, "launch_dedicated_evaluators"
+                ) as launch:
+                    with self.assertRaises(LaunchEvalError) as ctx:
+                        run_request_with_dedicated_workers(
+                            request,
+                            base,
+                            workers=1,
+                            exchange_dir=directory,
+                            run_dir=run_dir,
+                        )
+                launch.assert_not_called()
+            finally:
+                lock.release()
+
+        self.assertIn("正在由 PID", str(ctx.exception))
+
+    def test_resume_with_all_results_skips_worker_launch(self):
+        request = _request(("C1", "C2"))
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+            checkpoint = TaskCheckpoint(
+                path=run_dir / "m4_state" / "tasks"
+                / f"{safe_component(request.task_id)}.json",
+                task_id=request.task_id,
+                request_fingerprint=request_fingerprint(request),
+                base_model_fingerprint=base_model_fingerprint(base),
+            )
+            for case in request.cases:
+                checkpoint.record(case.case_id, _ok_result(request, case))
+            with patch.object(
+                launch_parallel, "launch_dedicated_evaluators"
+            ) as launch:
+                outcome = run_request_with_dedicated_workers(
+                    request,
+                    base,
+                    workers=2,
+                    exchange_dir=directory,
+                    run_dir=run_dir,
+                )
+            response = json.loads(
+                (Path(directory) / response_filename(request.task_id)).read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        launch.assert_not_called()
+        self.assertTrue(all(result.ok for result in outcome.results.values()))
+        self.assertTrue(all(item["status"] == "success" for item in response["results"]))
+
     def test_no_available_worker_fails_without_writing_final_response(self):
         request = _request(("C1", "C2"))
         workers = WorkerSet(evaluators=(), sessions=(), failures=("license busy",))
         with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
             with patch.object(
                 launch_parallel, "launch_dedicated_evaluators", return_value=workers
             ):
                 with self.assertRaises(LaunchEvalError) as ctx:
                     run_request_with_dedicated_workers(
-                        request, "bridge.mcb", workers=2, exchange_dir=directory
+                        request, base, workers=2, exchange_dir=directory,
+                        run_dir=run_dir,
                     )
             self.assertFalse(
                 (Path(directory) / response_filename(request.task_id)).exists()
