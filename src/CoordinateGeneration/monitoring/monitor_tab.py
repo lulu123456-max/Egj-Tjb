@@ -18,7 +18,8 @@ from ..optimization.config import default_fitness_config
 from .poller import ProgressPoller
 from .progress_model import (
     FAILED, QUEUED, RUNNING, SUCCESS, CaseSnapshot, TaskSnapshot,
-    default_exchange_dir, export_report, list_tasks,
+    build_snapshot, default_exchange_dir, export_report, group_task_batches,
+    list_batch_tasks, list_tasks, task_batch_id, task_generation,
 )
 
 METRIC_LABELS = {
@@ -210,6 +211,14 @@ class MonitorTab(QWidget):
         super().__init__(parent)
         self._snapshot: TaskSnapshot | None = None
         self._cases: list[CaseSnapshot] = []
+        self._batch_tasks: dict[str, str] = {}
+        self._exchange_dir: Path | None = None
+        # 「查看代」下拉：显示文本 → 真实任务号；历史代快照读一次缓存
+        self._generation_tasks: dict[str, str] = {}
+        self._watched_task_id: str | None = None
+        self._viewing_task_id: str | None = None
+        self._viewing_history = False
+        self._gen_cache: dict[str, TaskSnapshot] = {}
         self._fitness_config: dict | None = None
         self._poller = ProgressPoller(interval_ms=2000)
         self._poller.snapshot_ready.connect(self.on_snapshot)
@@ -288,7 +297,7 @@ class MonitorTab(QWidget):
         self.reco_group = QGroupBox("推荐方案")
         self.reco_group.setObjectName("reco_group")
         reco_layout = QVBoxLayout(self.reco_group)
-        reco_layout.setSpacing(8)
+        reco_layout.setSpacing(5)
 
         self.reco_status_widget = QWidget(self.reco_group)
         reco_status_row = QHBoxLayout(self.reco_status_widget)
@@ -397,6 +406,27 @@ class MonitorTab(QWidget):
         detail_group = QGroupBox("方案明细")
         detail_group.setObjectName("detail_group")
         detail_layout = QVBoxLayout(detail_group)
+        detail_layout.setSpacing(2)  # 新增「查看代」行后收紧间距，保持单屏无滚动
+        # 查看某一代（批次内多代时才显示；只影响下方明细表，不影响推荐方案区）
+        self.gen_row = QWidget(detail_group)
+        gen_row_layout = QHBoxLayout(self.gen_row)
+        gen_row_layout.setContentsMargins(0, 0, 0, 0)
+        gen_row_layout.setSpacing(6)
+        gen_row_layout.addWidget(QLabel("查看代"))
+        self.cb_generation = QComboBox(self.gen_row)
+        self.cb_generation.setFixedHeight(22)
+        self.cb_generation.setFixedWidth(150)
+        self.cb_generation.setToolTip(
+            "选择本批次中的某一代，方案明细表仅显示该代的 case；"
+            "选回最新一代后恢复实时刷新")
+        self.cb_generation.activated.connect(self._on_generation_activated)
+        gen_row_layout.addWidget(self.cb_generation)
+        self.lbl_gen_view = QLabel("")
+        self.lbl_gen_view.setObjectName("lbl_step_hint")
+        gen_row_layout.addWidget(self.lbl_gen_view)
+        gen_row_layout.addStretch(1)
+        detail_layout.addWidget(self.gen_row)
+        self.gen_row.setVisible(False)
         self.table = QTableWidget(0, 14)
         self.table.setHorizontalHeaderLabels([
             "case_id", "状态", "代", "个体", "墩数",
@@ -422,17 +452,99 @@ class MonitorTab(QWidget):
 
     def _on_task_activated(self, _index=0):
         """用户从下拉框手动选择任务时才开始监视，避免启动时加载旧任务数据。"""
-        task_id = self.cb_task.currentText()
-        if task_id:
-            self.watch(task_id)
+        batch = self.cb_task.currentText()
+        if batch:
+            self.watch(self._batch_tasks.get(batch, batch))
 
     def _refresh_task_combo(self):
+        """下拉框按批次显示（同一次优化的各代任务合并为一条）。"""
         current = self.cb_task.currentText()
-        tasks = list_tasks()
+        batches = group_task_batches(list_tasks())
+        self._batch_tasks = {batch: task for batch, task in batches}
         self.cb_task.clear()
-        self.cb_task.addItems(tasks)
-        if current in tasks:
+        self.cb_task.addItems([batch for batch, _ in batches])
+        if current in self._batch_tasks:
             self.cb_task.setCurrentText(current)
+
+    def _selected_task_id(self) -> str:
+        """当前下拉项对应的真实任务号（批次项取该批次最新一代）。"""
+        batch = self.cb_task.currentText()
+        return self._batch_tasks.get(batch, batch)
+
+    # ---------------- 查看某一代 ----------------
+    @staticmethod
+    def _generation_text(gen: int) -> str:
+        return "初始代" if gen < 0 else "第 {} 代".format(gen)
+
+    def _refresh_generation_combo(self, task_id: str):
+        """按当前批次的逐代任务重建「查看代」下拉；单任务批次隐藏整行。"""
+        self._generation_tasks = {}
+        self.lbl_gen_view.setText("")
+        batch = task_batch_id(task_id)
+        directory = self._exchange_dir or default_exchange_dir()
+        tasks = list_batch_tasks(batch, directory)
+        if len(tasks) <= 1:
+            self.cb_generation.clear()
+            self.gen_row.setVisible(False)
+            return
+        latest = tasks[-1]  # list_batch_tasks 按代号升序，末项为最新一代
+        self.cb_generation.clear()
+        for candidate in reversed(tasks):
+            text = self._generation_text(task_generation(candidate))
+            if candidate == latest:
+                text += "（最新）"
+            self._generation_tasks[text] = candidate
+            self.cb_generation.addItem(text)
+        self.gen_row.setVisible(True)
+
+    def _select_generation_combo(self, task_id: str) -> None:
+        for index in range(self.cb_generation.count()):
+            if self._generation_tasks.get(self.cb_generation.itemText(index)) == task_id:
+                if self.cb_generation.currentIndex() != index:
+                    self.cb_generation.setCurrentIndex(index)
+                return
+
+    def _on_generation_activated(self, _index=0):
+        task_id = self._generation_tasks.get(self.cb_generation.currentText())
+        if task_id:
+            self.show_generation(task_id)
+
+    def show_generation(self, task_id: str):
+        """方案明细切换到指定代：最新代随轮询实时刷新，历史代读缓存/文件。"""
+        self._viewing_task_id = task_id
+        self._select_generation_combo(task_id)
+        if task_id == self._watched_task_id:
+            self._viewing_history = False
+            self._fill_table(
+                self._snapshot.cases if self._snapshot is not None else [])
+            self._update_gen_view_label(task_id, self._snapshot)
+            return
+        self._viewing_history = True
+        snapshot = self._gen_cache.get(task_id)
+        if snapshot is None:
+            directory = self._exchange_dir or default_exchange_dir()
+            try:
+                snapshot = build_snapshot(
+                    task_id, directory, self._fitness_config)
+            except Exception as exc:  # 界面线程不抛：降级为空快照
+                snapshot = TaskSnapshot(task_id=task_id)
+                snapshot.warnings.append("读取该代数据失败：{}".format(exc))
+            self._gen_cache[task_id] = snapshot
+        self._fill_table(snapshot.cases)
+        self._update_gen_view_label(task_id, snapshot)
+
+    def _update_gen_view_label(self, task_id: str, snapshot: TaskSnapshot | None = None):
+        if not self._generation_tasks:
+            return
+        total = len(self._generation_tasks)
+        if task_id == self._watched_task_id:
+            self.lbl_gen_view.setText("共 {} 代 · 实时刷新中".format(total))
+        elif snapshot is not None and not snapshot.found_request:
+            self.lbl_gen_view.setText("历史视图 · 请求文件已缺失")
+        elif snapshot is not None and not snapshot.found_response:
+            self.lbl_gen_view.setText("历史视图 · 响应文件缺失，仅显示排队状态")
+        else:
+            self.lbl_gen_view.setText("历史视图 · 共 {} 代".format(total))
 
     # ---------------- 控制 ----------------
     def watch(self, task_id: str, exchange_dir=None, fitness_config=None):
@@ -445,18 +557,28 @@ class MonitorTab(QWidget):
             return
         if fitness_config is not None:
             self._fitness_config = fitness_config
+        self._exchange_dir = (
+            Path(exchange_dir) if exchange_dir else default_exchange_dir())
+        self._snapshot = None
         self._refresh_task_combo()
-        index = self.cb_task.findText(task_id)
+        batch = task_batch_id(task_id)
+        self._batch_tasks[batch] = task_id
+        index = self.cb_task.findText(batch)
         if index < 0:
-            self.cb_task.addItem(task_id)
-            index = self.cb_task.findText(task_id)
+            self.cb_task.addItem(batch)
+            index = self.cb_task.findText(batch)
         self.cb_task.setCurrentIndex(index)
+        self._watched_task_id = task_id
+        self._viewing_task_id = task_id
+        self._viewing_history = False
+        self._refresh_generation_combo(task_id)
+        self._select_generation_combo(task_id)
         self._poller.watch(
             task_id, exchange_dir or default_exchange_dir(), self._fitness_config
         )
 
     def refresh_now(self):
-        task_id = self.cb_task.currentText()
+        task_id = self._selected_task_id()
         if task_id:
             self._poller.watch(
                 task_id, default_exchange_dir(), self._fitness_config
@@ -485,7 +607,11 @@ class MonitorTab(QWidget):
             "响应：{}".format(snapshot.response_path.name if snapshot.response_path else "等待回包"))
         self.lbl_update.setText("更新：{}".format(snapshot.scanned_at))
 
-        self._fill_table(snapshot.cases)
+        # 正在查看历史代时冻结明细表（轮询照常进行，选回最新一代恢复实时刷新）
+        if not self._viewing_history:
+            self._fill_table(snapshot.cases)
+            self._viewing_task_id = snapshot.task_id
+            self._update_gen_view_label(snapshot.task_id, snapshot)
         if not self._has_recommendation:
             self._update_reco_placeholder(snapshot)
         self.lbl_warn.setText("；".join(snapshot.warnings[:3]))

@@ -18,7 +18,8 @@ if str(ROOT) not in sys.path:
 
 from src.CoordinateGeneration.monitoring.progress_model import (  # noqa: E402
     FAILED, QUEUED, RUNNING, SUCCESS, build_snapshot, export_report,
-    list_tasks,
+    group_task_batches, list_batch_tasks, list_task_batches, list_tasks,
+    task_batch_id, task_generation,
 )
 from src.midas_opt.exchange import (  # noqa: E402
     request_filename, response_filename,
@@ -37,6 +38,15 @@ def _write_request(directory, task_id, case_ids):
 
 def success_case(case_id, value=10.0):
     return _success_case(case_id, value)
+
+
+def _write_response(directory, task_id, case_ids, value=10.0):
+    """在目录里写一个全部成功的 AnalysisResponse。"""
+    results = [_success_case(case_id, value) for case_id in case_ids]
+    (Path(directory) / response_filename(task_id)).write_text(
+        json.dumps(_response(results, task_id=task_id), ensure_ascii=False),
+        encoding="utf-8",
+    )
 
 
 def failed_case(case_id, code, message):
@@ -122,6 +132,50 @@ class TestListTasks(unittest.TestCase):
             self.assertEqual(set(tasks), {"T1", "T2"})
             # 按修改时间倒序：后写的在前
             self.assertEqual(tasks[0], "T1")
+
+    def test_group_generation_tasks_into_batches(self):
+        tasks = [
+            "BATCH-B-G009", "BATCH-B-G008", "SOLO", "BATCH-A-G001",
+            "BATCH-B-G000", "BATCH-A-G010",
+        ]
+        self.assertEqual(task_batch_id("BATCH-B-G009"), "BATCH-B")
+        self.assertEqual(task_batch_id("SOLO"), "SOLO")
+        self.assertEqual(
+            group_task_batches(tasks),
+            [("BATCH-B", "BATCH-B-G009"),
+             ("SOLO", "SOLO"),
+             ("BATCH-A", "BATCH-A-G010")],
+        )
+        self.assertEqual(group_task_batches([]), [])
+
+    def test_list_task_batches_from_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = time.time()
+            for index, task in enumerate(
+                    ("T-G000", "T-G001", "T-G002", "U")):
+                request_path = Path(d) / request_filename(task)
+                request_path.write_text(
+                    json.dumps(_request(task)), encoding="utf-8")
+                stamp = now - 10 + index
+                os.utime(request_path, (stamp, stamp))
+            self.assertEqual(
+                list_task_batches(d),
+                [("U", "U"), ("T", "T-G002")],
+            )
+
+    def test_list_batch_tasks_orders_by_generation(self):
+        """批次内逐代任务按代号升序，无代号（初始代）排最前，不含其它批次。"""
+        self.assertEqual(task_generation("B-G010"), 10)
+        self.assertEqual(task_generation("B-INIT"), -1)
+        with tempfile.TemporaryDirectory() as d:
+            # 批次号为 B 时，无代号初始任务的任务号即为 B 本身
+            for task in ("B-G003", "B", "B-G001", "OTHER-G002", "B-G010"):
+                _write_request(d, task, ["C1"])
+            self.assertEqual(
+                list_batch_tasks("B", d),
+                ["B", "B-G001", "B-G003", "B-G010"],
+            )
+            self.assertEqual(list_batch_tasks("NONE", d), [])
 
 
 class TestBuildSnapshot(unittest.TestCase):
@@ -568,6 +622,34 @@ class TestMonitorCards(unittest.TestCase):
             tab._on_task_activated()
             self.assertEqual(tab._poller._task_id, "OLD-TASK")
 
+    def test_combo_groups_generation_tasks_and_watches_latest(self):
+        """下拉框按批次归并逐代任务，选择批次时监视该批次最新一代。"""
+        from unittest import mock
+        from src.CoordinateGeneration.monitoring import monitor_tab as mm
+        tasks = [
+            "BATCH-A-G002", "BATCH-A-G001", "BATCH-A-G000", "BATCH-B-G001",
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            _write_request(d, "BATCH-A-G002", ["C1"])
+            _write_request(d, "BATCH-B-G001", ["C1"])
+            with mock.patch.object(mm, "list_tasks", return_value=tasks), \
+                    mock.patch.object(mm, "default_exchange_dir", return_value=Path(d)):
+                tab = mm.MonitorTab()
+            self.addCleanup(tab._poller.shutdown)
+            self.assertEqual(tab.cb_task.count(), 2)
+            self.assertEqual(
+                [tab.cb_task.itemText(i) for i in range(2)],
+                ["BATCH-A", "BATCH-B"],
+            )
+            self.assertIsNone(tab._poller._task_id)
+
+            tab._on_task_activated()
+            self.assertEqual(tab._poller._task_id, "BATCH-A-G002")
+
+            tab.watch("BATCH-B-G001")
+            self.assertEqual(tab.cb_task.currentText(), "BATCH-B")
+            self.assertEqual(tab._poller._task_id, "BATCH-B-G001")
+
     def test_page_min_height_fits_without_outer_scroll(self):
         """压缩卡片与两表高度，使首屏最小高度不超过常见窗口可视高度。"""
         from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
@@ -638,6 +720,75 @@ class TestMonitorCards(unittest.TestCase):
         tab.set_recommendation(payload)
         tab._show_reco_placeholder("尚未开始自动优化", 0)
         self.assertTrue(tab.lbl_reco_warning.isHidden())
+
+    def test_view_generation_combo_switches_detail_table(self):
+        """方案明细可按代查看：默认最新实时刷新，历史代冻结，选回恢复。"""
+        from unittest import mock
+        from src.CoordinateGeneration.monitoring import monitor_tab as mm
+        from src.CoordinateGeneration.monitoring.progress_model import build_snapshot
+        tasks = ["BATCH-X-G003", "BATCH-X-G002", "BATCH-X-G001", "SOLO"]
+        with tempfile.TemporaryDirectory() as d:
+            for task, cases in (
+                ("BATCH-X-G001", ["C1-A"]),
+                ("BATCH-X-G002", ["C2-A", "C2-B"]),  # 缺响应文件（模拟未完成）
+                ("BATCH-X-G003", ["C3-A", "C3-B", "C3-C"]),
+            ):
+                _write_request(d, task, cases)
+                if task != "BATCH-X-G002":
+                    _write_response(d, task, cases)
+            _write_request(d, "SOLO", ["CS-A"])
+            _write_response(d, "SOLO", ["CS-A"])
+            with mock.patch.object(mm, "list_tasks", return_value=tasks):
+                tab = mm.MonitorTab()
+            self.addCleanup(tab._poller.shutdown)
+            self.assertTrue(tab.gen_row.isHidden())
+
+            tab.watch("BATCH-X-G003", d)
+            self.assertFalse(tab.gen_row.isHidden())
+            items = [tab.cb_generation.itemText(i)
+                     for i in range(tab.cb_generation.count())]
+            self.assertEqual(items, ["第 3 代（最新）", "第 2 代", "第 1 代"])
+            self.assertEqual(tab.cb_generation.currentIndex(), 0)
+            self.assertLessEqual(tab._content.minimumSizeHint().height(), 540)
+
+            tab.on_snapshot(build_snapshot("BATCH-X-G003", d))
+            self.assertEqual(tab.table.rowCount(), 3)
+            self.assertIn("实时刷新", tab.lbl_gen_view.text())
+
+            # 切到历史代：表格换成该代，标签标注历史
+            tab.cb_generation.setCurrentIndex(2)
+            tab._on_generation_activated()
+            self.assertEqual(tab.table.rowCount(), 1)
+            self.assertEqual(tab.table.item(0, 0).text(), "C1-A")
+            self.assertIn("历史视图", tab.lbl_gen_view.text())
+            self.assertIn("共 3 代", tab.lbl_gen_view.text())
+
+            # 轮询继续推送最新代快照时不得覆盖历史代视图，状态行照常更新
+            newer = build_snapshot("BATCH-X-G003", d)
+            newer.cases = newer.cases[:1]
+            tab.on_snapshot(newer)
+            self.assertEqual(tab.table.rowCount(), 1)
+            self.assertEqual(tab.table.item(0, 0).text(), "C1-A")
+            self.assertIn("BATCH-X-G003", tab.lbl_status.text())
+
+            # 缺响应文件的历史代：提示缺失，仍显示排队中的 case
+            tab.show_generation("BATCH-X-G002")
+            self.assertEqual(tab.table.rowCount(), 2)
+            self.assertIn("响应文件缺失", tab.lbl_gen_view.text())
+
+            # 选回最新代：立即恢复实时数据
+            tab.cb_generation.setCurrentIndex(0)
+            tab._on_generation_activated()
+            self.assertFalse(tab._viewing_history)
+            self.assertEqual(tab.table.rowCount(), 1)  # 最近一次快照 newer
+            tab.on_snapshot(build_snapshot("BATCH-X-G003", d))
+            self.assertEqual(tab.table.rowCount(), 3)
+            self.assertIn("实时刷新", tab.lbl_gen_view.text())
+
+            # 单任务批次：查看代整行隐藏
+            tab.watch("SOLO", d)
+            self.assertTrue(tab.gen_row.isHidden())
+            self.assertEqual(tab.cb_generation.count(), 0)
 
 
 if __name__ == "__main__":
