@@ -17,6 +17,7 @@ import csv
 import json
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -209,6 +210,57 @@ def list_tasks(exchange_dir: str | Path | None = None) -> list[str]:
             continue
     found.sort(reverse=True)
     return [task_id for _, task_id in found]
+
+
+_BATCH_GEN_SUFFIX = re.compile(r"-G(\d+)$")
+
+
+def task_batch_id(task_id: str) -> str:
+    """把逐代任务号（如 ``...-G009``）还原为所属批次号；无代号原样返回。"""
+    return _BATCH_GEN_SUFFIX.sub("", task_id)
+
+
+def task_generation(task_id: str) -> int:
+    """取逐代任务号的代号（``-G009`` → 9）；无代号（初始任务）返回 -1。"""
+    matched = _BATCH_GEN_SUFFIX.search(task_id)
+    return int(matched.group(1)) if matched else -1
+
+
+def group_task_batches(task_ids: list[str]) -> list[tuple[str, str]]:
+    """按批次归并逐代任务，返回 ``[(批次号, 最新一代任务号), ...]``。
+
+    保持输入顺序（调用方已按时间倒序）；同批次取代号最大的一代，
+    代号相同时取先出现者。无 ``-G###`` 后缀的任务各自成一条。
+    """
+    order: list[str] = []
+    groups: dict[str, list[str]] = {}
+    for task_id in task_ids:
+        batch = task_batch_id(task_id)
+        if batch not in groups:
+            groups[batch] = []
+            order.append(batch)
+        groups[batch].append(task_id)
+
+    return [
+        (batch, max(groups[batch], key=task_generation))
+        for batch in order
+    ]
+
+
+def list_task_batches(exchange_dir: str | Path | None = None) -> list[tuple[str, str]]:
+    """列出交换目录中的任务批次（按最新请求时间倒序）。"""
+    return group_task_batches(list_tasks(exchange_dir))
+
+
+def list_batch_tasks(
+    batch_id: str, exchange_dir: str | Path | None = None,
+) -> list[str]:
+    """列出某批次内存在请求文件的逐代任务号（按代号升序，无代号排最前）。"""
+    tasks = [
+        task_id for task_id in list_tasks(exchange_dir)
+        if task_batch_id(task_id) == batch_id
+    ]
+    return sorted(tasks, key=task_generation)
 
 
 def _parse_request(path: Path, snapshot: TaskSnapshot) -> None:
