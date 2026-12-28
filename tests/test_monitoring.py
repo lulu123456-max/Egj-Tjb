@@ -276,14 +276,15 @@ class TestMonitorTabUI(unittest.TestCase):
         self.addCleanup(tab._poller.shutdown)
         snap = TaskSnapshot(task_id="T1", found_request=True, found_response=True)
         snap.cases = [
-            CaseSnapshot("C1", status=SUCCESS, score=0.8, feasible=True,
-                         metrics={"guide_combined": 10.0}),
+            CaseSnapshot("C1", status=SUCCESS, pier_count=8, score=0.8,
+                         feasible=True, metrics={"guide_combined": 10.0}),
             CaseSnapshot("C2", status=FAILED, error_code="X", error_message="fail"),
         ]
         tab.on_snapshot(snap)
         self.assertEqual(tab.table.rowCount(), 2)
+        self.assertEqual(tab.table.columnCount(), 14)
         self.assertEqual(tab.lbl_counts.text().count("失败"), 1)
-        tab.chart.set_scores([0.8])
+        self.assertIn("等待自动优化汇总推荐", tab.lbl_reco_state.text())
         tab.repaint()
 
     def test_enter_midas_button_emits_signal(self):
@@ -327,6 +328,316 @@ class TestProgressPoller(unittest.TestCase):
             poller.shutdown()
 
         self.assertGreaterEqual(len(seen), 3)
+
+
+class TestMonitorCards(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from src.CoordinateGeneration.qt_runtime import configure_qt_environment
+        configure_qt_environment()
+        from PyQt5.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_reco_placeholder_shows_progress_before_finish(self):
+        from PyQt5.QtWidgets import QGroupBox
+        from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
+        from src.CoordinateGeneration.monitoring.progress_model import (
+            CaseSnapshot, TaskSnapshot, QUEUED,
+        )
+        tab = MonitorTab()
+        self.addCleanup(tab._poller.shutdown)
+        self.assertFalse(tab.reco_group.isHidden())
+        self.assertEqual(tab.lbl_reco_state.text(), "尚未开始自动优化")
+        self.assertEqual(tab.reco_progress.value(), 0)
+        self.assertTrue(tab.reco_compare.isHidden())
+        self.assertFalse(tab.lbl_reco_placeholder.isHidden())
+        for card in tab.reco_cards:
+            self.assertEqual(card["frame"].objectName(), "reco_card_placeholder")
+            self.assertEqual(card["reason"].text(), "")
+            self.assertTrue(card["reason"].isHidden())
+
+        root = tab._content.layout()
+        detail = tab.findChild(QGroupBox, "detail_group")
+        compare = tab.findChild(QGroupBox, "compare_group")
+        self.assertIsNotNone(detail)
+        self.assertIsNotNone(compare)
+        self.assertEqual(tab.reco_group.title(), "推荐方案")
+        self.assertEqual(detail.title(), "方案明细")
+        self.assertIsNone(tab.findChild(QGroupBox, "sketch_group"))
+        self.assertLess(root.indexOf(tab.reco_group), root.indexOf(tab.tables_row))
+        self.assertEqual(tab.tables_row.indexOf(compare) + 1,
+                         tab.tables_row.indexOf(detail))
+        for card, sketch in zip(tab.reco_cards, tab.scheme_sketches):
+            self.assertIs(sketch.parent(), card["frame"])
+            self.assertIs(card["sketch"], sketch)
+            self.assertIsNone(sketch._scheme)
+            self.assertIn("等待计算", sketch._placeholder)
+
+        snap = TaskSnapshot(task_id="T-RECO", found_request=True, cases=[
+            CaseSnapshot("C1", status=SUCCESS, pier_count=8, score=0.9, feasible=True),
+            CaseSnapshot("C2", status=QUEUED),
+        ])
+        tab.on_snapshot(snap)
+        self.assertIn("当前代计算中", tab.lbl_reco_state.text())
+        self.assertIn("1 / 2", tab.lbl_reco_state.text())
+        self.assertEqual(tab.reco_progress.value(), 50)
+
+        done = TaskSnapshot(task_id="T-RECO", found_request=True, cases=[
+            CaseSnapshot("C1", status=SUCCESS, pier_count=8, score=0.9, feasible=True),
+        ])
+        tab.on_snapshot(done)
+        self.assertIn("等待自动优化汇总推荐", tab.lbl_reco_state.text())
+        self.assertEqual(tab.reco_progress.value(), 100)
+
+    def test_recommendation_cards_and_metric_comparison(self):
+        from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
+        from src.CoordinateGeneration.optimization.config import (
+            default_fitness_config,
+        )
+        tab = MonitorTab()
+        self.addCleanup(tab._poller.shutdown)
+        cfg = default_fitness_config()
+        first = cfg["metrics"][0]
+        key, limit = first["key"], first["limit_mpa"]
+        def _piers(xs, permanent_xs=()):
+            pts = [
+                {"x": x, "y": y, "pier_type": "temporary"}
+                for x in xs for y in (15.8, -15.8)
+            ]
+            pts += [
+                {"x": x, "y": y, "pier_type": "permanent"}
+                for x in permanent_xs for y in (15.8, -15.8)
+            ]
+            return pts
+
+        payload = {
+            "generations": 4,
+            "stop_reason": "早停",
+            "recommendation_path": "exports/Recommended_X.json",
+            "fitness_config": cfg,
+            "schemes": [
+                {"label": "推荐方案", "reason": "力学好且墩最少",
+                 "pier_count": 8, "fitness": 0.85, "spacing_spread": 1.6,
+                 "indicators": {key: 200.0},
+                 "piers": _piers([20, 50, 80, 110], (70,))},
+                {"label": "力学最优", "reason": "六项应力综合适应度最低",
+                 "pier_count": 10, "fitness": 0.80, "spacing_spread": 1.2,
+                 "indicators": {key: limit + 25.0},
+                 "piers": _piers([15, 35, 55, 75, 95], (70,))},
+                {"label": "支墩最少", "reason": "临时支墩数量最少",
+                 "pier_count": 6, "fitness": 0.90, "spacing_spread": 2.0,
+                 "indicators": {key: limit * 0.98},
+                 "piers": _piers([25, 65, 105], (70,))},
+            ],
+        }
+        tab.set_recommendation(payload)
+        self.assertFalse(tab.reco_group.isHidden())
+        self.assertEqual(tab.reco_cards[0]["frame"].objectName(),
+                         "reco_card_primary")
+        self.assertIn("8 个", tab.reco_cards[0]["kpi"].text())
+        for card in tab.reco_cards:
+            self.assertFalse(card["reason"].isHidden())
+            self.assertTrue(card["reason"].text())
+            self.assertNotIn("自动优化完成后显示", card["reason"].text())
+        self.assertNotIn(".json", tab.lbl_reco_reason.text())
+        self.assertEqual(tab.reco_compare.rowCount(), 6)
+        self.assertIn("余量 +75.0", tab.reco_compare.item(0, 2).text())
+        self.assertIn("余量 -25.0", tab.reco_compare.item(0, 3).text())
+        self.assertNotEqual(
+            tab.reco_compare.item(0, 2).foreground().color(),
+            tab.reco_compare.item(0, 3).foreground().color())
+        self.assertIn("占位", tab.lbl_reco_limit_note.text())
+        self.assertTrue(tab.reco_status_widget.isHidden())
+        self.assertTrue(tab.lbl_reco_placeholder.isHidden())
+        self.assertFalse(tab.reco_compare.isHidden())
+
+        # 三张布置简图分别对应三方案，且共用同一 X 坐标域
+        self.assertEqual(len(tab.scheme_sketches), 3)
+        for index, sketch in enumerate(tab.scheme_sketches):
+            self.assertEqual(sketch._scheme, payload["schemes"][index])
+            self.assertEqual(sketch._domain, (15.0, 110.0))
+        tab.repaint()
+
+        from src.CoordinateGeneration.monitoring.progress_model import (
+            CaseSnapshot, TaskSnapshot, QUEUED,
+        )
+        tab.on_snapshot(TaskSnapshot(
+            task_id="T-AFTER", found_request=True,
+            cases=[CaseSnapshot("C1", status=QUEUED)]))
+        self.assertIn("8 个", tab.reco_cards[0]["kpi"].text())
+
+    def test_sketch_paint_event_has_no_undefined_or_unbound_names(self):
+        """静态检查 paintEvent 无漏导入全局量、无先引用后赋值，防止运行期报错。"""
+        import ast
+        import builtins
+        import inspect
+        import symtable
+        import textwrap
+        from src.CoordinateGeneration.monitoring import monitor_tab
+
+        source = textwrap.dedent(
+            inspect.getsource(monitor_tab.SchemeSketchWidget.paintEvent))
+        table = symtable.symtable(source, "<sketch>", "exec")
+        func_sym = next(child for child in table.get_children()
+                        if child.get_name() == "paintEvent")
+        used_globals = {
+            sym.get_name() for sym in func_sym.get_symbols()
+            if sym.is_referenced() and sym.is_global()
+        }
+        global_names = set(vars(monitor_tab)) | set(dir(builtins))
+        self.assertEqual(sorted(used_globals - global_names), [])
+
+        local_names = {
+            sym.get_name() for sym in func_sym.get_symbols()
+            if sym.is_local() and not sym.is_parameter()
+        }
+        fn = ast.parse(source).body[0]
+        assigned: set[str] = set()
+        unbound: list[str] = []
+
+        def add_targets(target):
+            if isinstance(target, ast.Name):
+                assigned.add(target.id)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    add_targets(elt)
+
+        def check_expr(expr):
+            if expr is None:
+                return
+            for node in ast.walk(expr):
+                if (isinstance(node, ast.Name)
+                        and isinstance(node.ctx, ast.Load)
+                        and node.id in local_names
+                        and node.id not in assigned):
+                    unbound.append(node.id)
+
+        def walk_stmts(stmts):
+            nonlocal assigned
+            for stmt in stmts:
+                if isinstance(stmt, ast.Assign):
+                    check_expr(stmt.value)
+                    for target in stmt.targets:
+                        add_targets(target)
+                elif isinstance(stmt, ast.For):
+                    check_expr(stmt.iter)
+                    add_targets(stmt.target)
+                    walk_stmts(stmt.body)
+                elif isinstance(stmt, ast.If):
+                    check_expr(stmt.test)
+                    before = set(assigned)
+                    walk_stmts(stmt.body)
+                    after_body = set(assigned)
+                    assigned = set(before)
+                    walk_stmts(stmt.orelse)
+                    assigned = after_body | set(assigned)
+                else:
+                    for child in ast.iter_child_nodes(stmt):
+                        if isinstance(child, ast.expr):
+                            check_expr(child)
+
+        walk_stmts(fn.body)
+        self.assertEqual(unbound, [])
+
+    def test_startup_keeps_detail_table_empty_and_export_in_header(self):
+        """启动时不得自动监视旧任务；导出按钮位于顶部一行，无需滚动。"""
+        from unittest import mock
+        from src.CoordinateGeneration.monitoring import monitor_tab as mm
+        with tempfile.TemporaryDirectory() as d:
+            _write_request(d, "OLD-TASK", ["C1"])
+            with mock.patch.object(mm, "list_tasks", return_value=["OLD-TASK"]), \
+                    mock.patch.object(mm, "default_exchange_dir", return_value=Path(d)):
+                tab = mm.MonitorTab()
+            self.addCleanup(tab._poller.shutdown)
+            self.assertEqual(tab.cb_task.count(), 1)
+            self.assertEqual(tab.table.rowCount(), 0)
+            self.assertEqual(tab.lbl_status.text(), "未选择任务")
+            self.assertIsNone(tab._poller._task_id)
+            self.assertTrue(tab.lbl_warn.isHidden())
+
+            root = tab._content.layout()
+            header_layout = next(
+                root.itemAt(i).layout()
+                for i in range(root.count())
+                if root.itemAt(i).layout() is not None
+                and root.itemAt(i).layout().indexOf(tab.b_refresh) >= 0
+            )
+            self.assertGreaterEqual(header_layout.indexOf(tab.b_export), 0)
+
+            tab._on_task_activated()
+            self.assertEqual(tab._poller._task_id, "OLD-TASK")
+
+    def test_page_min_height_fits_without_outer_scroll(self):
+        """压缩卡片与两表高度，使首屏最小高度不超过常见窗口可视高度。"""
+        from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
+        tab = MonitorTab()
+        self.addCleanup(tab._poller.shutdown)
+        self.assertLessEqual(tab._content.minimumSizeHint().height(), 540)
+
+    def test_detail_table_columns_fill_width(self):
+        """方案明细表各列宽度之和应填满表头可用宽度，不留右侧空白。"""
+        from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
+        tab = MonitorTab()
+        self.addCleanup(tab._poller.shutdown)
+        header = tab.table.horizontalHeader()
+        header.resize(700, 30)
+        header._fill_width()
+        self.assertEqual(
+            sum(header.sectionSize(i) for i in range(header.count())), 700)
+        self.assertGreater(header.sectionSize(header.count() - 1), 32)
+
+    def test_selection_shows_specific_failure(self):
+        from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
+        from src.CoordinateGeneration.monitoring.progress_model import (
+            CaseSnapshot, TaskSnapshot,
+        )
+        tab = MonitorTab()
+        self.addCleanup(tab._poller.shutdown)
+        snap = TaskSnapshot(task_id="T-FAIL", found_request=True, cases=[
+            CaseSnapshot("C1", status=FAILED, error_code="E1",
+                         error_message="第一项失败"),
+            CaseSnapshot("C2", status=FAILED, error_code="E2",
+                         error_message="第二项失败"),
+        ])
+        tab.on_snapshot(snap)
+        self.assertIn("C1", tab.lbl_error.text())
+        tab.table.selectRow(1)
+        self.assertIn("C2", tab.lbl_error.text())
+        self.assertIn("第二项失败", tab.lbl_error.text())
+
+    def test_recommendation_shows_relaxation_warning(self):
+        """推荐结果带降级警示时必须显式展示，正常结果不显示。"""
+        from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
+        tab = MonitorTab()
+        self.addCleanup(tab._poller.shutdown)
+        self.assertTrue(tab.lbl_reco_warning.isHidden())
+        payload = {
+            "generations": 2,
+            "stop_reason": "早停",
+            "pool_warnings": [
+                "第 2 段受禁区限制无法布设临时墩，已放宽为该段不布墩",
+                "间距极差容许值 10.00 m 无可行解，已自动放宽",
+            ],
+            "schemes": [{"label": "推荐方案", "reason": "力学好且墩最少",
+                         "pier_count": 8, "fitness": 0.85,
+                         "spacing_spread": 141.94, "indicators": {},
+                         "piers": []}],
+        }
+        tab.set_recommendation(payload)
+        self.assertFalse(tab.lbl_reco_warning.isHidden())
+        self.assertIn("自动放宽", tab.lbl_reco_warning.text())
+        self.assertIn("第 2 段", tab.lbl_reco_warning.text())
+        self.assertIn("10.00 m", tab.lbl_reco_warning.text())
+
+        payload["pool_warnings"] = []
+        tab.set_recommendation(payload)
+        self.assertTrue(tab.lbl_reco_warning.isHidden())
+
+        payload["pool_warnings"] = ["已放宽"]
+        tab.set_recommendation(payload)
+        tab._show_reco_placeholder("尚未开始自动优化", 0)
+        self.assertTrue(tab.lbl_reco_warning.isHidden())
 
 
 if __name__ == "__main__":

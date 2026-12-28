@@ -315,6 +315,58 @@ class TestHybridNoEmptyWideSegments(unittest.TestCase):
         self.assertTrue(solver.wide_empty_relaxed)
         self.assertTrue(solver._segment_has_alt())
         self.assertIn("无法布设临时墩", solver.column_hint)
+        self.assertTrue(solver.pool_warnings)
+        self.assertNotIn("每个可布墩区段均有临时墩", solver.pool_hint)
+        self.assertIn("已自动放宽", solver.pool_hint)
+        from src.CoordinateGeneration.grid_modeling.grid_model import pool_warnings
+        self.assertEqual(
+            pool_warnings({
+                "wide_empty_relaxed": True,
+                "empty_segments": [1],
+                "tol_relaxed": True,
+                "spacing_tol": 10.0,
+                "min_spread": 141.94,
+            }),
+            ["相邻支承间距极差容许值 10.00 m 无可行解，"
+             "已自动放宽（当前最优极差 141.94 m）",
+             "第 2 段受段宽、禁区或永久墩避让限制无法布设临时墩，"
+             "已放宽为该段不布墩"])
+
+    def test_relaxation_requires_confirmation_in_auto_mode(self):
+        """自动优化模式下遇到约束降级必须弹窗确认，选「否」不启动。"""
+        import tempfile
+        from unittest.mock import patch
+        from PyQt5.QtWidgets import QMessageBox
+        from src.CoordinateGeneration.grid_modeling import grid_widget
+        from src.CoordinateGeneration.grid_modeling.affine import AffineTransformer
+
+        grid = GridModel(0.0, -30.0, 100.0, 60.0, grid_size=1.0)
+        grid.affine = AffineTransformer(sx=1.0, sy=1.0, dx=0.0, dy=0.0)
+        for x, y in [(30.0, 15.8), (30.0, -15.8),
+                     (60.0, 15.8), (60.0, -15.8)]:
+            grid.add_permanent_pier(x, y)
+        tab = GridTab()
+        self.addCleanup(tab.close)
+        tab.grid = grid
+        tab.affine = grid.affine
+        tab.auto_optimize_enabled = True
+        tab.sp_nmin.setValue(1)
+        tab.sp_nmax.setValue(2)
+        tab.sp_pop.setValue(4)
+        tab.sp_spacing_tol.setValue(8.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(grid_widget.QMessageBox, "warning",
+                              return_value=QMessageBox.No) as warn, \
+                    patch.object(grid_widget, "export_analysis_request") as exp, \
+                    patch.object(grid_widget, "default_exchange_dir",
+                                 return_value=Path(tmp)):
+                tab.generate_initial_population()
+            self.assertTrue(warn.called)
+            self.assertIn("约束自动放宽", warn.call_args[0][2])
+            self.assertIn("已放宽为该段不布墩", warn.call_args[0][2])
+            self.assertFalse(exp.called)
+            self.assertIsNone(tab.solver)
+            self.assertIn("已取消", tab.lbl_info.text())
 
 
 class TestCandidateButtonHybridPool(unittest.TestCase):

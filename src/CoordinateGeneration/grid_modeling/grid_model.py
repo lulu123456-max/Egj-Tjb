@@ -508,6 +508,34 @@ def anchor_feasible_allocations(anchors, table, n_min, n_max,
     return cands, meta
 
 
+def pool_warnings(meta):
+    """将可行池自动降级标志转成面向用户的中文警示列表。
+
+    返回非空列表表示当前结果是在「放宽约束」下生成的，调用方必须显式
+    提示或要求用户确认，不得静默采用。
+    """
+    meta = meta or {}
+    out = []
+    if meta.get("adjusted"):
+        out.append("有效区域不足：最少列数已自动降为可行范围内的最小值")
+    if meta.get("tol_relaxed"):
+        tol = meta.get("spacing_tol")
+        spread = meta.get("min_spread")
+        tol_text = "无可行解" if tol is None else "{:.2f} m 无可行解".format(
+            float(tol))
+        spread_text = ("" if spread is None else
+                       "（当前最优极差 {:.2f} m）".format(float(spread)))
+        out.append("相邻支承间距极差容许值 {}，已自动放宽{}".format(
+            tol_text, spread_text))
+    if meta.get("wide_empty_relaxed"):
+        segs = meta.get("empty_segments") or []
+        names = "、".join("第 {} 段".format(int(i) + 1) for i in segs) or "部分区段"
+        out.append(
+            "{}受段宽、禁区或永久墩避让限制无法布设临时墩，"
+            "已放宽为该段不布墩".format(names))
+    return out
+
+
 def drop_conflicting_end_columns(xs, ys, grid, permanent_piers, min_spacing,
                                  tol=1e-4):
     """兜底策略 A：反复剔除与禁区/永久墩冲突的首列或末列，其余列保持原间距。"""
@@ -839,11 +867,15 @@ class GridModel:
             info["tol_relaxed"] = pool_meta["tol_relaxed"]
             info["wide_empty_relaxed"] = pool_meta["wide_empty_relaxed"]
             info["empty_segments"] = pool_meta["empty_segments"]
+            info["pool_warnings"] = pool_warnings(pool_meta)
+            pool_tail = ("注意：约束已自动放宽，详见警示"
+                         if info["pool_warnings"] else
+                         "每个可布墩区段均有临时墩")
             info["pool_hint"] = (
                 "可行布墩结构 {} 种（分段等距主选 {} 种 + 全枚举补充 {} 种，"
-                "每个可布墩区段均有临时墩）".format(
+                "{}）".format(
                     len(cands), pool_meta["scan_count"],
-                    pool_meta["enum_only"]))
+                    pool_meta["enum_only"], pool_tail))
             adjusted = bool(pool_meta["adjusted"])
             info["column_adjusted"] = adjusted
             if adjusted:

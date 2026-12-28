@@ -231,6 +231,9 @@ class TestOrchestratorAsync(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             solver = build_solver(max_gen=1, pop_size=6)
+            solver.pool_warnings = ["第 2 段已放宽为该段不布墩"]
+            solver.wide_empty_relaxed = True
+            solver._pool_meta = {"empty_segments": [1]}
             submit = make_mock_submit()
             finished = []
             ctrl = OptimizationController(
@@ -249,6 +252,11 @@ class TestOrchestratorAsync(unittest.TestCase):
             self.assertEqual(ctrl.state, STATE_FINISHED)
             self.assertEqual(len(finished), 1)
             self.assertEqual(len(finished[0]["schemes"]), 3)
+            self.assertEqual(
+                finished[0]["pool_warnings"], solver.pool_warnings)
+            self.assertTrue(
+                finished[0]["relaxation"]["wide_empty_relaxed"])
+            self.assertEqual(finished[0]["relaxation"]["empty_segments"], [1])
 
     def test_pause_blocks_next_generation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -301,7 +309,9 @@ class TestUIIntegration(unittest.TestCase):
         }
         window.monitor_tab.set_recommendation(payload)
         self.assertFalse(window.monitor_tab.reco_group.isHidden())
-        self.assertEqual(window.monitor_tab.reco_table.rowCount(), 3)
+        self.assertEqual(len(window.monitor_tab.reco_cards), 3)
+        self.assertEqual(window.monitor_tab.reco_compare.rowCount(), 6)
+        self.assertNotIn("推荐方案已写入", window.monitor_tab.lbl_reco_reason.text())
 
     def test_auto_submit_switches_monitor_to_new_generation(self):
         from src.CoordinateGeneration.main import JointWindow
@@ -364,7 +374,19 @@ class TestUIIntegration(unittest.TestCase):
         window.monitor_tab._poller.interval_ms = 100
         window.cb_mock_a.setChecked(True)
         self.assertFalse(window.b_detect_model.isEnabled())
-        self.assertEqual(window.lbl_midas.text(), "MIDAS：模拟模式（mock_a_side）")
+        self.assertEqual(window.cb_mock_a.text(), "程序模拟测试")
+        from PyQt5.QtWidgets import QLabel
+        self.assertEqual(
+            window.findChild(QLabel, "lbl_app_title").text(), "顶推临时支墩设计优化软件")
+        top_layout = window.lbl_midas.parentWidget().layout()
+        self.assertLess(top_layout.indexOf(window.lbl_midas),
+                        top_layout.indexOf(window.lbl_model))
+        self.assertTrue(window.lbl_midas.isHidden())
+        self.assertEqual(window.lbl_midas.text(), "")
+        self.assertIn("程序模拟测试", window.lbl_model.text())
+        window.cb_mock_a.setChecked(False)
+        self.assertFalse(window.lbl_midas.isHidden())
+        window.cb_mock_a.setChecked(True)
 
         m4_calls = []
         window._start_m4 = lambda *a, **k: (m4_calls.append(a), False)[1]
@@ -423,13 +445,29 @@ class TestUIIntegration(unittest.TestCase):
                 payload = json.loads(
                     ctrl.recommendation_path.read_text(encoding="utf-8"))
                 self.assertEqual(len(payload["schemes"]), 3)
-                self.assertEqual(window.monitor_tab.reco_table.rowCount(), 3)
+                self.assertEqual(len(window.monitor_tab.reco_cards), 3)
                 requests = list(Path(tmp).glob("AnalysisRequest_*.json"))
                 self.assertEqual(len(requests), 4)
                 for gen in range(1, 4):
                     self.assertTrue(
                         (Path(tmp) / request_filename(
                             ctrl.task_id_for_gen(gen))).is_file())
+
+    def test_top_progress_shows_deterministic_generation_progress(self):
+        from types import SimpleNamespace
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        self.assertFalse(hasattr(window.monitor_tab, "progress"))
+        window._update_auto_progress(STATE_IDLE)
+        self.assertEqual(window.progress_auto.value(), 0)
+        window._update_auto_progress(STATE_FINISHED)
+        self.assertEqual(window.progress_auto.value(), 100)
+        window._auto = SimpleNamespace(
+            state=STATE_WAIT_A, solver=SimpleNamespace(gen=4, max_gen=10))
+        window._update_auto_progress(STATE_WAIT_A)
+        self.assertEqual(window.progress_auto.value(), 30)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- 临时支墩优化 软件图标：矩形框表示桥梁俯视图，实心圆点表示墩位（白=永久墩，橙=临时墩） -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#1E4E79"/>
+  <rect x="44" y="70" width="168" height="116" rx="12" fill="none" stroke="#FFFFFF" stroke-width="12"/>
+  <!-- 永久墩（白色） -->
+  <circle cx="72" cy="98" r="10" fill="#FFFFFF"/>
+  <circle cx="72" cy="158" r="10" fill="#FFFFFF"/>
+  <!-- 临时墩（橙色） -->
+  <circle cx="109" cy="98" r="10" fill="#F5A623"/>
+  <circle cx="109" cy="158" r="10" fill="#F5A623"/>
+  <circle cx="146" cy="98" r="10" fill="#F5A623"/>
+  <circle cx="146" cy="158" r="10" fill="#F5A623"/>
+  <!-- 永久墩（白色） -->
+  <circle cx="183" cy="98" r="10" fill="#FFFFFF"/>
+  <circle cx="183" cy="158" r="10" fill="#FFFFFF"/>
+</svg>

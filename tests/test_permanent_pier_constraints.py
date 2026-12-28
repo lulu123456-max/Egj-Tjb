@@ -531,7 +531,7 @@ class TestGridTabCandidateRotation(unittest.TestCase):
         try:
             # 容许值放宽后有多种可行结构，用于验证重复点击轮换
             tab.sp_spacing_tol.setValue(8.0)
-            # 界面「最多 x 列数」应同时约束候选点位按钮
+            # 界面「最多临时墩列数」应同时约束候选点位按钮
             tab.sp_nmax.setValue(3)
             tab.b_random.click()
             xs_limited = sorted({round(x, 6) for x, _ in tab.candidate_points})
