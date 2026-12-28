@@ -414,7 +414,7 @@ class JointWindow(QWidget):
             self.lbl_mapi_key.setStyleSheet("")
         else:
             self.lbl_mapi_key.setText(
-                "MAPI Key：未找到，请先打开 MIDAS、打开模型并点 Apps > Connect"
+                "MAPI Key：未找到，请先打开 MIDAS 并点 Apps > Connect"
             )
             self.lbl_mapi_key.setToolTip(status.guidance)
             self.lbl_mapi_key.setStyleSheet("color: #b91c1c;")
