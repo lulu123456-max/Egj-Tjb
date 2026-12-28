@@ -789,6 +789,8 @@ class TestMonitorCards(unittest.TestCase):
             tab.watch("SOLO", d)
             self.assertTrue(tab.gen_row.isHidden())
             self.assertEqual(tab.cb_generation.count(), 0)
+            # 先在临时目录生命周期结束前停掉轮询，避免 Windows 上文件句柄占用导致清理报错
+            tab._poller.shutdown()
 
 
 if __name__ == "__main__":
