@@ -560,11 +560,18 @@ class GeneticSolver:
                 "已放宽为该段不布墩".format(names))
             self.column_hint = (self.column_hint + "；" + note
                                 if self.column_hint else note)
+        # 所有自动降级统一汇总为 pool_warnings，供弹窗确认与推荐结果警示透传
+        self.pool_warnings = [
+            part for part in self.column_hint.split("；") if part]
         if self.anchor_xs is not None:
+            pool_tail = ("注意：约束已自动放宽，详见警示"
+                         if self.pool_warnings else
+                         "每个可布墩区段均有临时墩")
             self.pool_hint = (
                 "可行布墩结构 {} 种（分段等距主选 {} 种 + 全枚举补充 {} 种，"
-                "每个可布墩区段均有临时墩）".format(
-                    self.structure_count, self.scan_count, self.enum_only))
+                "{}）".format(
+                    self.structure_count, self.scan_count, self.enum_only,
+                    pool_tail))
             if self.structure_count < self.pop_size:
                 self.diversity_hint = (
                     "可行结构少于种群规模 {}，相同布局仅提交一次 MIDAS 计算；"

@@ -10,12 +10,14 @@ import os
 from PyQt5.QtWidgets import QApplication
 
 _QSS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_theme.qss")
+_ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 
 def load_theme() -> str:
-    """读取 QSS 主题文本。"""
+    """读取 QSS 主题文本，并把 `__ASSETS__` 替换为图标目录的绝对路径。"""
     with open(_QSS_PATH, "r", encoding="utf-8") as handle:
-        return handle.read()
+        style = handle.read()
+    return style.replace("__ASSETS__", _ASSETS_DIR.replace("\\", "/"))
 
 
 def apply_theme(app: QApplication | None = None) -> str:

@@ -203,19 +203,19 @@ class GridTab(QWidget):
 
         def add_constraint(label_text, widget):
             caption = QLabel(label_text)
-            caption.setObjectName("lbl_step_hint")
+            caption.setObjectName("lbl_constraint")
             constraint_layout.addWidget(caption)
             constraint_layout.addWidget(widget)
 
         self.sp_nmin = QSpinBox()
         self.sp_nmin.setRange(1, 50)
         self.sp_nmin.setValue(3)
-        add_constraint("最少 x 列数", self.sp_nmin)
+        add_constraint("最少临时墩列数", self.sp_nmin)
 
         self.sp_nmax = QSpinBox()
         self.sp_nmax.setRange(1, 50)
         self.sp_nmax.setValue(8)
-        add_constraint("最多 x 列数", self.sp_nmax)
+        add_constraint("最多临时墩列数", self.sp_nmax)
 
         self.sp_spacing_tol = QDoubleSpinBox()
         self.sp_spacing_tol.setRange(0.0, 50.0)
@@ -497,12 +497,17 @@ class GridTab(QWidget):
         # ---- 高级参数独立窗口（非模态，不占用主界面布局）----
         dialog = QDialog(self)
         dialog.setObjectName("advanced_dialog")
-        dialog.setWindowTitle(
-            "高级参数设置 — 遗传算法 · 六项力学限值与权重")
+        dialog.setWindowTitle("高级参数设置")
         dialog.setModal(False)
         dialog_layout = QVBoxLayout(dialog)
         dialog_layout.setContentsMargins(14, 12, 14, 12)
         dialog_layout.setSpacing(10)
+
+        def adv_label(text):
+            label = QLabel(text)
+            label.setObjectName("lbl_adv_param")
+            return label
+
         advanced_layout = QHBoxLayout()
         advanced_layout.setSpacing(10)
         dialog_layout.addLayout(advanced_layout, 1)
@@ -519,32 +524,32 @@ class GridTab(QWidget):
         self.sp_pop.setRange(4, 500)
         self.sp_pop.setValue(16)
         self.sp_pop.setToolTip("每代个体（方案）数量，建议 16~20 以维持双目标前沿多样性")
-        ga_form.addRow("种群规模", self.sp_pop)
+        ga_form.addRow(adv_label("种群规模"), self.sp_pop)
 
         self.sp_maxgen = QSpinBox()
         self.sp_maxgen.setRange(1, 5000)
         self.sp_maxgen.setValue(200)
-        ga_form.addRow("最大迭代代数", self.sp_maxgen)
+        ga_form.addRow(adv_label("最大迭代代数"), self.sp_maxgen)
 
         self.sp_elite = QSpinBox()
         self.sp_elite.setRange(0, 100)
         self.sp_elite.setValue(2)
         self.sp_elite.setToolTip(
             "双目标精英：力学最优与支墩最少各保留 1 个（设为 1 时仅保力学最优）")
-        ga_form.addRow("精英保留数", self.sp_elite)
+        ga_form.addRow(adv_label("精英保留数"), self.sp_elite)
 
         self.sp_pc = QDoubleSpinBox()
         self.sp_pc.setRange(0.0, 1.0)
         self.sp_pc.setSingleStep(0.05)
         self.sp_pc.setValue(0.8)
-        ga_form.addRow("交叉概率", self.sp_pc)
+        ga_form.addRow(adv_label("交叉概率"), self.sp_pc)
 
         self.sp_pm = QDoubleSpinBox()
         self.sp_pm.setRange(0.0, 1.0)
         self.sp_pm.setSingleStep(0.05)
         self.sp_pm.setValue(0.2)
         self.sp_pm.setToolTip("y 与 x 两类变异各自以此概率触发")
-        ga_form.addRow("变异概率", self.sp_pm)
+        ga_form.addRow(adv_label("变异概率"), self.sp_pm)
 
         self.sp_sigma_y = QDoubleSpinBox()
         self.sp_sigma_y.setRange(0.0, 100.0)
@@ -555,7 +560,7 @@ class GridTab(QWidget):
         self.sp_sigma_y.setEnabled(False)
         self.sp_sigma_y.setToolTip(
             "Y 幅值固定为上方“支墩 Y 幅值 (±)”输入值时，Y 变异不生效")
-        ga_form_right.addRow("y 变异步长（已停用）", self.sp_sigma_y)
+        ga_form_right.addRow(adv_label("y 变异步长（已停用）"), self.sp_sigma_y)
 
         self.sp_sigma_x = QDoubleSpinBox()
         self.sp_sigma_x.setRange(0.0, 100.0)
@@ -563,13 +568,13 @@ class GridTab(QWidget):
         self.sp_sigma_x.setValue(3.0)
         self.sp_sigma_x.setSuffix(" m")
         self.sp_sigma_x.setToolTip("x 变异的高斯步长（改起点/终点/间距）")
-        ga_form_right.addRow("x 变异步长", self.sp_sigma_x)
+        ga_form_right.addRow(adv_label("x 变异步长"), self.sp_sigma_x)
 
         self.sp_seed = QSpinBox()
         self.sp_seed.setRange(-1, 2147483647)
         self.sp_seed.setValue(-1)
         self.sp_seed.setToolTip("-1 表示不固定随机种子（每次不同）")
-        ga_form_right.addRow("随机种子", self.sp_seed)
+        ga_form_right.addRow(adv_label("随机种子"), self.sp_seed)
 
         advanced_layout.addWidget(ga_group, 1)
 
@@ -583,15 +588,15 @@ class GridTab(QWidget):
         self.sp_penalty_big.setValue(10000.0)
         self.sp_penalty_big.setToolTip("任一力学指标超限时的惩罚倍率")
         penalty_row = QHBoxLayout()
-        penalty_row.addWidget(QLabel("超限惩罚系数"))
+        penalty_row.addWidget(adv_label("超限惩罚系数"))
         penalty_row.addWidget(self.sp_penalty_big)
         penalty_row.addStretch(1)
         fitness_layout.addLayout(penalty_row)
 
         metrics_grid = QGridLayout()
-        metrics_grid.addWidget(QLabel("力学指标"), 0, 0)
-        metrics_grid.addWidget(QLabel("限值 (MPa)"), 0, 1)
-        metrics_grid.addWidget(QLabel("权重"), 0, 2)
+        metrics_grid.addWidget(adv_label("力学指标"), 0, 0)
+        metrics_grid.addWidget(adv_label("限值 (MPa)"), 0, 1)
+        metrics_grid.addWidget(adv_label("权重"), 0, 2)
         self._fitness_metric_keys = []
         self._fitness_limit_boxes = {}
         self._fitness_weight_boxes = {}
@@ -614,7 +619,7 @@ class GridTab(QWidget):
             sp_weight.setValue(float(metric["weight"]))
             sp_weight.valueChanged.connect(self._on_weight_changed)
 
-            metrics_grid.addWidget(QLabel(name), row, 0)
+            metrics_grid.addWidget(adv_label(name), row, 0)
             metrics_grid.addWidget(sp_limit, row, 1)
             metrics_grid.addWidget(sp_weight, row, 2)
             self._fitness_weight_boxes[key] = sp_weight
@@ -831,6 +836,25 @@ class GridTab(QWidget):
 
     def status(self, message):
         self.lbl_info.setText(message)
+
+    def _confirm_relaxation(self, title, warnings):
+        """可行池自动降级时显式弹窗确认，用户选「否」返回 False。
+
+        自动优化模式下不再只写状态栏静默放宽；测试环境对 QMessageBox 的
+        空返回值按「确认」处理，显式选择 No 才取消。
+        """
+        if not warnings:
+            return True
+        detail = (
+            "本次可行布墩池触发了约束自动放宽：\n\n• " +
+            "\n• ".join(warnings) +
+            "\n\n该结果可能出现区段无临时墩或支承间距极差超限，"
+            "建议先检查禁布区域、研究区域与两点标定。\n是否仍按放宽结果继续？"
+        )
+        reply = QMessageBox.warning(
+            self, title, detail, QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No)
+        return reply != QMessageBox.No
 
     # ---------------- 框选区域显示 ----------------
     def _show_region(self):
@@ -1454,28 +1478,20 @@ class GridTab(QWidget):
                     (info.get("reason", "") + "\n") if info.get("reason") else ""),
             )
             return
+        warnings = list(info.get("pool_warnings") or [])
         if info.get("column_adjusted"):
-            QMessageBox.information(
-                self, "有效区域不足，已自动降列",
+            detail = (
                 "因永久墩避让与最小间距限制，候选点位列数已由至少 {} 列"
-                "自动降为 {} 列；如需更多列，请减小最小间距或调整永久墩位置。".format(
+                "自动降为 {} 列".format(
                     info.get("requested_min_count", self.sp_nmin.value()),
                     info.get("actual_min_count", 0)))
-        if info.get("wide_empty_relaxed"):
-            names = "、".join("第 {} 段".format(i + 1)
-                             for i in info.get("empty_segments", []))
-            QMessageBox.information(
-                self, "部分区段无法布设临时墩",
-                "{}受段宽、禁区或永久墩避让限制无法布设临时墩，"
-                "已放宽为该段不布墩；其余可布墩区段均保证有临时墩。".format(names))
-        if info.get("tol_relaxed"):
-            QMessageBox.information(
-                self, "间距差容许值已自动放宽",
-                "临时墩间距差容许值 {:.2f} m 无可行解，已按全线相邻支承"
-                "间距极差最小（{:.2f} m）输出方案，未牺牲「每个可布墩区段"
-                "均有临时墩」约束。".format(
-                    self.sp_spacing_tol.value(),
-                    info.get("support_spread", 0.0)))
+            if warnings and warnings[0].startswith("有效区域不足"):
+                warnings[0] = detail
+            else:
+                warnings.insert(0, detail)
+        if not self._confirm_relaxation("可行布墩约束已自动放宽", warnings):
+            self.status("已取消生成候选点位：请调整禁布区域、最小间距或间距容差")
+            return
 
         self._clear_candidate_items()
         self.candidate_points = points
@@ -1587,7 +1603,7 @@ class GridTab(QWidget):
 
         ga_params = self._collect_ga_params()
         if ga_params["n_min"] > ga_params["n_max"]:
-            QMessageBox.warning(self, "参数错误", "最少 x 列数不能大于最多 x 列数")
+            QMessageBox.warning(self, "参数错误", "最少临时墩列数不能大于最多临时墩列数")
             return
 
         try:
@@ -1608,20 +1624,13 @@ class GridTab(QWidget):
                 + "\n".join(solver.permanent_violations))
             return
 
-        # 有效区域不足自动降列 / 间距差容许值无解放宽 / 宽段被迫置空，均明确提示
-        n_adjusted = getattr(solver, "n_min_adjusted", False)
-        if (n_adjusted or getattr(solver, "spacing_tol_relaxed", False)
-                or getattr(solver, "wide_empty_relaxed", False)):
-            if n_adjusted:
-                title = "有效区域不足，已自动降列"
-            elif getattr(solver, "spacing_tol_relaxed", False):
-                title = "间距差容许值已自动放宽"
-            else:
-                title = "部分区段无法布墩，已自动放宽"
-            if self.auto_optimize_enabled:
-                self.status("{}：{}".format(title, solver.column_hint))
-            else:
-                QMessageBox.information(self, title, solver.column_hint)
+        # 有效区域不足自动降列 / 间距差容许值无解放宽 / 宽段被迫置空：
+        # 自动优化模式也必须显式确认，不再只写状态栏静默放宽
+        warnings = list(getattr(solver, "pool_warnings", []))
+        if warnings and not self._confirm_relaxation(
+                "可行布墩约束已自动放宽", warnings):
+            self.status("已取消生成初始种群：请调整禁布区域、最小间距或间距容差")
+            return
 
         # 任务号唯一化：避免多次生成互相覆盖，监控也能区分不同批次
         task_id = "TASK-GA-INIT-" + datetime.now().strftime("%Y%m%d-%H%M%S")

@@ -6,14 +6,15 @@ import math
 import os
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QRectF, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPen
+from PyQt5.QtCore import Qt, QRect, pyqtSignal
+from PyQt5.QtGui import QBrush, QColor, QPainter, QPen
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QComboBox, QFileDialog, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QMessageBox, QProgressBar, QPushButton,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QComboBox, QFileDialog, QFrame, QGroupBox, QHBoxLayout,
+    QHeaderView, QLabel, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+    QTableWidget, QTableWidgetItem, QScrollArea, QVBoxLayout, QWidget,
 )
 
+from ..optimization.config import default_fitness_config
 from .poller import ProgressPoller
 from .progress_model import (
     FAILED, QUEUED, RUNNING, SUCCESS, CaseSnapshot, TaskSnapshot,
@@ -21,61 +22,182 @@ from .progress_model import (
 )
 
 METRIC_LABELS = {
-    "guide_combined": "导梁组合应力",
-    "guide_shear": "导梁剪应力",
-    "arch_combined": "主拱组合应力",
-    "arch_shear": "主拱剪应力",
-    "tie_combined": "系梁组合应力",
-    "tie_shear": "系梁剪应力",
+    "guide_combined": "导梁组合",
+    "guide_shear": "导梁剪切",
+    "arch_combined": "主拱组合",
+    "arch_shear": "主拱剪切",
+    "tie_combined": "系梁组合",
+    "tie_shear": "系梁剪切",
 }
 
+C_OK = QColor(30, 142, 90)
+C_WARN = QColor(200, 120, 20)
+C_OVER = QColor(198, 40, 40)
+C_GRAY = QColor(120, 132, 145)
 
-class FitnessBarWidget(QWidget):
-    """当前批次适应度分布柱状图（B 方案：不做跨代收敛曲线）。"""
+# 布置简图配色（沿用工程蓝主题）
+S_BG = QColor("#F8FAFC")
+S_BORDER = QColor("#D8DEE6")
+S_DECK = QColor("#BFD4E8")
+S_CENTER = QColor("#E2E8EE")
+S_TEMP = QColor("#1E4E79")
+S_PERM = QColor("#52606D")
+S_MUTED = QColor("#7B8794")
+
+
+class FillHeaderView(QHeaderView):
+    """按表头/内容宽度等比伸展各列，使表格横向填满可用区域。"""
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Horizontal, parent)
+        self.setSectionResizeMode(QHeaderView.Interactive)
+        self.setStretchLastSection(False)
+        self.setMinimumSectionSize(28)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fill_width()
+
+    def _fill_width(self):
+        count = self.count()
+        available = self.width()
+        if not count or available <= 0:
+            return
+        hints = [max(self.sectionSizeHint(i), 28) for i in range(count)]
+        total = sum(hints)
+        ratio = available / total
+        widths = [max(int(hint * ratio), 28) for hint in hints]
+        diff = available - sum(widths)
+        if diff > 0:
+            for index in range(min(diff, count)):
+                widths[index] += 1
+        elif diff < 0:
+            for index in range(count - 1, -1, -1):
+                shrink = min(-diff, widths[index] - 28)
+                widths[index] -= shrink
+                diff += shrink
+                if diff >= 0:
+                    break
+        for index, width in enumerate(widths):
+            if self.sectionSize(index) != width:
+                self.resizeSection(index, width)
+
+
+class SchemeSketchWidget(QWidget):
+    """单个推荐方案的临时墩布置简图（俯视，按统一坐标域绘制便于对比）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._scores: list[float] = []
-        self.setMinimumHeight(150)
-        self.setAutoFillBackground(True)
+        self._scheme: dict | None = None
+        self._domain: tuple[float, float, float] | None = None
+        self._placeholder = "等待计算后显示布置简图"
+        self.setMinimumHeight(72)
+        self.setMaximumHeight(104)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
-    def set_scores(self, scores: list[float]):
-        self._scores = [s for s in scores if not math.isinf(s)]
+    def set_placeholder(self, message: str = "等待计算后显示布置简图"):
+        self._scheme = None
+        self._domain = None
+        self._placeholder = message
+        self.update()
+
+    def set_scheme(self, scheme: dict, domain=None):
+        self._scheme = scheme or None
+        self._domain = domain
         self.update()
 
     def paintEvent(self, _event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), self.palette().window())
-        if not self._scores:
-            painter.setPen(QPen(self.palette().mid(), 1))
-            painter.drawText(self.rect(), Qt.AlignCenter, "暂无可用适应度数据")
+        width, height = self.width(), self.height()
+        painter.fillRect(0, 0, width, height, S_BG)
+        painter.setPen(QPen(S_BORDER, 1))
+        painter.drawLine(0, 0, width, 0)
+
+        if not self._scheme:
+            painter.setPen(QPen(S_BORDER, 1, Qt.DashLine))
+            painter.drawRect(4, 4, width - 9, height - 9)
+            painter.setPen(QPen(S_MUTED, 1))
+            painter.drawText(
+                QRect(8, 8, width - 16, height - 16), Qt.AlignCenter,
+                self._placeholder,
+            )
             return
 
-        width = self.width()
-        height = self.height()
-        left, right, top, bottom = 40, 10, 18, 30
-        plot_w = max(width - left - right, 1)
-        plot_h = max(height - top - bottom, 1)
-        maximum = max(self._scores) or 1.0
-        n = len(self._scores)
-        slot = plot_w / n
-        bar_w = max(slot * 0.7, 1.0)
+        scheme = self._scheme
+        piers = [
+            p for p in (scheme.get("piers") or [])
+            if self._to_num(p.get("x")) is not None
+            and self._to_num(p.get("y")) is not None
+        ]
+        if not piers:
+            painter.setPen(QPen(S_MUTED, 1))
+            painter.drawText(
+                QRect(8, 8, width - 16, height - 16), Qt.AlignCenter,
+                "暂无布置点位数据",
+            )
+            return
 
-        pen = QPen(self.palette().mid(), 1)
-        painter.setPen(pen)
-        painter.drawLine(left, height - bottom, width - right, height - bottom)
-        painter.drawLine(left, top, left, height - bottom)
-        painter.drawText(2, top - 4, "{:.2f}".format(maximum))
-        painter.drawText(2, height - bottom + 12, "0.00")
+        left = 16
+        right = max(width - 10, left + 1)
+        top = 10
+        bottom = max(height - 26, top + 20)
+        plot_w = right - left
+        y_top = top + 6
+        y_bot = bottom - 6
+        y_center = (y_top + y_bot) // 2
 
-        brush = QBrush(QColor(40, 130, 200, 200))
-        painter.setBrush(brush)
-        painter.setPen(Qt.NoPen)
-        for index, score in enumerate(self._scores):
-            bar_h = (score / maximum) * plot_h if maximum else 0
-            x = left + index * slot + (slot - bar_w) / 2
-            y = height - bottom - bar_h
-            painter.drawRect(QRectF(x, y, bar_w, bar_h))
+        # 桥轴线与两排支墩基线
+        painter.setPen(QPen(S_CENTER, 1, Qt.DashLine))
+        painter.drawLine(left, y_center, right, y_center)
+        painter.setPen(QPen(S_DECK, 2))
+        painter.drawLine(left, y_top, right, y_top)
+        painter.drawLine(left, y_bot, right, y_bot)
+
+        # 统一 X 坐标域，三张简图可直接比较墩位疏密
+        xs = [float(p["x"]) for p in piers]
+        if self._domain:
+            x_lo, x_hi = self._domain[0], self._domain[1]
+        else:
+            x_lo, x_hi = min(xs), max(xs)
+        pad = max((x_hi - x_lo) * 0.04, 1.0)
+        span = max(x_hi - x_lo + 2 * pad, 1.0)
+        amp = max(abs(float(p["y"])) for p in piers) or 15.8
+        half_h = max((y_bot - y_top) // 2 - 4, 4)
+
+        for pier in piers:
+            px = int(round(left + (float(pier["x"]) - x_lo + pad) / span * plot_w))
+            py = int(round(y_center - float(pier["y"]) / amp * half_h))
+            is_perm = pier.get("pier_type") == "permanent"
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(S_PERM if is_perm else S_TEMP))
+            if is_perm:
+                painter.drawRect(px - 4, py - 4, 8, 8)
+            else:
+                painter.drawEllipse(px - 3, py - 3, 6, 6)
+
+        # 底部说明：X 列数、X 范围与全线相邻支承间距极差
+        spread = self._to_num(scheme.get("spacing_spread"))
+        spread_text = "—" if spread is None else "{:.2f}m".format(spread)
+        temp_xs = {
+            round(float(p["x"]), 3) for p in piers
+            if p.get("pier_type") != "permanent"
+        }
+        painter.setPen(QPen(S_MUTED, 1))
+        painter.drawText(
+            10, height - 24, width - 20, 18, Qt.AlignLeft | Qt.AlignVCenter,
+            "{}列 · X {:.0f}~{:.0f}m · 极差 {}".format(
+                len(temp_xs), min(xs), max(xs), spread_text),
+        )
+
+    @staticmethod
+    def _to_num(value):
+        if value is None:
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
 
 
 class MonitorTab(QWidget):
@@ -87,6 +209,7 @@ class MonitorTab(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._snapshot: TaskSnapshot | None = None
+        self._cases: list[CaseSnapshot] = []
         self._fitness_config: dict | None = None
         self._poller = ProgressPoller(interval_ms=2000)
         self._poller.snapshot_ready.connect(self.on_snapshot)
@@ -99,11 +222,22 @@ class MonitorTab(QWidget):
 
     # ---------------- 界面 ----------------
     def _setup_ui(self):
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 4, 6, 4)
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.NoFrame)
+        self._content = QWidget(self._scroll)
+        self._scroll.setWidget(self._content)
+        outer.addWidget(self._scroll)
+        root = QVBoxLayout(self._content)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(4)
 
         header = QHBoxLayout()
         header.addWidget(QLabel("监视任务"))
         self.cb_task = QComboBox()
+        self.cb_task.activated.connect(self._on_task_activated)
         header.addWidget(self.cb_task, 1)
         self.b_refresh = QPushButton("立即刷新")
         self.b_refresh.clicked.connect(self.refresh_now)
@@ -118,24 +252,29 @@ class MonitorTab(QWidget):
         self.b_enter_midas.clicked.connect(
             lambda: self.enter_midas_requested.emit())
         header.addWidget(self.b_enter_midas)
+        self.b_export = QPushButton("导出进度报告")
+        self.b_export.clicked.connect(self.export_report)
+        header.addWidget(self.b_export)
         root.addLayout(header)
 
         status_row = QHBoxLayout()
         self.lbl_status = QLabel("未选择任务")
-        self.lbl_status.setStyleSheet("font-weight: bold;")
+        self.lbl_status.setObjectName("lbl_status")
         status_row.addWidget(self.lbl_status)
         status_row.addStretch(1)
         self.lbl_counts = QLabel("")
         status_row.addWidget(self.lbl_counts)
         root.addLayout(status_row)
 
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        root.addWidget(self.progress)
+        self.lbl_warn = QLabel("")
+        self.lbl_warn.setWordWrap(True)
+        self.lbl_warn.setObjectName("lbl_error")
+        self.lbl_warn.setVisible(False)
+        root.addWidget(self.lbl_warn)
 
         # ---- 交换链路 ----
         link_group = QGroupBox("数据交换链路")
+        link_group.setObjectName("link_group")
         link_layout = QHBoxLayout(link_group)
         self.lbl_request = QLabel("请求：—")
         self.lbl_response = QLabel("响应：—")
@@ -145,57 +284,147 @@ class MonitorTab(QWidget):
             link_layout.addWidget(label, 1)
         root.addWidget(link_group)
 
-        # ---- 方案明细 ----
-        detail_group = QGroupBox("方案明细（六项力学指标 / 适应度 / 失败原因）")
+        # ---- 推荐方案（常驻主视觉：计算中占位卡片 + 进度 → 完成后三方案与比选）----
+        self.reco_group = QGroupBox("推荐方案")
+        self.reco_group.setObjectName("reco_group")
+        reco_layout = QVBoxLayout(self.reco_group)
+        reco_layout.setSpacing(8)
+
+        self.reco_status_widget = QWidget(self.reco_group)
+        reco_status_row = QHBoxLayout(self.reco_status_widget)
+        reco_status_row.setContentsMargins(0, 0, 0, 0)
+        self.lbl_reco_state = QLabel("尚未开始自动优化")
+        self.lbl_reco_state.setObjectName("lbl_reco_state")
+        reco_status_row.addWidget(self.lbl_reco_state)
+        reco_status_row.addStretch(1)
+        self.reco_progress = QProgressBar()
+        self.reco_progress.setObjectName("reco_progress")
+        self.reco_progress.setRange(0, 100)
+        self.reco_progress.setValue(0)
+        self.reco_progress.setFixedWidth(140)
+        self.reco_progress.setFixedHeight(10)
+        self.reco_progress.setTextVisible(False)
+        reco_status_row.addWidget(self.reco_progress)
+        reco_layout.addWidget(self.reco_status_widget)
+
+        self.lbl_reco_reason = QLabel("")
+        self.lbl_reco_reason.setWordWrap(True)
+        self.lbl_reco_reason.setObjectName("lbl_reco_reason")
+        reco_layout.addWidget(self.lbl_reco_reason)
+
+        self.lbl_reco_warning = QLabel("")
+        self.lbl_reco_warning.setWordWrap(True)
+        self.lbl_reco_warning.setObjectName("lbl_reco_warning")
+        self.lbl_reco_warning.setVisible(False)
+        reco_layout.addWidget(self.lbl_reco_warning)
+
+        # ---- 三张卡片：方案指标 + 理由 + 对应布置简图合为一张卡 ----
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(8)
+        self.reco_cards = []
+        self.scheme_sketches = []
+        for title_text in ("推荐方案", "力学最优", "支墩最少"):
+            card = QFrame(self.reco_group)
+            card.setObjectName("reco_card_placeholder")
+            card.setMinimumHeight(140)
+            card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(8, 4, 8, 4)
+            card_layout.setSpacing(2)
+            title = QLabel(title_text)
+            title.setObjectName("reco_card_title")
+            kpi = QLabel("等待计算")
+            kpi.setObjectName("reco_card_kpi")
+            kpi.setWordWrap(True)
+            reason = QLabel("")
+            reason.setObjectName("reco_card_reason")
+            reason.setWordWrap(True)
+            reason.setVisible(False)
+            sketch = SchemeSketchWidget(card)
+            card_layout.addWidget(title)
+            card_layout.addWidget(kpi)
+            card_layout.addWidget(reason)
+            card_layout.addWidget(sketch, 1)
+            cards_row.addWidget(card, 1)
+            self.reco_cards.append({
+                "frame": card, "title": title, "kpi": kpi, "reason": reason,
+                "sketch": sketch,
+            })
+            self.scheme_sketches.append(sketch)
+        reco_layout.addLayout(cards_row)
+        self.lbl_reco_legend = QLabel(
+            "布置简图（俯视）：○ 临时墩　■ 永久墩；三图共用同一 X 坐标域，便于对比墩位疏密")
+        self.lbl_reco_legend.setObjectName("lbl_step_hint")
+        reco_layout.addWidget(self.lbl_reco_legend)
+        root.addWidget(self.reco_group)
+
+        # ---- 两张表水平并排：左为六项指标比选，右为方案明细（增加纵向可见行数）----
+        self.tables_row = QHBoxLayout()
+        self.tables_row.setSpacing(8)
+
+        compare_group = QGroupBox("六项力学指标比选（MPa）")
+        compare_group.setObjectName("compare_group")
+        compare_layout = QVBoxLayout(compare_group)
+        self.lbl_reco_placeholder = QLabel(
+            "计算完成后自动显示三方案比选及六项力学指标余量")
+        self.lbl_reco_placeholder.setWordWrap(True)
+        self.lbl_reco_placeholder.setObjectName("lbl_reco_placeholder")
+        self.lbl_reco_placeholder.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        compare_layout.addWidget(self.lbl_reco_placeholder)
+
+        self.reco_compare = QTableWidget(0, 5)
+        self.reco_compare.setMinimumHeight(80)
+        self.reco_compare.setHorizontalHeaderLabels([
+            "力学指标 (MPa)", "限值", "推荐方案", "力学最优", "支墩最少",
+        ])
+        self.reco_compare.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.reco_compare.verticalHeader().setVisible(False)
+        self.reco_compare.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for column in (0, 1):
+            self.reco_compare.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeToContents)
+        for column in (2, 3, 4):
+            self.reco_compare.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.Stretch)
+        self.lbl_reco_limit_note = QLabel("")
+        self.lbl_reco_limit_note.setObjectName("lbl_step_hint")
+        compare_layout.addWidget(self.reco_compare)
+        compare_layout.addWidget(self.lbl_reco_limit_note)
+        compare_layout.addStretch(1)
+        self.tables_row.addWidget(compare_group, 1)
+
+        # ---- 方案明细：六项力学指标 (MPa) + 可行性 + 单 case 耗时 ----
+        detail_group = QGroupBox("方案明细")
+        detail_group.setObjectName("detail_group")
         detail_layout = QVBoxLayout(detail_group)
-        self.table = QTableWidget(0, 10)
+        self.table = QTableWidget(0, 14)
         self.table.setHorizontalHeaderLabels([
             "case_id", "状态", "代", "个体", "墩数",
-            "导梁组合", "导梁剪切", "主拱组合", "主拱剪切", "适应度",
+            "导梁组合", "导梁剪切", "主拱组合", "主拱剪切",
+            "系梁组合", "系梁剪切", "可行", "耗时(s)", "适应度",
         ])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.setHorizontalHeader(FillHeaderView(self.table))
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.table.setMinimumHeight(80)
+        self.table.itemSelectionChanged.connect(self._on_table_selection_changed)
         detail_layout.addWidget(self.table)
-        self.lbl_error = QLabel("失败原因：—")
+        self.lbl_error = QLabel("失败原因：无")
         self.lbl_error.setWordWrap(True)
+        self.lbl_error.setObjectName("lbl_error")
         detail_layout.addWidget(self.lbl_error)
-        root.addWidget(detail_group, 1)
+        self.tables_row.addWidget(detail_group, 1)
+        root.addLayout(self.tables_row, 1)
+        self._has_recommendation = False
+        self._show_reco_placeholder("尚未开始自动优化", 0)
 
-        # ---- 适应度分布 ----
-        chart_group = QGroupBox("当前批次适应度分布")
-        chart_layout = QVBoxLayout(chart_group)
-        self.chart = FitnessBarWidget()
-        chart_layout.addWidget(self.chart)
-        root.addWidget(chart_group)
-
-        # ---- 自动优化推荐方案（三方案） ----
-        self.reco_group = QGroupBox("推荐方案（力学好且墩最少 / 力学最优 / 支墩最少）")
-        reco_layout = QVBoxLayout(self.reco_group)
-        self.lbl_reco_reason = QLabel("")
-        self.lbl_reco_reason.setWordWrap(True)
-        reco_layout.addWidget(self.lbl_reco_reason)
-        self.reco_table = QTableWidget(0, 6)
-        self.reco_table.setHorizontalHeaderLabels([
-            "类型", "临时墩数", "适应度", "导梁组合", "主拱组合", "间距极差(m)",
-        ])
-        self.reco_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.reco_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.reco_table.verticalHeader().setVisible(False)
-        self.reco_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        reco_layout.addWidget(self.reco_table)
-        self.reco_group.setVisible(False)
-        root.addWidget(self.reco_group)
-
-        footer = QHBoxLayout()
-        self.lbl_warn = QLabel("")
-        self.lbl_warn.setWordWrap(True)
-        footer.addWidget(self.lbl_warn, 1)
-        self.b_export = QPushButton("导出进度报告")
-        self.b_export.clicked.connect(self.export_report)
-        footer.addWidget(self.b_export)
-        root.addLayout(footer)
+    def _on_task_activated(self, _index=0):
+        """用户从下拉框手动选择任务时才开始监视，避免启动时加载旧任务数据。"""
+        task_id = self.cb_task.currentText()
+        if task_id:
+            self.watch(task_id)
 
     def _refresh_task_combo(self):
         current = self.cb_task.currentText()
@@ -204,8 +433,6 @@ class MonitorTab(QWidget):
         self.cb_task.addItems(tasks)
         if current in tasks:
             self.cb_task.setCurrentText(current)
-        elif tasks:
-            self.watch(tasks[0])
 
     # ---------------- 控制 ----------------
     def watch(self, task_id: str, exchange_dir=None, fitness_config=None):
@@ -252,7 +479,6 @@ class MonitorTab(QWidget):
                 snapshot.total, snapshot.succeeded, snapshot.failed,
                 snapshot.running, snapshot.queued)
         )
-        self.progress.setValue(int(round(snapshot.progress * 100)))
         self.lbl_request.setText(
             "请求：{}".format(snapshot.request_path.name if snapshot.request_path else "未找到"))
         self.lbl_response.setText(
@@ -260,11 +486,48 @@ class MonitorTab(QWidget):
         self.lbl_update.setText("更新：{}".format(snapshot.scanned_at))
 
         self._fill_table(snapshot.cases)
-        scores = [case.score for case in snapshot.cases if case.status == SUCCESS]
-        self.chart.set_scores(scores)
+        if not self._has_recommendation:
+            self._update_reco_placeholder(snapshot)
         self.lbl_warn.setText("；".join(snapshot.warnings[:3]))
+        self.lbl_warn.setVisible(bool(snapshot.warnings))
+
+    def _show_reco_placeholder(self, message: str, percent: int = 0):
+        """未产出正式推荐时，在推荐区显示三张占位卡片与当前进度。"""
+        self._has_recommendation = False
+        self.lbl_reco_state.setText(message)
+        self.reco_progress.setValue(max(0, min(100, int(percent))))
+        self.reco_status_widget.setVisible(True)
+        self.lbl_reco_reason.setVisible(False)
+        self.lbl_reco_warning.setVisible(False)
+        self.lbl_reco_placeholder.setVisible(True)
+        self.reco_compare.setVisible(False)
+        self.lbl_reco_limit_note.setVisible(False)
+        kpi_text = "等待计算" if message.startswith("尚未") else "计算中…"
+        for card in self.reco_cards:
+            card["frame"].setObjectName("reco_card_placeholder")
+            card["frame"].style().unpolish(card["frame"])
+            card["frame"].style().polish(card["frame"])
+            card["kpi"].setText(kpi_text)
+            card["reason"].setText("")
+            card["reason"].setVisible(False)
+        for sketch in self.scheme_sketches:
+            sketch.set_placeholder("等待计算后显示布置简图")
+
+    def _update_reco_placeholder(self, snapshot: TaskSnapshot):
+        """按当前代快照刷新推荐区占位状态与进度。"""
+        done = snapshot.succeeded + snapshot.failed
+        percent = int(round(snapshot.progress * 100))
+        if snapshot.total == 0:
+            message = "尚未开始计算"
+        elif snapshot.progress < 1.0:
+            message = "当前代计算中 · 已完成 {} / {}（失败 {}）".format(
+                done, snapshot.total, snapshot.failed)
+        else:
+            message = "当前代计算完成 · 等待自动优化汇总推荐"
+        self._show_reco_placeholder(message, percent)
 
     def _fill_table(self, cases: list[CaseSnapshot]):
+        self._cases = list(cases)
         self.table.setRowCount(len(cases))
         for row, case in enumerate(cases):
             values = [
@@ -276,21 +539,43 @@ class MonitorTab(QWidget):
                 self._fmt_metric(case, "guide_shear"),
                 self._fmt_metric(case, "arch_combined"),
                 self._fmt_metric(case, "arch_shear"),
+                self._fmt_metric(case, "tie_combined"),
+                self._fmt_metric(case, "tie_shear"),
+                "是" if case.feasible else "否",
+                "—" if case.elapsed_s is None else "{:.1f}".format(case.elapsed_s),
                 case.display_score,
             ]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if column == 1:
                     color = {
-                        SUCCESS: QColor(30, 130, 70),
-                        FAILED: QColor(190, 50, 50),
-                        RUNNING: QColor(200, 130, 20),
-                        QUEUED: QColor(120, 120, 120),
+                        SUCCESS: C_OK,
+                        FAILED: C_OVER,
+                        RUNNING: C_WARN,
+                        QUEUED: C_GRAY,
                     }.get(case.status)
                     if color:
                         item.setForeground(QBrush(color))
+                elif column == 11 and case.status == SUCCESS:
+                    item.setForeground(QBrush(C_OK if case.feasible else C_OVER))
+                elif column == 13 and not math.isfinite(case.score):
+                    item.setForeground(QBrush(C_OVER))
                 self.table.setItem(row, column, item)
+        self._refresh_error_label()
 
+    def _on_table_selection_changed(self):
+        """选中某行时优先显示该 case 的失败原因，否则显示全部失败汇总。"""
+        self._refresh_error_label()
+
+    def _refresh_error_label(self):
+        cases = getattr(self, "_cases", [])
+        selected = self.table.selectionModel().selectedRows()
+        if selected and selected[0].row() < len(cases):
+            case = cases[selected[0].row()]
+            if case.error_message:
+                self.lbl_error.setText("失败原因（{}）：{} — {}".format(
+                    case.case_id, case.error_code or "", case.error_message))
+                return
         failures = [c for c in cases if c.status == FAILED and c.error_message]
         if failures:
             first = failures[0]
@@ -312,45 +597,111 @@ class MonitorTab(QWidget):
             return str(value)
 
     def set_recommendation(self, payload: dict):
-        """展示自动优化结束后的三方案推荐结果。"""
-        if not payload:
-            self.reco_group.setVisible(False)
+        """展示自动优化结束后的三方案卡片与六项指标比选（面向工程人员）。"""
+        schemes = (payload or {}).get("schemes", [])
+        if not schemes:
+            self._show_reco_placeholder("尚未开始自动优化", 0)
             return
-        schemes = payload.get("schemes", [])
-        main_reason = (schemes[0].get("reason") if schemes else "")
+        self._has_recommendation = True
+        self.reco_status_widget.setVisible(False)
+        self.lbl_reco_placeholder.setVisible(False)
+        self.lbl_reco_reason.setVisible(True)
+        self.reco_compare.setVisible(True)
+        self.lbl_reco_limit_note.setVisible(True)
         self.lbl_reco_reason.setText(
-            "共迭代 {} 代，终止原因：{}；{}；推荐方案已写入 {}".format(
+            "共迭代 {} 代，终止原因：{}。{}".format(
                 payload.get("generations", 0),
                 payload.get("stop_reason", "—"),
-                main_reason,
-                payload.get("recommendation_path", "推荐方案 JSON"),
+                schemes[0].get("reason", "") if schemes else "",
             )
         )
-        self.reco_table.setRowCount(len(schemes))
-        for row, scheme in enumerate(schemes):
-            indicators = scheme.get("indicators", {})
-            values = [
-                scheme.get("label", ""),
-                str(scheme.get("pier_count", "—")),
-                "{:.4f}".format(scheme.get("fitness", float("inf"))),
-                self._fmt_value(indicators.get("guide_combined")),
-                self._fmt_value(indicators.get("arch_combined")),
-                "{:.2f}".format(scheme.get("spacing_spread", 0.0)),
-            ]
-            for column, value in enumerate(values):
-                self.reco_table.setItem(row, column, QTableWidgetItem(value))
+        warnings = [w for w in (payload.get("pool_warnings") or []) if w]
+        if warnings:
+            self.lbl_reco_warning.setText(
+                "⚠ 本次结果在约束自动放宽下生成：" + "；".join(warnings))
+            self.lbl_reco_warning.setVisible(True)
+        else:
+            self.lbl_reco_warning.setText("")
+            self.lbl_reco_warning.setVisible(False)
+        for index, card in enumerate(self.reco_cards):
+            if index >= len(schemes):
+                card["frame"].setVisible(False)
+                continue
+            scheme = schemes[index]
+            card["frame"].setVisible(True)
+            card["frame"].setObjectName(
+                "reco_card_primary" if index == 0 else "reco_card")
+            card["frame"].style().unpolish(card["frame"])
+            card["frame"].style().polish(card["frame"])
+            card["title"].setText(scheme.get("label", ""))
+            fitness = scheme.get("fitness", float("inf"))
+            fit_text = "—" if not math.isfinite(fitness) else "{:.4f}".format(fitness)
+            card["kpi"].setText(
+                "临时墩：{} 个　适应度：{}　间距极差：{:.2f} m".format(
+                    scheme.get("pier_count", "—"), fit_text,
+                    float(scheme.get("spacing_spread") or 0.0)))
+            reason_text = scheme.get("reason", "")
+            card["reason"].setText(reason_text)
+            card["reason"].setVisible(bool(reason_text))
+
+        # 三张简图共用同一 X 坐标域，直观对比不同方案的墩位疏密
+        all_xs = [
+            float(p["x"]) for s in schemes for p in (s.get("piers") or [])
+            if SchemeSketchWidget._to_num(p.get("x")) is not None
+            and SchemeSketchWidget._to_num(p.get("y")) is not None
+        ]
+        domain = (min(all_xs), max(all_xs)) if all_xs else None
+        for index, sketch in enumerate(self.scheme_sketches):
+            if index >= len(schemes):
+                sketch.set_placeholder("暂无该方案布置数据")
+                continue
+            sketch.set_scheme(schemes[index], domain)
+
+        cfg = payload.get("fitness_config") or default_fitness_config()
+        metrics = cfg.get("metrics") or default_fitness_config()["metrics"]
+        self.reco_compare.setRowCount(len(metrics))
+        for row, metric in enumerate(metrics):
+            key = metric["key"]
+            name = metric.get("name", METRIC_LABELS.get(key, key))
+            limit = float(metric.get("limit_mpa", 0.0))
+            placeholder = metric.get("limit_source") == "placeholder"
+            self.reco_compare.setItem(
+                row, 0, QTableWidgetItem("{} (MPa)".format(name)))
+            self.reco_compare.setItem(
+                row, 1, QTableWidgetItem(
+                    "{:.1f}{}".format(limit, "（占位）" if placeholder else "")))
+            for column, scheme in enumerate(schemes, start=2):
+                value = self._to_float(
+                    (scheme.get("indicators") or {}).get(key))
+                if value is None:
+                    text, color = "—", C_GRAY
+                else:
+                    margin = limit - value
+                    text = "{:.1f}（余量 {:+.1f}）".format(value, margin)
+                    color = (C_OVER if margin < 0
+                             else C_WARN if value > 0.85 * limit else C_OK)
+                item = QTableWidgetItem(text)
+                item.setForeground(QBrush(color))
+                self.reco_compare.setItem(row, column, item)
+
+        if any(m.get("limit_source") == "placeholder" for m in metrics):
+            self.lbl_reco_limit_note.setText(
+                "注：标「占位」的限值为默认参考值，正式比选前请在「高级参数设置」中按设计条件确认。")
+        else:
+            self.lbl_reco_limit_note.setText("注：限值来自「高级参数设置」中的用户输入。")
         self.reco_group.setVisible(True)
 
     @staticmethod
-    def _fmt_value(value):
+    def _to_float(value):
         if value is None:
-            return "—"
+            return None
         if isinstance(value, dict):
             value = value.get("value")
         try:
-            return "{:.1f}".format(float(value))
+            number = float(value)
         except (TypeError, ValueError):
-            return str(value)
+            return None
+        return number if math.isfinite(number) else None
 
     def export_report(self):
         if self._snapshot is None:

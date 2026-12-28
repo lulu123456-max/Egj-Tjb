@@ -628,7 +628,10 @@ class TestStepButtonBinding(unittest.TestCase):
             dialog = tab._advanced_dialog
             self.assertFalse(dialog.isVisible())
             self.assertFalse(dialog.isModal())
-            self.assertIn("高级参数", dialog.windowTitle())
+            self.assertEqual(dialog.windowTitle(), "高级参数设置")
+            adv_labels = [w for w in dialog.findChildren(
+                grid_widget.QLabel, "lbl_adv_param")]
+            self.assertGreaterEqual(len(adv_labels), 17)
             # 高级参数控件全部收进独立窗口，不占主界面布局
             self.assertIs(tab.sp_pop.window(), dialog)
             for key in tab._fitness_metric_keys:

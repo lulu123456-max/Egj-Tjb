@@ -456,6 +456,18 @@ class OptimizationController(QObject):
             "stop_reason": reason,
             "fitness_rel_tol": self.fitness_rel_tol,
             "spacing_tol": getattr(self.solver, "spacing_tol", None),
+            "pool_warnings": list(getattr(self.solver, "pool_warnings", [])),
+            "relaxation": {
+                "n_min_adjusted": bool(
+                    getattr(self.solver, "n_min_adjusted", False)),
+                "wide_empty_relaxed": bool(
+                    getattr(self.solver, "wide_empty_relaxed", False)),
+                "tol_relaxed": bool(
+                    getattr(self.solver, "spacing_tol_relaxed", False)),
+                "empty_segments": list(
+                    (getattr(self.solver, "_pool_meta", None) or {})
+                    .get("empty_segments", [])),
+            },
             "fitness_config": self.fitness_config,
             "permanent_piers": self.permanent_piers,
             "schemes": [

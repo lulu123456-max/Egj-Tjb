@@ -15,7 +15,7 @@ from src.CoordinateGeneration.ui_theme import apply_theme  # noqa: E402
 configure_qt_environment()
 
 from PyQt5.QtCore import QThread, QTimer, pyqtSignal  # noqa: E402
-from PyQt5.QtGui import QFont  # noqa: E402
+from PyQt5.QtGui import QFont, QIcon  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel,
     QMessageBox, QProgressBar, QPushButton, QTabWidget, QVBoxLayout, QWidget,
@@ -24,7 +24,8 @@ from PyQt5.QtWidgets import (  # noqa: E402
 from src.CoordinateGeneration.grid_modeling.grid_widget import GridTab  # noqa: E402
 from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab  # noqa: E402
 from src.CoordinateGeneration.optimization.orchestrator import (  # noqa: E402
-    OptimizationController, STATE_FINISHED, STATE_FAILED, STATE_PAUSED,
+    OptimizationController, STATE_FINISHED, STATE_FAILED, STATE_IDLE,
+    STATE_PAUSED,
 )
 from src.midas_opt.launch_gui import (  # noqa: E402
     M4AutoRunner, MidasPrepareWorker, resolve_model_path,
@@ -115,14 +116,14 @@ class JointWindow(QWidget):
         top_bar.setObjectName("top_bar")
         top_layout = QHBoxLayout(top_bar)
         top_layout.setContentsMargins(12, 8, 12, 8)
-        title = QLabel("临时支墩布设与顶推优化")
+        title = QLabel("顶推临时支墩设计优化软件")
         title.setObjectName("lbl_app_title")
         top_layout.addWidget(title)
+        top_layout.addStretch(1)
         self.lbl_midas = QLabel("MIDAS：未准备")
         self.lbl_midas.setObjectName("lbl_midas")
         self.lbl_midas.setToolTip("显示 MIDAS 准备与连接状态")
         top_layout.addWidget(self.lbl_midas)
-        top_layout.addStretch(1)
         self.lbl_model = QLabel("正在检测 MIDAS 当前模型…")
         self.lbl_model.setObjectName("lbl_model")
         self.lbl_model.setToolTip(
@@ -135,9 +136,9 @@ class JointWindow(QWidget):
         )
         self.b_detect_model.clicked.connect(self._on_detect_model_clicked)
         top_layout.addWidget(self.b_detect_model)
-        self.cb_mock_a = QCheckBox("模拟 A 侧（mock，无需 MIDAS）")
+        self.cb_mock_a = QCheckBox("程序模拟测试")
         self.cb_mock_a.setToolTip(
-            "勾选后由 scripts/mock_a_side.py 在后台逐代模拟 A 侧响应，"
+            "勾选后由程序在后台逐代模拟 A 侧计算响应，"
             "用于无 MIDAS 环境下验证自动优化闭环；真实计算请取消勾选。"
         )
         self.cb_mock_a.toggled.connect(self._on_mock_toggled)
@@ -181,7 +182,8 @@ class JointWindow(QWidget):
         self.monitor_tab.snapshot_ready.connect(self._on_auto_snapshot)
         self.monitor_tab.enter_midas_requested.connect(
             self._on_enter_midas_requested)
-        self.setWindowTitle("临时支墩布设与顶推优化")
+        self.setWindowTitle("顶推临时支墩设计优化软件")
+        self.setWindowIcon(_app_icon())
         self.resize(1440, 900)
 
     def _set_model_message(self, message: str, tooltip: str | None = None):
@@ -208,6 +210,7 @@ class JointWindow(QWidget):
         self._model_poll_timer.stop()
         self._set_model_message(str(model), str(model))
         self.lbl_midas.setText("MIDAS：正在启动/打开模型…")
+        self.lbl_midas.setVisible(True)
         log_event("MIDAS 当前模型：{}，开始准备".format(model))
         self._refresh_model_controls()
         worker = MidasPrepareWorker(model, parent=self)
@@ -226,12 +229,14 @@ class JointWindow(QWidget):
     def _on_prepare_completed(self, _model_path: str):
         self._model_ready = True
         self.lbl_midas.setText("MIDAS：模型已打开")
+        self.lbl_midas.setVisible(True)
         self._refresh_model_controls()
         self._start_pending_task()
 
     def _on_prepare_failed(self, message: str):
         self._model_ready = False
         self.lbl_midas.setText("MIDAS：准备失败")
+        self.lbl_midas.setVisible(True)
         QMessageBox.warning(self, "MIDAS 自动准备失败", message)
 
     def _on_prepare_finished(self):
@@ -246,25 +251,29 @@ class JointWindow(QWidget):
         self.b_detect_model.setEnabled(
             not (mock_mode or self._m4_busy or preparing))
         if mock_mode:
-            self.lbl_midas.setText("MIDAS：模拟模式（mock_a_side）")
+            self.lbl_midas.setText("")
+            self.lbl_midas.setVisible(False)
 
     def _on_mock_toggled(self, checked: bool):
         if checked:
             self._model_poll_timer.stop()
-            self._set_model_message("模拟模式：不读取 MIDAS 模型")
-            self.lbl_midas.setText("MIDAS：模拟模式（mock_a_side）")
+            self._set_model_message("程序模拟测试：不读取 MIDAS 模型")
+            self.lbl_midas.setText("")
+            self.lbl_midas.setVisible(False)
         elif self._model_ready and self._model_path is not None:
             self._set_model_message(str(self._model_path))
             self.lbl_midas.setText("MIDAS：模型已打开")
+            self.lbl_midas.setVisible(True)
         else:
             self._set_model_message("正在检测 MIDAS 当前模型…")
             self.lbl_midas.setText("MIDAS：未准备")
+            self.lbl_midas.setVisible(True)
             if self._model_path is None:
                 QTimer.singleShot(0, self._poll_midas_model)
         self._refresh_model_controls()
 
     def _on_mock_failed(self, message: str):
-        log_event("模拟 A 侧失败：{}".format(message))
+        log_event("程序模拟测试失败：{}".format(message))
 
     def _on_mock_finished(self, worker: _MockSideWorker):
         if worker is self._mock_worker:
@@ -574,11 +583,22 @@ class JointWindow(QWidget):
         self.b_auto_stop.setEnabled(running or state == STATE_PAUSED)
         self.grid_tab.b_ga_init.setEnabled(
             not (self._m4_busy or running or state == STATE_PAUSED))
-        if running or state == STATE_PAUSED:
-            self.progress_auto.setRange(0, 0)
-        else:
-            self.progress_auto.setRange(0, 100)
+        self._update_auto_progress(state)
+
+    def _update_auto_progress(self, state=None):
+        """顶部全局进度条：按已完成代数 / 最大代数显示确定性进度。"""
+        state = state or (self._auto.state if self._auto is not None else STATE_IDLE)
+        self.progress_auto.setRange(0, 100)
+        if state == STATE_FINISHED:
+            self.progress_auto.setValue(100)
+            return
+        if self._auto is None or state in (STATE_IDLE, STATE_FAILED):
             self.progress_auto.setValue(0)
+            return
+        solver = self._auto.solver
+        max_gen = max(1, int(getattr(solver, "max_gen", 1) or 1))
+        done = max(0, min(int(getattr(solver, "gen", 0)) - 1, max_gen))
+        self.progress_auto.setValue(int(round(done / max_gen * 100)))
 
     def _on_auto_pause_clicked(self, checked: bool):
         if self._auto is None:
@@ -599,6 +619,7 @@ class JointWindow(QWidget):
             "自动优化第 {} 代回填 {} 个，最优 {:.4f}".format(
                 summary["gen"], summary["applied"], summary["best"])
         )
+        self._update_auto_progress()
 
     def _on_auto_finished(self, payload: dict):
         self._auto_timeout.stop()
@@ -659,9 +680,21 @@ class JointWindow(QWidget):
         super().closeEvent(event)
 
 
+def _app_icon():
+    """加载多尺寸软件图标（俯视图：矩形桥面 + 永久墩/临时墩圆点）。"""
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+    icon = QIcon()
+    for size in (16, 32, 48, 64, 128, 256):
+        path = os.path.join(base, "app_icon_{}.png".format(size))
+        if os.path.exists(path):
+            icon.addFile(path)
+    return icon
+
+
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName("临时支墩智能布置优化设计程序 — 合作开发版")
+    app.setApplicationName("顶推临时支墩设计优化软件")
+    app.setWindowIcon(_app_icon())
     app.setFont(QFont("Microsoft YaHei", 9))
     apply_theme(app)
 
