@@ -16,6 +16,9 @@ requests.post(base + "/doc/open", headers=headers, json={"Argument": r"D:\...\�
 
 Key 不写进仓库：优先环境变量 `MAPI_KEY`，其次注册表
 `HKCU\Software\MIDAS\CVLwNX_CH\CONNECTION\Key`。
+完整读取顺序是：显式参数 > 环境变量 `MAPI_KEY` > 注册表 > 本地文件
+`_mapi_key.txt`；空白值会继续尝试下一级。联调界面启动时只显示来源和脱敏
+后的 Key，不显示完整 Key；需要时点“刷新 MAPI Key”重新读取注册表。
 
 ### 方式 B：`midas-civil` Python 包
 
@@ -35,6 +38,14 @@ Key 不写进仓库：优先环境变量 `MAPI_KEY`，其次注册表
 联合调试界面（`src/CoordinateGeneration/main.py`）不再提供模型上传或文件选择；模型来源只认 MIDAS 当前活动窗口已打开的 `.mcb`（从 MIDAS 主窗口标题读取，MAPI 没有返回当前文件路径的接口）。MIDAS 未运行、没有打开模型、多个窗口无法确定当前活动模型时只提示，不读取最近项目或历史路径。监控页的“进入Midas”按钮只打开或前置 MIDAS，模型由用户在 MIDAS 中自行打开。
 
 检测到当前模型后，若发现没有已连接的 MAPI 客户端，程序会按现有流程申请一个临时 Key、启动独立 MIDAS 实例并打开该模型的干净副本，再把临时 Key 交给本次会话使用；原 MIDAS 窗口不关闭。直接运行 HTTP/CLI 脚本时仍遵循上面的连接前提。
+
+如果先打开了联调界面、之后才打开 MIDAS 并 Connect，可点“刷新 MAPI Key”重新读取，
+无需重启；如果上次准备 MIDAS 或 M4 因缺少 Key 失败，刷新后会再次尝试准备，
+并重新提交还没写回最终响应的 M4 任务。
+联调界面正常关闭时会自动删除注册表里的 `Key` 值（不删其他注册表项，也不改
+环境变量或 `_mapi_key.txt`）；下次运行前需要重新打开 MIDAS、打开模型并点
+`Apps > Connect`，再启动界面或点“刷新 MAPI Key”。如果关闭时后台任务仍在运行，
+界面会拒绝关闭，也不会提前删 Key。
 
 ## 3. HTTP 端点速查（已验证）
 

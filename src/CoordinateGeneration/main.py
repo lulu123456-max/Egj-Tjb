@@ -14,11 +14,12 @@ from src.CoordinateGeneration.ui_theme import apply_theme  # noqa: E402
 
 configure_qt_environment()
 
-from PyQt5.QtCore import QThread, QTimer, pyqtSignal  # noqa: E402
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal  # noqa: E402
 from PyQt5.QtGui import QFont, QIcon  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel,
-    QMessageBox, QProgressBar, QPushButton, QTabWidget, QVBoxLayout, QWidget,
+    QMessageBox, QProgressBar, QPushButton, QSizePolicy, QTabWidget,
+    QVBoxLayout, QWidget,
 )
 
 from src.CoordinateGeneration.grid_modeling.grid_widget import GridTab  # noqa: E402
@@ -30,7 +31,9 @@ from src.CoordinateGeneration.optimization.orchestrator import (  # noqa: E402
 from src.midas_opt.launch_gui import (  # noqa: E402
     M4AutoRunner, MidasPrepareWorker, resolve_model_path,
 )
+from src.midas_opt.config import clear_stored_mapi_key, inspect_mapi_key  # noqa: E402
 from src.midas_opt.contracts import Pier  # noqa: E402
+from src.midas_opt.exchange import response_filename  # noqa: E402
 from src.midas_opt.launch_geometry import ModelLaunchProfile  # noqa: E402
 from src.midas_opt.launch_stage_plan import (  # noqa: E402
     permanent_pier_warning as check_permanent_pier_warning,
@@ -41,6 +44,21 @@ from src.midas_opt.midas_desktop import (  # noqa: E402
 )
 from src.midas_opt.mct_doc import MctDocument  # noqa: E402
 from src.midas_opt.midas_session import log_event  # noqa: E402
+
+
+_STATUS_DOT_COLORS = {
+    "ok": "#0F9D76",
+    "warn": "#D98B1F",
+    "error": "#D14343",
+    "idle": "#A0AEC0",
+    "muted": "#8998AA",
+    "run": "#2672B8",
+}
+
+
+def _set_status_dot(label: QLabel, state: str):
+    color = _STATUS_DOT_COLORS.get(state, _STATUS_DOT_COLORS["idle"])
+    label.setStyleSheet("color: {};".format(color))
 
 
 class _MockSideWorker(QThread):
@@ -84,6 +102,8 @@ class JointWindow(QWidget):
         super().__init__(parent)
         self._pending_task = None
         self._prepare_worker: MidasPrepareWorker | None = None
+        self._last_m4_task: tuple[str, str] | None = None
+        self._m4_retry_pending = False
         self._m4_busy = False
         self._controller = M4AutoRunner(self)
         self._controller.failed.connect(self._on_m4_failed)
@@ -111,66 +131,170 @@ class JointWindow(QWidget):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
 
-        # ---- 应用顶栏：软件名 / MIDAS 状态 / 当前模型 / 检测与模拟开关 ----
-        top_bar = QFrame(self)
-        top_bar.setObjectName("top_bar")
-        top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(12, 8, 12, 8)
+        # ---- 品牌顶栏：标题、说明与模拟测试开关 ----
+        header = QFrame(self)
+        header.setObjectName("app_header")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 8, 14, 8)
+        header_layout.setSpacing(12)
+        logo_tile = QFrame(header)
+        logo_tile.setObjectName("logo_tile")
+        logo_tile.setFixedSize(46, 46)
+        logo_layout = QVBoxLayout(logo_tile)
+        logo_layout.setContentsMargins(4, 4, 4, 4)
+        logo = QLabel(logo_tile)
+        logo.setObjectName("lbl_app_logo")
+        logo.setPixmap(_app_icon().pixmap(38, 38))
+        logo.setAlignment(Qt.AlignCenter)
+        logo_layout.addWidget(logo)
+        header_layout.addWidget(logo_tile)
+
+        title_column = QVBoxLayout()
+        title_column.setSpacing(1)
         title = QLabel("顶推临时支墩设计优化软件")
         title.setObjectName("lbl_app_title")
-        top_layout.addWidget(title)
-        top_layout.addStretch(1)
-        self.lbl_midas = QLabel("MIDAS：未准备")
-        self.lbl_midas.setObjectName("lbl_midas")
-        self.lbl_midas.setToolTip("显示 MIDAS 准备与连接状态")
-        top_layout.addWidget(self.lbl_midas)
-        self.lbl_model = QLabel("正在检测 MIDAS 当前模型…")
-        self.lbl_model.setObjectName("lbl_model")
-        self.lbl_model.setToolTip(
-            "显示 MIDAS 当前打开的基础 .mcb 路径，不支持手工输入或选择文件。"
-        )
-        top_layout.addWidget(self.lbl_model, 1)
-        self.b_detect_model = QPushButton("重新检测 MIDAS 模型")
-        self.b_detect_model.setToolTip(
-            "读取 MIDAS 当前打开的模型；未打开时请先在 MIDAS 中打开模型。"
-        )
-        self.b_detect_model.clicked.connect(self._on_detect_model_clicked)
-        top_layout.addWidget(self.b_detect_model)
+        subtitle = QLabel("MIDAS Civil NX · 顶推过程自动建模与智能优化")
+        subtitle.setObjectName("lbl_app_subtitle")
+        title_column.addWidget(title)
+        title_column.addWidget(subtitle)
+        header_layout.addLayout(title_column)
+        header_layout.setAlignment(title_column, Qt.AlignVCenter)
+        header_layout.addStretch(1)
+
+        mock_chip = QFrame(header)
+        mock_chip.setObjectName("header_chip")
+        mock_chip.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        mock_layout = QHBoxLayout(mock_chip)
+        mock_layout.setContentsMargins(10, 5, 12, 5)
         self.cb_mock_a = QCheckBox("程序模拟测试")
         self.cb_mock_a.setToolTip(
             "勾选后由程序在后台逐代模拟 A 侧计算响应，"
             "用于无 MIDAS 环境下验证自动优化闭环；真实计算请取消勾选。"
         )
         self.cb_mock_a.toggled.connect(self._on_mock_toggled)
-        top_layout.addWidget(self.cb_mock_a)
-        root.addWidget(top_bar)
+        mock_layout.addWidget(self.cb_mock_a)
+        header_layout.addWidget(mock_chip, 0, Qt.AlignVCenter)
+        root.addWidget(header)
 
-        # ---- 全局进度条：自动优化状态 + 进度 + 暂停 / 停止 ----
-        status_bar = QFrame(self)
-        status_bar.setObjectName("status_bar")
-        status_layout = QHBoxLayout(status_bar)
-        status_layout.setContentsMargins(12, 5, 12, 5)
+        # ---- 状态卡：当前模型 / 连接凭据 / 自动优化 ----
+        deck = QHBoxLayout()
+        deck.setSpacing(10)
+
+        model_card = QFrame(self)
+        model_card.setObjectName("status_card")
+        model_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        model_layout = QVBoxLayout(model_card)
+        model_layout.setContentsMargins(12, 6, 12, 6)
+        model_layout.setSpacing(2)
+        model_head = QHBoxLayout()
+        model_head.setSpacing(6)
+        caption = QLabel("当前模型")
+        caption.setObjectName("card_caption")
+        model_head.addWidget(caption)
+        self.dot_model = QLabel("●")
+        self.dot_model.setObjectName("status_dot")
+        self.dot_model.setFixedWidth(12)
+        self.dot_model.setAlignment(Qt.AlignCenter)
+        model_head.addWidget(self.dot_model)
+        model_head.addStretch(1)
+        self.b_detect_model = QPushButton("重新检测 MIDAS 模型")
+        self.b_detect_model.setToolTip(
+            "读取 MIDAS 当前打开的模型；未打开时请先在 MIDAS 中打开模型。"
+        )
+        self.b_detect_model.clicked.connect(self._on_detect_model_clicked)
+        model_head.addWidget(self.b_detect_model)
+        model_layout.addLayout(model_head)
+        self.lbl_midas = QLabel("MIDAS：未准备")
+        self.lbl_midas.setObjectName("lbl_midas")
+        self.lbl_midas.setToolTip("显示 MIDAS 准备与连接状态")
+        model_layout.addWidget(self.lbl_midas)
+        self.lbl_model = QLabel("正在检测 MIDAS 当前模型…")
+        self.lbl_model.setObjectName("lbl_model")
+        self.lbl_model.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_model.setToolTip(
+            "显示 MIDAS 当前打开的基础 .mcb 路径，不支持手工输入或选择文件。"
+        )
+        model_layout.addWidget(self.lbl_model)
+        deck.addWidget(model_card, 5)
+
+        key_card = QFrame(self)
+        key_card.setObjectName("status_card")
+        key_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        key_layout = QVBoxLayout(key_card)
+        key_layout.setContentsMargins(12, 6, 12, 6)
+        key_layout.setSpacing(2)
+        key_head = QHBoxLayout()
+        key_head.setSpacing(6)
+        caption = QLabel("连接凭据")
+        caption.setObjectName("card_caption")
+        key_head.addWidget(caption)
+        self.dot_key = QLabel("●")
+        self.dot_key.setObjectName("status_dot")
+        self.dot_key.setFixedWidth(12)
+        self.dot_key.setAlignment(Qt.AlignCenter)
+        key_head.addWidget(self.dot_key)
+        key_head.addStretch(1)
+        self.b_refresh_mapi_key = QPushButton("刷新 MAPI Key")
+        self.b_refresh_mapi_key.setToolTip(
+            "重新读取 MIDAS 写入的 Key；如果刚才准备或 M4 失败，会重新尝试。"
+        )
+        self.b_refresh_mapi_key.clicked.connect(self._on_refresh_mapi_key)
+        key_head.addWidget(self.b_refresh_mapi_key)
+        key_layout.addLayout(key_head)
+        self.lbl_mapi_key = QLabel("MAPI Key：检查中…")
+        self.lbl_mapi_key.setObjectName("lbl_mapi_key")
+        self.lbl_mapi_key.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_mapi_key.setToolTip(
+            "程序会自动读取 MIDAS 写入的 Key；这里只显示脱敏信息。"
+            "正常关闭程序时会删除注册表中的 Key，下次运行前请重新打开 MIDAS 并 Connect。"
+        )
+        key_layout.addWidget(self.lbl_mapi_key)
+        key_hint = QLabel("仅显示脱敏信息 · 正常退出会清理注册表 Key")
+        key_hint.setObjectName("lbl_card_hint")
+        key_layout.addWidget(key_hint)
+        deck.addWidget(key_card, 4)
+
+        auto_card = QFrame(self)
+        auto_card.setObjectName("status_card")
+        auto_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        auto_layout = QVBoxLayout(auto_card)
+        auto_layout.setContentsMargins(12, 6, 12, 6)
+        auto_layout.setSpacing(2)
+        auto_head = QHBoxLayout()
+        auto_head.setSpacing(6)
+        caption = QLabel("优化状态")
+        caption.setObjectName("card_caption")
+        auto_head.addWidget(caption)
+        self.dot_auto = QLabel("●")
+        self.dot_auto.setObjectName("status_dot")
+        self.dot_auto.setFixedWidth(12)
+        self.dot_auto.setAlignment(Qt.AlignCenter)
+        auto_head.addWidget(self.dot_auto)
+        auto_head.addStretch(1)
+        self.b_auto_pause = QPushButton("暂停自动优化")
+        self.b_auto_pause.setCheckable(True)
+        self.b_auto_pause.setEnabled(False)
+        self.b_auto_pause.clicked.connect(self._on_auto_pause_clicked)
+        auto_head.addWidget(self.b_auto_pause)
+        self.b_auto_stop = QPushButton("停止自动优化")
+        self.b_auto_stop.setEnabled(False)
+        self.b_auto_stop.clicked.connect(self._on_auto_stop_clicked)
+        auto_head.addWidget(self.b_auto_stop)
+        auto_layout.addLayout(auto_head)
         self.lbl_auto_state = QLabel("自动优化：未开始")
         self.lbl_auto_state.setObjectName("lbl_auto_state")
-        status_layout.addWidget(self.lbl_auto_state)
+        auto_layout.addWidget(self.lbl_auto_state)
         self.progress_auto = QProgressBar(self)
         self.progress_auto.setRange(0, 100)
         self.progress_auto.setValue(0)
         self.progress_auto.setTextVisible(False)
         self.progress_auto.setFixedHeight(8)
-        status_layout.addWidget(self.progress_auto, 1)
-        self.b_auto_pause = QPushButton("暂停自动优化")
-        self.b_auto_pause.setCheckable(True)
-        self.b_auto_pause.setEnabled(False)
-        self.b_auto_pause.clicked.connect(self._on_auto_pause_clicked)
-        status_layout.addWidget(self.b_auto_pause)
-        self.b_auto_stop = QPushButton("停止自动优化")
-        self.b_auto_stop.setEnabled(False)
-        self.b_auto_stop.clicked.connect(self._on_auto_stop_clicked)
-        status_layout.addWidget(self.b_auto_stop)
-        root.addWidget(status_bar)
+        auto_layout.addWidget(self.progress_auto)
+        deck.addWidget(auto_card, 4)
+        root.addLayout(deck)
 
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("workspace_tabs")
         self.grid_tab = GridTab()
         self.grid_tab.auto_optimize_enabled = True
         self.monitor_tab = MonitorTab()
@@ -185,6 +309,9 @@ class JointWindow(QWidget):
         self.setWindowTitle("顶推临时支墩设计优化软件")
         self.setWindowIcon(_app_icon())
         self.resize(1440, 900)
+        self._refresh_mapi_key_status(announce=False)
+        self._update_model_dot()
+        _set_status_dot(self.dot_auto, "idle")
 
     def _set_model_message(self, message: str, tooltip: str | None = None):
         self.lbl_model.setText(message)
@@ -231,12 +358,18 @@ class JointWindow(QWidget):
         self.lbl_midas.setText("MIDAS：模型已打开")
         self.lbl_midas.setVisible(True)
         self._refresh_model_controls()
+        self._refresh_mapi_key_status(announce=False)
         self._start_pending_task()
+        if self._m4_retry_pending:
+            self._m4_retry_pending = False
+            self._retry_unfinished_m4_task()
 
     def _on_prepare_failed(self, message: str):
         self._model_ready = False
         self.lbl_midas.setText("MIDAS：准备失败")
         self.lbl_midas.setVisible(True)
+        self._refresh_mapi_key_status(announce=False)
+        self._update_model_dot()
         QMessageBox.warning(self, "MIDAS 自动准备失败", message)
 
     def _on_prepare_finished(self):
@@ -253,6 +386,78 @@ class JointWindow(QWidget):
         if mock_mode:
             self.lbl_midas.setText("")
             self.lbl_midas.setVisible(False)
+        self._update_model_dot()
+
+    def _update_model_dot(self):
+        if self.cb_mock_a.isChecked():
+            state = "muted"
+        elif "失败" in self.lbl_midas.text():
+            state = "error"
+        elif self._model_ready:
+            state = "ok"
+        elif self._preparing_model():
+            state = "warn"
+        else:
+            state = "idle"
+        _set_status_dot(self.dot_model, state)
+
+    def _refresh_mapi_key_status(self, announce: bool = True):
+        status = inspect_mapi_key()
+        _set_status_dot(self.dot_key, "ok" if status.available else "error")
+        if status.available:
+            self.lbl_mapi_key.setText(
+                f"MAPI Key：已找到（{status.source_label}，{status.masked_key}）"
+            )
+            self.lbl_mapi_key.setToolTip(
+                "程序会自动使用这个 Key，不需要手工填写。"
+            )
+            self.lbl_mapi_key.setStyleSheet("")
+        else:
+            self.lbl_mapi_key.setText(
+                "MAPI Key：未找到，请先打开 MIDAS 并点 Apps > Connect"
+            )
+            self.lbl_mapi_key.setToolTip(status.guidance)
+            self.lbl_mapi_key.setStyleSheet("color: #b91c1c;")
+            if announce:
+                QMessageBox.warning(self, "未找到 MAPI Key", status.guidance)
+        return status
+
+    def _has_unfinished_m4_task(self) -> bool:
+        if self._last_m4_task is None:
+            return False
+        task_id, exchange_dir = self._last_m4_task
+        response = Path(exchange_dir) / response_filename(task_id)
+        return not response.is_file()
+
+    def _retry_unfinished_m4_task(self) -> bool:
+        if self._m4_busy or self._controller.busy or self.cb_mock_a.isChecked():
+            return False
+        if not self._model_ready or not self._has_unfinished_m4_task():
+            return False
+        task_id, exchange_dir = self._last_m4_task
+        self.monitor_tab.watch(
+            task_id, exchange_dir, self.grid_tab._collect_fitness_config()
+        )
+        return self._start_m4(task_id, exchange_dir)
+
+    def _on_refresh_mapi_key(self):
+        status = self._refresh_mapi_key_status(announce=True)
+        if not status.available or self.cb_mock_a.isChecked():
+            return
+        if self._m4_busy or self._controller.busy:
+            return
+        if not self._model_ready:
+            self._m4_retry_pending = (
+                self._m4_retry_pending or self._has_unfinished_m4_task()
+            )
+            if self._model_path is not None:
+                if not self._preparing_model():
+                    self._start_midas_preparation(self._model_path)
+            else:
+                self._poll_midas_model(show_prompt=False)
+            return
+        if self._has_unfinished_m4_task():
+            self._retry_unfinished_m4_task()
 
     def _on_mock_toggled(self, checked: bool):
         if checked:
@@ -328,6 +533,7 @@ class JointWindow(QWidget):
                 return False
             self._set_model_message(status.message)
             self.lbl_midas.setText("MIDAS：未准备")
+            self._update_model_dot()
             if show_prompt:
                 QMessageBox.information(
                     self, "等待 MIDAS 模型",
@@ -340,6 +546,7 @@ class JointWindow(QWidget):
         if self._model_ready and self._model_path == path:
             self._set_model_message(str(path), str(path))
             self.lbl_midas.setText("MIDAS：模型已打开")
+            self._update_model_dot()
             self._model_poll_timer.stop()
             return True
         if not self._preparing_model():
@@ -360,6 +567,7 @@ class JointWindow(QWidget):
         log_event(action.message)
         if not self._model_ready:
             self.lbl_midas.setText("MIDAS：{}".format(action.message))
+            self._update_model_dot()
             if self._model_path is None:
                 self._set_model_message(action.message)
         if self._model_path is None and not self.cb_mock_a.isChecked():
@@ -441,6 +649,7 @@ class JointWindow(QWidget):
         started = self._controller.start(task_id, exchange_dir, model)
         if started:
             self._pending_task = None
+            self._last_m4_task = (str(task_id), str(exchange_dir))
         return started
 
     def _on_population_exported(self, task_id: str, exchange_dir: str):
@@ -573,6 +782,13 @@ class JointWindow(QWidget):
 
     def _on_auto_state(self, state: str, message: str):
         self.lbl_auto_state.setText("自动优化：{}".format(message))
+        dot_state = {
+            STATE_IDLE: "idle",
+            STATE_FINISHED: "ok",
+            STATE_FAILED: "error",
+            STATE_PAUSED: "warn",
+        }.get(state, "run")
+        _set_status_dot(self.dot_auto, dot_state)
         running = self._auto is not None and self._auto.is_running()
         self.b_auto_pause.setEnabled(running or state == STATE_PAUSED)
         self.b_auto_pause.blockSignals(True)
@@ -613,6 +829,7 @@ class JointWindow(QWidget):
             self._auto.stop()
         self._auto_timeout.stop()
         self._pending_task = None
+        self._m4_retry_pending = False
 
     def _on_auto_generation_done(self, summary: dict):
         log_event(
@@ -677,6 +894,11 @@ class JointWindow(QWidget):
             return
         self._model_poll_timer.stop()
         self.monitor_tab._poller.shutdown()
+        try:
+            if not clear_stored_mapi_key():
+                log_event("关闭程序时删除注册表 MAPI Key 失败")
+        except Exception as exc:  # noqa: BLE001 - 退出清理不能阻塞关闭
+            log_event(f"关闭程序时删除注册表 MAPI Key 失败：{exc}")
         super().closeEvent(event)
 
 
