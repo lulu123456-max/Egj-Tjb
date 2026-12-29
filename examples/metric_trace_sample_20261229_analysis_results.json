@@ -1,0 +1,53 @@
+[
+  {
+    "case_id": "G0000_I001",
+    "status": "success",
+    "mechanics": {
+      "guide_beam": {
+        "combined_stress_max_abs_mpa": {
+          "value": 225.0,
+          "critical_stage": 11,
+          "critical_section": "6733"
+        },
+        "shear_stress_max_abs_mpa": {
+          "value": 97.2,
+          "critical_stage": 11,
+          "critical_section": "6825"
+        }
+      },
+      "main_girder": {
+        "main_arch": {
+          "combined_stress_max_abs_mpa": {
+            "value": 60.0,
+            "critical_stage": 18,
+            "critical_section": "5543"
+          },
+          "shear_stress_max_abs_mpa": {
+            "value": 27.3,
+            "critical_stage": 17,
+            "critical_section": "5100"
+          }
+        },
+        "tie_beam": {
+          "combined_stress_max_abs_mpa": {
+            "value": 172.0,
+            "critical_stage": 18,
+            "critical_section": "6786"
+          },
+          "shear_stress_max_abs_mpa": {
+            "value": 92.1,
+            "critical_stage": 20,
+            "critical_section": "6288"
+          }
+        }
+      }
+    },
+    "analysis_info": {
+      "stage_count": 22,
+      "model_rebuild_success": true,
+      "solver": "MIDAS Civil NX",
+      "runtime_seconds": 310.66
+    },
+    "error": null
+  }
+]
