@@ -301,6 +301,8 @@ class JointWindow(QWidget):
         self.tabs.addTab(self.grid_tab, "① 建模与坐标生成")
         self.tabs.addTab(self.monitor_tab, "② 数据交换与计算进度")
         root.addWidget(self.tabs, 1)
+        # 启动时载入最近一次保存的推荐结果，便于直接查看三方案并导出坐标
+        self.monitor_tab.load_latest_recommendation()
 
         self.grid_tab.population_exported.connect(self._on_population_exported)
         self.monitor_tab.snapshot_ready.connect(self._on_auto_snapshot)
@@ -821,8 +823,10 @@ class JointWindow(QWidget):
             return
         if checked:
             self._auto.pause()
+            self.monitor_tab.freeze_polling()
         else:
             self._auto.resume()
+            self.monitor_tab.resume_polling()
 
     def _on_auto_stop_clicked(self):
         if self._auto is not None:
@@ -830,6 +834,7 @@ class JointWindow(QWidget):
         self._auto_timeout.stop()
         self._pending_task = None
         self._m4_retry_pending = False
+        self.monitor_tab.freeze_polling()
 
     def _on_auto_generation_done(self, summary: dict):
         log_event(
@@ -840,6 +845,7 @@ class JointWindow(QWidget):
 
     def _on_auto_finished(self, payload: dict):
         self._auto_timeout.stop()
+        self.monitor_tab.freeze_polling()
         payload["recommendation_path"] = str(self._auto.recommendation_path)
         self.monitor_tab.set_recommendation(payload)
         schemes = payload.get("schemes", [])
@@ -858,6 +864,7 @@ class JointWindow(QWidget):
 
     def _on_auto_failed(self, message: str):
         self._auto_timeout.stop()
+        self.monitor_tab.freeze_polling()
         log_event("自动优化失败：{}".format(message))
         QMessageBox.warning(self, "自动优化已停止", message)
 

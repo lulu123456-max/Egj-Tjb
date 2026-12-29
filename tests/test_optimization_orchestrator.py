@@ -313,6 +313,39 @@ class TestUIIntegration(unittest.TestCase):
         self.assertEqual(window.monitor_tab.reco_compare.rowCount(), 6)
         self.assertNotIn("推荐方案已写入", window.monitor_tab.lbl_reco_reason.text())
 
+    def test_terminal_auto_states_freeze_monitor_polling(self):
+        """优化完成 / 失败 / 暂停 / 停止后停止监控页轮询，更新时间不再跳动。"""
+        from unittest import mock
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        with mock.patch.object(window.monitor_tab, "freeze_polling") as freeze, \
+                mock.patch.object(window.monitor_tab, "resume_polling") as resume:
+            window._auto = mock.Mock()
+            window._auto_timeout = mock.Mock()
+
+            window._on_auto_pause_clicked(True)
+            freeze.assert_called_once()
+            freeze.reset_mock()
+            window._on_auto_pause_clicked(False)
+            resume.assert_called_once()
+
+            window._on_auto_stop_clicked()
+            freeze.assert_called_once()
+            freeze.reset_mock()
+
+            with mock.patch("src.CoordinateGeneration.main.QMessageBox.warning"):
+                window._on_auto_failed("模拟失败")
+            freeze.assert_called_once()
+            freeze.reset_mock()
+
+            window._auto.recommendation_path = "exports/Recommended_X.json"
+            with mock.patch("src.CoordinateGeneration.main.QMessageBox.information"):
+                window._on_auto_finished(
+                    {"generations": 1, "stop_reason": "测试", "schemes": []})
+            freeze.assert_called_once()
+
     def test_auto_submit_switches_monitor_to_new_generation(self):
         from src.CoordinateGeneration.main import JointWindow
 

@@ -128,6 +128,25 @@ class ProgressPoller(QObject):
         self._exchange_dir = None
         self._scanning = False
 
+    def freeze(self, task_id: str | None = None):
+        """暂停定时扫描但保留当前监视目标（任务已完成或优化已终止）。
+
+        与 stop() 不同，冻结期间在途扫描的结果仍会回调，界面保留最后一份
+        快照；「更新时间」因此停在最后一次扫描时刻，不再每 2 秒跳动。
+        之后由 watch() 或 resume() 重新启动定时器。
+        传入 ``task_id`` 时仅当仍在监视该任务才冻结，避免误停刚切换的新任务。
+        """
+        if task_id is not None and self._task_id != task_id:
+            return
+        self._timer.stop()
+
+    def resume(self):
+        """恢复被 freeze() 暂停的定时扫描；仅当仍保留监视目标且未在跑时生效。"""
+        if not self._task_id or self._timer.isActive():
+            return
+        self._timer.start(self.interval_ms)
+        self.scan_once()
+
     @pyqtSlot()
     def scan_once(self):
         if not self._task_id or self._scanning:
