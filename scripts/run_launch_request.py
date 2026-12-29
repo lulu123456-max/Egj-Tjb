@@ -6,10 +6,11 @@ Example:
         --model models\\tjb_simplify\\TJB_S35_beams.mcb ^
         --request runs\\exchange\\AnalysisRequest_TASK.json
 
-结果写入交换目录下严格的 ``AnalysisResponse_<task_id>.json`` 和
-``AnalysisResponse_<task_id>.progress.json``；每案重建模型默认另存到
-``runs/launch_eval/<task_id>/<case_id>/model.mcb``，可用
-``--no-save-models`` 关闭。
+结果写入交换目录下严格的 ``AnalysisResponse_<task_id>.json``、
+``AnalysisResponse_<task_id>.progress.json`` 和
+``MetricTrace_<task_id>.jsonl``（逐事件六项指标旁路契约）；每案重建
+模型默认另存到 ``runs/launch_eval/<task_id>/<case_id>/model.mcb``，
+可用 ``--no-save-models`` 关闭。
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ if str(ROOT / "src") not in sys.path:
 
 from midas_opt.exchange import (  # noqa: E402
     ExchangeError,
+    metric_trace_filename,
     parse_analysis_request,
 )
 from midas_opt.launch_eval import (  # noqa: E402
@@ -158,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"status={status}", flush=True)
     print(f"response={outcome.response_path}", flush=True)
     print(f"progress={outcome.progress_path}", flush=True)
+    print(f"trace={Path(args.exchange_dir) / metric_trace_filename(request.task_id)}", flush=True)
     return 0 if status in ("completed", "partial_completed") else 1
 
 

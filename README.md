@@ -48,11 +48,14 @@
 | `scripts/check_launch_geometry.py` | M1 自检：模型读取、支承线和支墩落点 |
 | `scripts/check_launch_stage_plan.py` | M2 自检：演示布局的阶段、事件和固定支座 |
 | `scripts/check_launch_mapi_rebuild.py` | M3 自检/执行：通过 MIDAS API 重建模型（默认只读预检） |
-| `scripts/run_launch_request.py` | M4 批处理：读 B 的请求，逐案求解并写出最终响应和进度边车 |
+| `scripts/run_launch_request.py` | M4 批处理：读 B 的请求，逐案求解并写出最终响应、进度边车和 MetricTrace 旁路轨迹 |
 | `scripts/check_launch_eval.py` | M4 离线自检：应力口径与 B 侧最终响应/进度格式 |
+| `scripts/check_metric_trace.py` | MetricTrace 旁路契约离线自检：事件/排序/空值/包络/追加写 |
 | `scripts/check_auto_open_model.py` | A 侧模型来源自检：当前 MIDAS 窗口识别、未运行/无模型提示、排除程序临时副本 |
 | `docs/MIDAS_JSON_API_Spec_v1.1.md` | **两人对接契约**：AnalysisRequest / AnalysisResponse、六项应力指标、错误码（唯一一份，改契约前必读） |
 | `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md` | B 侧规定的 A 侧回填格式、文件名、进度边车和错误码要求 |
+| `docs/MetricTrace_JSON_Contract_v1.0.md` | 逐事件六项指标旁路契约（`MetricTrace_<task_id>.jsonl`，与主契约独立） |
+| `docs/A_SIDE_METRIC_TRACE_REQUIREMENTS.md` | MetricTrace 的 A 侧对接要求与联调验收清单 |
 | `docs/拱桥顶推模型规范_v1.0.md` | 自动重构引擎所需模型组名、坐标、事件和固定支座规则 |
 | `docs/技术路线.md` | 六阶段实施路线 |
 | `docs/分工计划.md` | 两人分工与功能点 |
@@ -103,7 +106,7 @@ M4 批量求解并回填（同样要求 MIDAS 打开基础模型、停在 Base S
 python scripts/run_launch_request.py --model models/tjb_simplify/TJB_S35_beams.mcb --request runs/exchange/AnalysisRequest_xxx.json
 ```
 
-默认在 `runs/exchange/` 写出 `AnalysisResponse_<task_id>.json` 和 `AnalysisResponse_<task_id>.progress.json`，并在 `runs/launch_eval/m4_state/cases/<task_id>/<case_id>/` 保存逐案 `.mcb` 和分析完成标记（`--no-save-models` 可关闭）。M4 还会把每个 case 的结果原子写入 `runs/launch_eval/m4_state/tasks/<task_id>.json`；同一 task 在最终响应尚未写出时重跑会跳过成功 case，并优先对已有分析结果的 case 只重新取数，不重跑 M3 重建和求解。同一 task 同时只允许一个 A 侧进程运行；已有最终响应时仍拒绝覆盖，重算需新的 `task_id`。最终响应遵循 B 侧的 `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md`：逐 case 六项应力、失败错误码、进度边车，全部使用原子写。A 侧如实返回 MIDAS 算出的应力，不做参考限值筛选；超限或数值极大的方案由 B 侧 fitness 判为不可行并淘汰。离线自检（不需要 MIDAS）：
+默认在 `runs/exchange/` 写出 `AnalysisResponse_<task_id>.json`、`AnalysisResponse_<task_id>.progress.json` 和 `MetricTrace_<task_id>.jsonl`，并在 `runs/launch_eval/m4_state/cases/<task_id>/<case_id>/` 保存逐案 `.mcb` 和分析完成标记（`--no-save-models` 可关闭）。M4 还会把每个 case 的结果原子写入 `runs/launch_eval/m4_state/tasks/<task_id>.json`；同一 task 在最终响应尚未写出时重跑会跳过成功 case，并优先对已有分析结果的 case 只重新取数，不重跑 M3 重建和求解。同一 task 同时只允许一个 A 侧进程运行；已有最终响应时仍拒绝覆盖，重算需新的 `task_id`。最终响应遵循 B 侧的 `docs/A_SIDE_DATA_WRITE_REQUIREMENTS.md`：逐 case 六项应力、失败错误码、进度边车，全部使用原子写。`MetricTrace_<task_id>.jsonl` 按 `docs/MetricTrace_JSON_Contract_v1.0.md` 为每个成功 case 写一行，只记录上下墩事件发生后（after 工况）的六项应力；失败 case 不写行；轨迹 envelope 只统计事件后工况，与主响应的全过程最大值口径不同，不做相等校验。A 侧如实返回 MIDAS 算出的应力，不做参考限值筛选；超限或数值极大的方案由 B 侧 fitness 判为不可行并淘汰。离线自检（不需要 MIDAS）：
 
 ```bash
 python scripts/check_launch_eval.py

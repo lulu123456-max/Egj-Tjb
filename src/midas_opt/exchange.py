@@ -210,6 +210,11 @@ def progress_filename(task_id: str) -> str:
     return f"AnalysisResponse_{task_id}.progress.json"
 
 
+def metric_trace_filename(task_id: str) -> str:
+    """MetricTrace v1.0 旁路轨迹文件名（与主响应同目录）。"""
+    return f"MetricTrace_{task_id}.jsonl"
+
+
 def build_progress_payload(
     task_id: str,
     cases: Sequence[Mapping[str, Any]],
@@ -461,10 +466,12 @@ def parse_analysis_request(payload: Any) -> ParsedRequest:
             pier_type = _normalize_pier_type(
                 raw_pier.get("pier_type"), f"{case_id}.piers[{index}].pier_type"
             )
+            pier_id = raw_pier.get("pier_id")
             piers.append(Pier(
                 x=x, y=y,
                 section_id=None if section_id is None else str(section_id),
                 pier_type=pier_type,
+                pier_id=None if pier_id is None else str(pier_id),
             ))
 
         generation = raw_case.get("generation")

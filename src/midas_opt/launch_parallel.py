@@ -17,6 +17,7 @@ from .contracts import EvalResult
 from .exchange import (
     ParsedRequest,
     build_analysis_response,
+    metric_trace_filename,
     parse_analysis_request,
     parse_analysis_response,
     progress_filename,
@@ -44,6 +45,7 @@ from .launch_state import (
 )
 from .mapi_client import ClientAbsent, MapiClient
 from .mapi_model import HttpMapiGateway
+from .metric_trace import append_trace_line, reset_trace_file
 from .midas_session import MidasSession, log_event
 
 DEFAULT_WORKERS = 2
@@ -307,11 +309,28 @@ def run_parallel_analysis_request(
     exchange = Path(exchange_dir).expanduser()
     response_path = exchange / response_filename(parsed.task_id)
     progress_path = exchange / progress_filename(parsed.task_id)
+    trace_path: Path | None = exchange / metric_trace_filename(parsed.task_id)
     if response_path.exists():
         raise LaunchEvalError(
             f"最终响应已存在，拒绝覆盖：{response_path}；重算请使用新的 task_id",
             code="FINAL_RESPONSE_EXISTS", recoverable=True,
         )
+    try:
+        reset_trace_file(trace_path)
+    except Exception as exc:  # noqa: BLE001 - 轨迹失败不能阻断主响应
+        trace_path = None
+        _emit(log, f"初始化 MetricTrace 文件失败：{type(exc).__name__}: {exc}")
+
+    def append_trace_for(case_id: str, result: EvalResult) -> None:
+        if trace_path is None or not result.ok or result.metric_trace is None:
+            return
+        try:
+            append_trace_line(trace_path, result.metric_trace)
+        except Exception as exc:  # noqa: BLE001 - 轨迹失败不能影响主响应
+            _emit(
+                log,
+                f"追加 MetricTrace 失败（{case_id}）：{type(exc).__name__}: {exc}",
+            )
 
     states = _progress_states(parsed)
     _write_progress(progress_path, parsed.task_id, states)
@@ -344,6 +363,7 @@ def run_parallel_analysis_request(
             if saved.layout_id != layout_id:
                 continue
             results[case.case_id] = saved
+            append_trace_for(case.case_id, saved)
             unfinished.discard(case.case_id)
             mark(
                 case.case_id,
@@ -380,6 +400,7 @@ def run_parallel_analysis_request(
                     log,
                     f"写 {case.case_id} 任务检查点失败：{type(exc).__name__}: {exc}",
                 )
+        append_trace_for(case.case_id, result)
         condition.notify_all()
 
     def worker(evaluator: LaunchEvaluator, worker_index: int) -> None:

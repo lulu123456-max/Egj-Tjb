@@ -118,6 +118,9 @@ class Pier:
     y: float
     section_id: str | None = None
     pier_type: str = DEFAULT_PIER_TYPE
+    #: MetricTrace 旁路契约要求的原始墩号（请求 piers[].pier_id）。
+    #: 只用于轨迹输出，不参与 layout_id（缓存仍按几何 + 类型）。
+    pier_id: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("x", "y"):
@@ -132,6 +135,8 @@ class Pier:
             raise ContractError(
                 f"墩位类型 pier_type 只能是 {'/'.join(PIER_TYPES)}，收到 {self.pier_type!r}"
             )
+        if self.pier_id is not None:
+            object.__setattr__(self, "pier_id", str(self.pier_id))
 
 
 @dataclass(frozen=True)
@@ -194,6 +199,9 @@ class EvalResult:
     stage_count: int | None = None
     model_rebuild_success: bool | None = None
     solver: str | None = None
+    #: 逐事件六项指标轨迹行（MetricTrace v1.0）；仅内存/检查点使用，
+    #: 不进入 AnalysisResponse。失败或无法生成时为 None。
+    metric_trace: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.status is Status.OK:
@@ -225,6 +233,9 @@ class EvalResult:
             "stage_count": self.stage_count,
             "model_rebuild_success": self.model_rebuild_success,
             "solver": self.solver,
+            "metric_trace": (
+                dict(self.metric_trace) if self.metric_trace is not None else None
+            ),
         }
 
     @classmethod
@@ -248,6 +259,7 @@ class EvalResult:
             stage_count=raw.get("stage_count"),
             model_rebuild_success=raw.get("model_rebuild_success"),
             solver=raw.get("solver"),
+            metric_trace=raw.get("metric_trace"),
         )
 
     @classmethod
