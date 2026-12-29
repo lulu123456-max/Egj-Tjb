@@ -24,6 +24,7 @@ from src.midas_opt.contracts import (  # noqa: E402
 from src.midas_opt.exchange import (  # noqa: E402
     ExchangeError,
     build_analysis_request,
+    metric_trace_filename,
     parse_analysis_request,
     parse_analysis_response,
     progress_filename,
@@ -176,6 +177,21 @@ def _request(case_ids: tuple[str, ...] = ("C1", "C2")):
     ))
 
 
+def _trace_planning():
+    return SimpleNamespace(
+        launch_end=2.0,
+        stages=(
+            SimpleNamespace(name="顶推1", kind="after_up",
+                            event_group_index=0),
+        ),
+        events=(
+            SimpleNamespace(events=(
+                SimpleNamespace(support_index=0, kind="up", distance=1.0),
+            )),
+        ),
+    )
+
+
 def _ok_result(request, case):
     return EvalResult(
         layout_id=request.layout_of(case).layout_id(),
@@ -200,6 +216,30 @@ def _failed_result(request, case):
         elapsed_s=0.5,
         error_code="INVALID_COORDINATE",
         reason="模拟支墩越界",
+    )
+
+
+def _ok_with_trace(request, case):
+    base = _ok_result(request, case)
+    return EvalResult(
+        layout_id=base.layout_id,
+        status=base.status,
+        metrics=base.metrics,
+        elapsed_s=base.elapsed_s,
+        stage_count=base.stage_count,
+        model_rebuild_success=base.model_rebuild_success,
+        solver=base.solver,
+        metric_trace={
+            "trace_version": "1.0",
+            "task_id": request.task_id,
+            "case_id": case.case_id,
+            "status": "success",
+            "units": {"distance": "m", "stress": "MPa"},
+            "launch": {"launch_end": 2.0},
+            "events": [],
+            "envelope": {},
+            "error": None,
+        },
     )
 
 
@@ -392,6 +432,36 @@ class TestLaunchEvaluator(unittest.TestCase):
             with self.assertRaises(ClientAbsent):
                 evaluator.evaluate_case(request, request.cases[0])
 
+    def test_success_case_carries_metric_trace(self) -> None:
+        gateway = FakeAnalysisGateway()
+        evaluator = self._evaluator(gateway)
+        request = _request(("C1",))
+        with patch(
+            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+            return_value=SimpleNamespace(
+                stage_names=STAGE_NAMES, planning=_trace_planning()
+            ),
+        ):
+            result = evaluator.evaluate_case(request, request.cases[0])
+
+        self.assertTrue(result.ok)
+        trace = result.metric_trace
+        self.assertIsNotNone(trace)
+        self.assertEqual(trace["trace_version"], "1.0")
+        self.assertEqual(trace["case_id"], "C1")
+        self.assertEqual(trace["launch"], {"launch_end": 2.0})
+        self.assertEqual(len(trace["events"]), 1)
+        event = trace["events"][0]
+        self.assertEqual(event["pier_id"], "P01")
+        self.assertEqual(event["pier_no"], 1)
+        self.assertEqual(event["event"], "on")
+        self.assertEqual(event["distance"], 1.0)
+        self.assertEqual(event["stage_name"], "顶推1")
+        self.assertEqual(event["metrics"]["guide_combined"], 2.0)
+        self.assertEqual(event["metrics"]["arch_shear"], 0.02)
+        self.assertEqual(event["metrics"]["tie_shear"], 0.07)
+        self.assertEqual(trace["envelope"]["guide_combined"], 2.0)
+
     def test_reuses_saved_analysis_for_extraction(self) -> None:
         request = _request(("C1",))
         with tempfile.TemporaryDirectory() as directory:
@@ -415,7 +485,9 @@ class TestLaunchEvaluator(unittest.TestCase):
                 output.write_bytes(b"analyzed model")
                 output.with_suffix(".CA6").write_bytes(b"analysis result")
                 rebuilt.append(output)
-                return SimpleNamespace(stage_names=STAGE_NAMES)
+                return SimpleNamespace(
+                    stage_names=STAGE_NAMES, planning=_trace_planning()
+                )
 
             with patch(
                 "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
@@ -453,6 +525,8 @@ class TestLaunchEvaluator(unittest.TestCase):
                 2.0,
             )
             self.assertTrue(reused.diagnostics.get("reused_analysis"))
+            self.assertIsNotNone(reused.metric_trace)
+            self.assertEqual(reused.metric_trace["events"][0]["event"], "on")
 
     def test_missing_ca6_falls_back_to_full_case(self) -> None:
         request = _request(("C1",))
@@ -667,6 +741,36 @@ class TestBatchFiles(unittest.TestCase):
             self.assertFalse(
                 (Path(tmp) / progress_filename("TASK-M4")).exists()
             )
+
+    def test_metric_trace_written_per_success_case(self) -> None:
+        request = _request(("C1", "C2"))
+
+        evaluator = StubEvaluator({
+            "C1": _ok_with_trace, "C2": _failed_result,
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = Path(tmp) / metric_trace_filename("TASK-M4")
+            trace_path.write_text("stale line\n", encoding="utf-8")
+            run_analysis_request(request, evaluator, exchange_dir=tmp)
+            lines = trace_path.read_text(encoding="utf-8").splitlines()
+
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["case_id"], "C1")
+
+    def test_metric_trace_write_failure_does_not_break_response(self) -> None:
+        request = _request(("C1",))
+        evaluator = StubEvaluator({"C1": _ok_with_trace})
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch(
+                "src.midas_opt.launch_eval.append_trace_line",
+                side_effect=OSError("disk full"),
+            ):
+                outcome = run_analysis_request(
+                    request, evaluator, exchange_dir=tmp
+                )
+            response_path = Path(tmp) / response_filename("TASK-M4")
+            self.assertTrue(response_path.is_file())
+            self.assertEqual(outcome.response["status"], "completed")
 
     def test_invalid_request_is_not_written(self) -> None:
         request = _request(("C1",))

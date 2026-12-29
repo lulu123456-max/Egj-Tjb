@@ -31,6 +31,7 @@ from .exchange import (
     build_progress_payload,
     parse_analysis_request,
     parse_analysis_response,
+    metric_trace_filename,
     progress_filename,
     response_filename,
     write_json,
@@ -47,6 +48,13 @@ from .mapi_model import (
     MapiModelError,
     MapiRawModel,
     read_api_model,
+)
+from .metric_trace import (
+    append_trace_line,
+    build_trace_line,
+    reset_trace_file,
+    trace_exceeds_main,
+    trace_metadata_from_planning,
 )
 from .midas_session import log_event
 from .stress_metrics import (
@@ -342,6 +350,16 @@ class LaunchEvaluator:
                 output_model=model_path if self.save_models else None,
                 verify_saved=self.save_models,
             )
+            planning = getattr(result, "planning", None)
+            trace_meta: dict[str, Any] | None = None
+            if planning is not None:
+                try:
+                    trace_meta = trace_metadata_from_planning(planning)
+                except Exception as exc:  # noqa: BLE001 - 轨迹失败不影响主流程
+                    log_event(
+                        f"生成 MetricTrace 元数据失败（{case.case_id}）："
+                        f"{type(exc).__name__}: {exc}"
+                    )
             rebuild_success = True
             stage_count = len(result.stage_names)
         except ClientAbsent:
@@ -388,7 +406,8 @@ class LaunchEvaluator:
                 )
             solver = self.solver
             self._write_analysis_marker(
-                request, case, model_path, tuple(result.stage_names), solver
+                request, case, model_path, tuple(result.stage_names), solver,
+                trace_meta=trace_meta,
             )
         except ClientAbsent:
             raise
@@ -412,7 +431,7 @@ class LaunchEvaluator:
 
         try:
             raw = MapiRawModel.read(self.gateway)
-            metrics, stage_count = self._collect_metrics(
+            metrics, stage_count, stage_metrics = self._collect_metrics(
                 raw, tuple(result.stage_names), timeout_s=self.table_timeout_s,
             )
         except ClientAbsent:
@@ -452,6 +471,9 @@ class LaunchEvaluator:
                 recoverable=False, stage_count=stage_count,
                 model_rebuild_success=True, solver=solver,
             )
+        trace_line = self._trace_line_for_case(
+            request, case, trace_meta, stage_metrics, metrics
+        )
         return EvalResult(
             layout_id=layout_id,
             status=Status.OK,
@@ -460,6 +482,7 @@ class LaunchEvaluator:
             stage_count=stage_count,
             model_rebuild_success=True,
             solver=solver,
+            metric_trace=trace_line,
         )
 
     # ------------------------------------------------------------- internals
@@ -492,6 +515,8 @@ class LaunchEvaluator:
         model_path: Path,
         stage_names: Sequence[str],
         solver: str,
+        *,
+        trace_meta: Mapping[str, Any] | None = None,
     ) -> None:
         if not self.save_models:
             return
@@ -510,6 +535,8 @@ class LaunchEvaluator:
             "solver": solver,
             "completed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
+        if trace_meta is not None:
+            marker["metric_trace"] = dict(trace_meta)
         try:
             write_json(self._analysis_marker_path(request.task_id, case.case_id), marker)
         except Exception as exc:  # noqa: BLE001 - 标记失败不影响本次求解
@@ -591,7 +618,7 @@ class LaunchEvaluator:
         stage_names = tuple(str(name) for name in marker["stage_names"])
         self.gateway.open_model(str(model_path))
         raw = MapiRawModel.read(self.gateway)
-        metrics, stage_count = self._collect_metrics(
+        metrics, stage_count, stage_metrics = self._collect_metrics(
             raw, stage_names, timeout_s=self.table_timeout_s
         )
         missing = [key for key in REQUIRED_METRICS if key not in metrics]
@@ -599,6 +626,9 @@ class LaunchEvaluator:
             raise _ExtractionError(
                 "复用已分析模型时缺少六项应力指标：" + "、".join(missing)
             )
+        trace_line = self._trace_line_for_case(
+            request, case, marker.get("metric_trace"), stage_metrics, metrics
+        )
         return EvalResult(
             layout_id=request.layout_of(case).layout_id(),
             status=Status.OK,
@@ -608,7 +638,42 @@ class LaunchEvaluator:
             stage_count=stage_count,
             model_rebuild_success=True,
             solver=str(marker.get("solver") or self.solver),
+            metric_trace=trace_line,
         )
+
+    @staticmethod
+    def _trace_line_for_case(
+        request: ParsedRequest,
+        case: CaseRequest,
+        trace_meta: Any,
+        stage_metrics: Mapping[str, Mapping[str, MetricValue]],
+        metrics: Mapping[str, MetricValue],
+    ) -> dict[str, Any] | None:
+        """按已取回的逐阶段指标生成 MetricTrace 行；失败只记日志不影响主响应。"""
+        if not isinstance(trace_meta, Mapping):
+            return None
+        try:
+            line = build_trace_line(request.task_id, case, trace_meta, stage_metrics)
+        except Exception as exc:  # noqa: BLE001 - 旁路失败不能阻断主响应
+            log_event(
+                f"生成 MetricTrace 失败（{case.case_id}）："
+                f"{type(exc).__name__}: {exc}"
+            )
+            return None
+        if line is None:
+            return None
+        try:
+            for key, trace_value, main_value in trace_exceeds_main(line, metrics):
+                log_event(
+                    f"MetricTrace envelope 超过主响应（{case.case_id}，{key}："
+                    f"轨迹 {trace_value} > 主响应 {main_value}），请核查"
+                )
+        except Exception as exc:  # noqa: BLE001 - 仅日志提示
+            log_event(
+                f"MetricTrace 与主响应核对失败（{case.case_id}）："
+                f"{type(exc).__name__}: {exc}"
+            )
+        return line
 
     def _isolated_base_copy(self, label: str) -> Path:
         """每次打开 MIDAS 前复制一份基础模型，避免 MIDAS 自动保存污染原文件。"""
@@ -636,7 +701,7 @@ class LaunchEvaluator:
         expected_stage_names: Sequence[str],
         *,
         timeout_s: float,
-    ) -> tuple[dict[str, MetricValue], int]:
+    ) -> tuple[dict[str, MetricValue], int, dict[str, dict[str, MetricValue]]]:
         stages = raw.stage_records()
         stage_names: list[str] = []
         stage_index: dict[str, int] = {}
@@ -664,6 +729,9 @@ class LaunchEvaluator:
 
         all_groups = self._groups_by_name(raw)
         metrics: dict[str, MetricValue] = {}
+        stage_metrics: dict[str, dict[str, MetricValue]] = {
+            name: {} for name in stage_names
+        }
         for branch, group_name in BRANCHES:
             elements = all_groups.get(group_name)
             if not elements:
@@ -694,6 +762,30 @@ class LaunchEvaluator:
                     f"{group_name} 的 BeamStress 缺少阶段结果：{preview}"
                 )
 
+            rows_by_stage: dict[str, list[dict[str, Any]]] = {
+                name: [] for name in stage_names
+            }
+            for row in stage_rows:
+                rows_by_stage[str(row.get("Stage", "")).strip()].append(row)
+            for stage_name in stage_names:
+                subset = rows_by_stage[stage_name]
+                combined_at = aggregate_max_abs(
+                    subset, COMBINED_STRESS_COMPONENTS,
+                    stage_index=stage_index, scale=STRESS_TO_MPA,
+                )
+                shear_at = aggregate_max_abs(
+                    subset, SHEAR_STRESS_COMPONENTS,
+                    stage_index=stage_index, scale=STRESS_TO_MPA,
+                )
+                if combined_at is not None:
+                    stage_metrics[stage_name][
+                        f"{branch}.combined_stress_max_abs_mpa"
+                    ] = combined_at
+                if shear_at is not None:
+                    stage_metrics[stage_name][
+                        f"{branch}.shear_stress_max_abs_mpa"
+                    ] = shear_at
+
             combined = aggregate_max_abs(
                 stage_rows, COMBINED_STRESS_COMPONENTS,
                 stage_index=stage_index, scale=STRESS_TO_MPA,
@@ -709,7 +801,7 @@ class LaunchEvaluator:
             metrics[f"{branch}.combined_stress_max_abs_mpa"] = combined
             metrics[f"{branch}.shear_stress_max_abs_mpa"] = shear
 
-        return metrics, len(stage_names)
+        return metrics, len(stage_names), stage_metrics
 
     def _post_table_after_analysis(
         self, argument: Mapping[str, Any], *, timeout_s: float,
@@ -765,11 +857,17 @@ def run_analysis_request(
     exchange = Path(exchange_dir).expanduser()
     response_path = exchange / response_filename(parsed.task_id)
     progress_path = exchange / progress_filename(parsed.task_id)
+    trace_path: Path | None = exchange / metric_trace_filename(parsed.task_id)
     if response_path.exists():
         raise LaunchEvalError(
             f"最终响应已存在，拒绝覆盖：{response_path}；重算请使用新的 task_id",
             code="FINAL_RESPONSE_EXISTS", recoverable=True,
         )
+    try:
+        reset_trace_file(trace_path)
+    except Exception as exc:  # noqa: BLE001 - 轨迹失败不能阻断主响应
+        trace_path = None
+        log_event(f"初始化 MetricTrace 文件失败：{type(exc).__name__}: {exc}")
 
     states = _progress_states(parsed)
     _write_progress(progress_path, parsed.task_id, states)
@@ -813,6 +911,14 @@ def run_analysis_request(
             try:
                 result = evaluator.evaluate_case(parsed, case)
                 results[case.case_id] = result
+                if result.ok and result.metric_trace is not None and trace_path is not None:
+                    try:
+                        append_trace_line(trace_path, result.metric_trace)
+                    except Exception as exc:  # noqa: BLE001 - 轨迹失败不能阻断主响应
+                        log_event(
+                            f"追加 MetricTrace 失败（{case.case_id}）："
+                            f"{type(exc).__name__}: {exc}"
+                        )
                 mark(
                     case.case_id,
                     "success" if result.ok else "failed",

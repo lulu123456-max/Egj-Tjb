@@ -26,6 +26,7 @@ from src.midas_opt.contracts import (  # noqa: E402
 )
 from src.midas_opt.exchange import (  # noqa: E402
     build_analysis_request,
+    metric_trace_filename,
     parse_analysis_request,
     parse_analysis_response,
     progress_filename,
@@ -77,6 +78,30 @@ def _ok_result(request, case) -> EvalResult:
         stage_count=3,
         model_rebuild_success=True,
         solver="MIDAS Civil NX",
+    )
+
+
+def _ok_result_with_trace(request, case) -> EvalResult:
+    base = _ok_result(request, case)
+    return EvalResult(
+        layout_id=base.layout_id,
+        status=base.status,
+        metrics=base.metrics,
+        elapsed_s=base.elapsed_s,
+        stage_count=base.stage_count,
+        model_rebuild_success=base.model_rebuild_success,
+        solver=base.solver,
+        metric_trace={
+            "trace_version": "1.0",
+            "task_id": request.task_id,
+            "case_id": case.case_id,
+            "status": "success",
+            "units": {"distance": "m", "stress": "MPa"},
+            "launch": {"launch_end": 2.0},
+            "events": [],
+            "envelope": {},
+            "error": None,
+        },
     )
 
 
@@ -671,6 +696,65 @@ class TestHighLevelRunner(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "MODEL_REBUILD_FAILED")
         self.assertIn("license busy", str(ctx.exception))
+
+
+class TestMetricTraceParallel(unittest.TestCase):
+    def test_parallel_run_appends_trace_for_success_cases(self) -> None:
+        request = _request(("C1", "C2"))
+
+        class TraceEvaluator:
+            def evaluate_case(self, _request_obj, case):
+                return _ok_result_with_trace(_request_obj, case)
+
+        with tempfile.TemporaryDirectory() as directory:
+            trace_path = Path(directory) / metric_trace_filename(request.task_id)
+            trace_path.write_text("stale\n", encoding="utf-8")
+            outcome = run_parallel_analysis_request(
+                request, (TraceEvaluator(),), exchange_dir=directory,
+            )
+            lines = trace_path.read_text(encoding="utf-8").splitlines()
+
+        self.assertEqual(sorted(outcome.results), ["C1", "C2"])
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(
+            sorted(json.loads(line)["case_id"] for line in lines),
+            ["C1", "C2"],
+        )
+
+    def test_resume_from_checkpoint_replays_trace_lines(self) -> None:
+        request = _request(("C1", "C2"))
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+            checkpoint = TaskCheckpoint(
+                path=run_dir / "m4_state" / "tasks"
+                / f"{safe_component(request.task_id)}.json",
+                task_id=request.task_id,
+                request_fingerprint=request_fingerprint(request),
+                base_model_fingerprint=base_model_fingerprint(base),
+            )
+            for case in request.cases:
+                checkpoint.record(
+                    case.case_id, _ok_result_with_trace(request, case)
+                )
+            with patch.object(
+                launch_parallel, "launch_dedicated_evaluators"
+            ) as launch:
+                run_request_with_dedicated_workers(
+                    request,
+                    base,
+                    workers=1,
+                    exchange_dir=directory,
+                    run_dir=run_dir,
+                )
+            trace_path = Path(directory) / metric_trace_filename(request.task_id)
+            lines = trace_path.read_text(encoding="utf-8").splitlines()
+
+        launch.assert_not_called()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(
+            sorted(json.loads(line)["case_id"] for line in lines),
+            ["C1", "C2"],
+        )
 
 
 if __name__ == "__main__":

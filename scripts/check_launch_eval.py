@@ -19,6 +19,7 @@ from midas_opt.contracts import (  # noqa: E402
 )
 from midas_opt.exchange import (  # noqa: E402
     build_analysis_request,
+    metric_trace_filename,
     metrics_from_mechanics,
     parse_analysis_request,
     parse_analysis_response,
@@ -112,11 +113,13 @@ def check_batch_files() -> None:
         )
         response_path = Path(tmp) / response_filename(request.task_id)
         progress_path = Path(tmp) / progress_filename(request.task_id)
+        trace_path = Path(tmp) / metric_trace_filename(request.task_id)
         _check(response_path == outcome.response_path, "response 文件名不符合约定")
         _check(progress_path == outcome.progress_path, "progress 文件名不符合约定")
+        _check(trace_path.is_file(), "MetricTrace 文件未创建")
         _check(
             sorted(path.name for path in Path(tmp).iterdir())
-            == sorted([response_path.name, progress_path.name]),
+            == sorted([response_path.name, progress_path.name, trace_path.name]),
             "交换目录出现额外文件",
         )
         raw = json.loads(response_path.read_text(encoding="utf-8"))

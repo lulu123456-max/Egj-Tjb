@@ -49,6 +49,7 @@ def request_fingerprint(request: ParsedRequest) -> str:
                         "y": pier.y,
                         "section_id": pier.section_id,
                         "pier_type": pier.pier_type,
+                        "pier_id": pier.pier_id,
                     }
                     for pier in case.piers
                 ],
