@@ -140,9 +140,12 @@ def scheme_dict(label, ind, reason, permanent_piers=(), anchor_xs=None):
     else:
         gaps = [b - a for a, b in zip(ind.xs, ind.xs[1:])]
         spread = (max(gaps) - min(gaps)) if gaps else 0.0
+    case_base = getattr(ind, "case_base", None) or "G0000"
+    index = getattr(ind, "index", None) or 1
     return {
         "label": label,
         "reason": reason,
+        "case_id": "{}_I{:03d}".format(case_base, index),
         "xs": [round(x, 6) for x in ind.xs],
         "a": round(ind.a, 6),
         "piers": piers,

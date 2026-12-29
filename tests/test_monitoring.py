@@ -631,12 +631,27 @@ class TestMonitorCards(unittest.TestCase):
         def check_expr(expr):
             if expr is None:
                 return
+            # 推导式内部变量属于独立作用域，不应视为外层未绑定名
+            comp_bound = set()
+            for node in ast.walk(expr):
+                if isinstance(node, (ast.ListComp, ast.SetComp,
+                                     ast.DictComp, ast.GeneratorExp)):
+                    for gen in node.generators:
+                        add_comp_target(gen.target, comp_bound)
             for node in ast.walk(expr):
                 if (isinstance(node, ast.Name)
                         and isinstance(node.ctx, ast.Load)
                         and node.id in local_names
-                        and node.id not in assigned):
+                        and node.id not in assigned
+                        and node.id not in comp_bound):
                     unbound.append(node.id)
+
+        def add_comp_target(target, bucket):
+            if isinstance(target, ast.Name):
+                bucket.add(target.id)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    add_comp_target(elt, bucket)
 
         def walk_stmts(stmts):
             nonlocal assigned
@@ -729,16 +744,27 @@ class TestMonitorCards(unittest.TestCase):
         self.assertLessEqual(tab._content.minimumSizeHint().height(), 540)
 
     def test_detail_table_columns_fill_width(self):
-        """方案明细表各列宽度之和应填满表头可用宽度，不留右侧空白。"""
+        """宽度足够时铺满；宽度不足时列宽不得小于表头文字所需宽度。"""
         from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
         tab = MonitorTab()
         self.addCleanup(tab._poller.shutdown)
         header = tab.table.horizontalHeader()
-        header.resize(700, 30)
+        # 六项指标表头必须使用正式名称，避免「导梁组合 / 主梁剪切」之类简称
+        for column in range(5, 11):
+            self.assertTrue(
+                tab.table.horizontalHeaderItem(column).text().endswith("应力"))
+        header.resize(1400, 30)
         header._fill_width()
         self.assertEqual(
-            sum(header.sectionSize(i) for i in range(header.count())), 700)
+            sum(header.sectionSize(i) for i in range(header.count())), 1400)
         self.assertGreater(header.sectionSize(header.count() - 1), 32)
+        header.resize(700, 30)
+        header._fill_width()
+        for column in range(header.count()):
+            self.assertGreaterEqual(
+                header.sectionSize(column),
+                max(header.sectionSizeHint(column),
+                    header.minimumSectionSize()))
 
     def test_selection_shows_specific_failure(self):
         from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab

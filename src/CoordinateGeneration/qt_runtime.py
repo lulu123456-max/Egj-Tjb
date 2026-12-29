@@ -31,6 +31,8 @@ def _candidate_plugin_dirs():
     relative_dirs = (
         os.path.join("Lib", "site-packages", "PyQt5", "Qt5", "plugins"),
         os.path.join("Lib", "site-packages", "PyQt5", "Qt", "plugins"),
+        # conda / Anaconda 布局：插件位于 <prefix>/Library/plugins
+        os.path.join("Library", "plugins"),
     )
     for prefix in _prefixes():
         for relative_dir in relative_dirs:
@@ -90,9 +92,11 @@ def configure_qt_environment():
                 pass
         return plugin_root
 
-    # 未找到当前环境插件时，清理明显失效的路径，避免继续误加载。
+    # 未找到当前环境插件时，清理失效或指向其他环境的路径，避免继续误加载。
     for key in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
         value = os.environ.get(key)
-        if value and not os.path.isdir(value):
+        if value and (not os.path.isdir(value) or not any(
+                os.path.normcase(value).startswith(os.path.normcase(prefix))
+                for prefix in _prefixes())):
             os.environ.pop(key, None)
     return None
