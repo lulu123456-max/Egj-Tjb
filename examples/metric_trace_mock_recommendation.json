@@ -1,0 +1,314 @@
+{
+  "batch_id": "TASK-GA-INIT-MOCK-SNAPSHOT",
+  "finished_at": "2026-12-29T15:30:42",
+  "generations": 4,
+  "stop_reason": "达到最大代数 4",
+  "fitness_rel_tol": 0.01,
+  "spacing_tol": 6.0,
+  "pool_warnings": [],
+  "relaxation": {
+    "n_min_adjusted": false,
+    "wide_empty_relaxed": false,
+    "tol_relaxed": false,
+    "empty_segments": []
+  },
+  "fitness_config": {
+    "type": "fitness_config",
+    "schema_version": "1.0",
+    "objective": "minimize_weighted_utilization",
+    "penalty_big": 10000.0,
+    "metrics": [
+      {
+        "key": "guide_combined",
+        "name": "导梁组合应力",
+        "path": "mechanics.guide_beam.combined_stress_max_abs_mpa.value",
+        "limit_mpa": 275.0,
+        "weight": 0.1667,
+        "limit_source": "user_input"
+      },
+      {
+        "key": "guide_shear",
+        "name": "导梁剪应力",
+        "path": "mechanics.guide_beam.shear_stress_max_abs_mpa.value",
+        "limit_mpa": 160.0,
+        "weight": 0.1667,
+        "limit_source": "user_input"
+      },
+      {
+        "key": "arch_combined",
+        "name": "主拱组合应力",
+        "path": "mechanics.main_girder.main_arch.combined_stress_max_abs_mpa.value",
+        "limit_mpa": 275.0,
+        "weight": 0.1667,
+        "limit_source": "user_input"
+      },
+      {
+        "key": "arch_shear",
+        "name": "主拱剪应力",
+        "path": "mechanics.main_girder.main_arch.shear_stress_max_abs_mpa.value",
+        "limit_mpa": 160.0,
+        "weight": 0.1667,
+        "limit_source": "user_input"
+      },
+      {
+        "key": "tie_combined",
+        "name": "系梁组合应力",
+        "path": "mechanics.main_girder.tie_beam.combined_stress_max_abs_mpa.value",
+        "limit_mpa": 275.0,
+        "weight": 0.1667,
+        "limit_source": "user_input"
+      },
+      {
+        "key": "tie_shear",
+        "name": "系梁剪应力",
+        "path": "mechanics.main_girder.tie_beam.shear_stress_max_abs_mpa.value",
+        "limit_mpa": 160.0,
+        "weight": 0.1667,
+        "limit_source": "user_input"
+      }
+    ],
+    "soft": {
+      "min_spacing": 10.0,
+      "max_angle_dev": 5.0,
+      "lambda1": 5.0,
+      "lambda2": 3.0,
+      "note": "软约束由 B 端基于坐标计算，不来自 MIDAS JSON"
+    }
+  },
+  "permanent_piers": [],
+  "schemes": [
+    {
+      "label": "推荐方案",
+      "reason": "六项不超限且适应度与最优相差 ≤ 1.00%（最优 0.5367，容许上限 0.5420）中墩数最少，同墩数取适应度更优者",
+      "case_id": "G0000_I002",
+      "xs": [
+        15.25,
+        40.0,
+        50.0,
+        74.875,
+        89.75,
+        104.625
+      ],
+      "a": 15.8,
+      "piers": [
+        {
+          "x": 15.25,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 15.25,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 40.0,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 40.0,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 50.0,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 50.0,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 74.875,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 74.875,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 89.75,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 89.75,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 104.625,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 104.625,
+          "y": 15.8,
+          "pier_type": "temporary"
+        }
+      ],
+      "pier_count": 12,
+      "fitness": 0.536669,
+      "indicators": {
+        "guide_combined": 124.15,
+        "guide_shear": 109.36,
+        "arch_combined": 145.86,
+        "arch_shear": 77.25,
+        "tie_combined": 114.89,
+        "tie_shear": 104.65
+      },
+      "spacing_spread": 4.875
+    },
+    {
+      "label": "力学最优",
+      "reason": "六项应力综合适应度最低",
+      "case_id": "G0004_I001",
+      "xs": [
+        15.25,
+        45.0,
+        79.833333,
+        99.666667
+      ],
+      "a": 15.8,
+      "piers": [
+        {
+          "x": 15.25,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 15.25,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 45.0,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 45.0,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 79.833333,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 79.833333,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 99.666667,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 99.666667,
+          "y": 15.8,
+          "pier_type": "temporary"
+        }
+      ],
+      "pier_count": 8,
+      "fitness": 0.586436,
+      "indicators": {
+        "guide_combined": 225.64,
+        "guide_shear": 116.4,
+        "arch_combined": 139.11,
+        "arch_shear": 86.63,
+        "tie_combined": 121.43,
+        "tie_shear": 77.08
+      },
+      "spacing_spread": 5.083333
+    },
+    {
+      "label": "支墩最少",
+      "reason": "临时支墩数量最少（同墩数取适应度更优者）；与「力学最优」相同",
+      "case_id": "G0004_I002",
+      "xs": [
+        15.25,
+        45.0,
+        79.833333,
+        99.666667
+      ],
+      "a": 15.8,
+      "piers": [
+        {
+          "x": 15.25,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 15.25,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 45.0,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 45.0,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 79.833333,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 79.833333,
+          "y": 15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 99.666667,
+          "y": -15.8,
+          "pier_type": "temporary"
+        },
+        {
+          "x": 99.666667,
+          "y": 15.8,
+          "pier_type": "temporary"
+        }
+      ],
+      "pier_count": 8,
+      "fitness": 0.586436,
+      "indicators": {
+        "guide_combined": 225.64,
+        "guide_shear": 116.4,
+        "arch_combined": 139.11,
+        "arch_shear": 86.63,
+        "tie_combined": 121.43,
+        "tie_shear": 77.08
+      },
+      "spacing_spread": 5.083333
+    }
+  ],
+  "front_summary": [
+    {
+      "pier_count": 8,
+      "fitness": 0.747336
+    },
+    {
+      "pier_count": 12,
+      "fitness": 0.536669
+    }
+  ],
+  "best_history": [
+    0.644858,
+    0.536669,
+    0.681848,
+    0.586436
+  ]
+}

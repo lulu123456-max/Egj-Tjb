@@ -18,21 +18,14 @@ from PyQt5.QtWidgets import (
 
 from ..optimization.config import default_fitness_config
 from . import coordinate_export
+from .metric_trace import METRIC_NAMES as METRIC_LABELS
 from .poller import ProgressPoller
+from .scheme_detail_dialog import SchemeDetailDialog
 from .progress_model import (
     FAILED, QUEUED, RUNNING, SUCCESS, CaseSnapshot, TaskSnapshot,
     build_snapshot, default_exchange_dir, export_report, group_task_batches,
     list_batch_tasks, list_tasks, task_batch_id, task_generation,
 )
-
-METRIC_LABELS = {
-    "guide_combined": "导梁组合",
-    "guide_shear": "导梁剪切",
-    "arch_combined": "主拱组合",
-    "arch_shear": "主拱剪切",
-    "tie_combined": "系梁组合",
-    "tie_shear": "系梁剪切",
-}
 
 C_OK = QColor(30, 142, 90)
 C_WARN = QColor(200, 120, 20)
@@ -67,21 +60,28 @@ class FillHeaderView(QHeaderView):
         available = self.width()
         if not count or available <= 0:
             return
-        hints = [max(self.sectionSizeHint(i), 28) for i in range(count)]
+        # hints 是表头文字本身需要的宽度（如「导梁组合应力」），列宽不得小于它，
+        # 否则指标正式名称会被裁掉；空间不足时交给横向滚动条处理。
+        hints = [max(self.sectionSizeHint(i), self.minimumSectionSize())
+                 for i in range(count)]
         total = sum(hints)
-        ratio = available / total
-        widths = [max(int(hint * ratio), 28) for hint in hints]
-        diff = available - sum(widths)
-        if diff > 0:
-            for index in range(min(diff, count)):
+        if available < total:
+            widths = list(hints)
+        else:
+            ratio = available / total
+            widths = [max(int(hint * ratio), hint) for hint in hints]
+            diff = available - sum(widths)
+            for index in range(min(max(diff, 0), count)):
                 widths[index] += 1
-        elif diff < 0:
-            for index in range(count - 1, -1, -1):
-                shrink = min(-diff, widths[index] - 28)
-                widths[index] -= shrink
-                diff += shrink
-                if diff >= 0:
-                    break
+            # 取整余量导致超出时，从富余最多的列回收
+            diff = available - sum(widths)
+            if diff < 0:
+                for index in range(count - 1, -1, -1):
+                    shrink = min(-diff, widths[index] - hints[index])
+                    widths[index] -= shrink
+                    diff += shrink
+                    if diff >= 0:
+                        break
         for index, width in enumerate(widths):
             if self.sectionSize(index) != width:
                 self.resizeSection(index, width)
@@ -315,6 +315,7 @@ class MonitorTab(QWidget):
         self._viewing_history = False
         self._gen_cache: dict[str, TaskSnapshot] = {}
         self._fitness_config: dict | None = None
+        self._detail_selection: dict = {}
         self._poller = ProgressPoller(interval_ms=2000)
         self._poller.snapshot_ready.connect(self.on_snapshot)
         self._setup_ui()
@@ -500,6 +501,17 @@ class MonitorTab(QWidget):
         self.lbl_reco_limit_note.setObjectName("lbl_step_hint")
         compare_layout.addWidget(self.reco_compare)
         compare_layout.addWidget(self.lbl_reco_limit_note)
+        self.detail_btn_row = QWidget(compare_group)
+        detail_btn_layout = QHBoxLayout(self.detail_btn_row)
+        detail_btn_layout.setContentsMargins(0, 0, 0, 0)
+        detail_btn_layout.addStretch(1)
+        self.b_view_detail = QPushButton("查看方案细节")
+        self.b_view_detail.setToolTip(
+            "按所选方案与指标查看随顶推进程变化的逐事件六项指标")
+        self.b_view_detail.clicked.connect(self.open_scheme_detail)
+        detail_btn_layout.addWidget(self.b_view_detail)
+        compare_layout.addWidget(self.detail_btn_row)
+        self.detail_btn_row.setVisible(False)
         compare_layout.addStretch(1)
         self.tables_row.addWidget(compare_group, 1)
 
@@ -531,8 +543,8 @@ class MonitorTab(QWidget):
         self.table = QTableWidget(0, 14)
         self.table.setHorizontalHeaderLabels([
             "case_id", "状态", "代", "个体", "墩数",
-            "导梁组合", "导梁剪切", "主拱组合", "主拱剪切",
-            "系梁组合", "系梁剪切", "可行", "耗时(s)", "适应度",
+            "导梁组合应力", "导梁剪应力", "主拱组合应力", "主拱剪应力",
+            "系梁组合应力", "系梁剪应力", "可行", "耗时(s)", "适应度",
         ])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -745,6 +757,7 @@ class MonitorTab(QWidget):
         self._reco_payload = None
         self._reco_batch = None
         self.b_export_coords.setEnabled(False)
+        self.detail_btn_row.setVisible(False)
         self.lbl_reco_state.setText(message)
         self.reco_progress.setValue(max(0, min(100, int(percent))))
         self.reco_status_widget.setVisible(True)
@@ -860,6 +873,7 @@ class MonitorTab(QWidget):
         self._reco_payload = payload
         self._reco_batch = str(payload.get("batch_id") or "") or None
         self.b_export_coords.setEnabled(True)
+        self.detail_btn_row.setVisible(True)
         self.reco_status_widget.setVisible(False)
         self.lbl_reco_placeholder.setVisible(False)
         self.lbl_reco_reason.setVisible(True)
@@ -1025,6 +1039,19 @@ class MonitorTab(QWidget):
                 row_count,
                 "、".join(scheme["label"] for scheme in schemes),
                 written))
+
+    def open_scheme_detail(self):
+        """打开「查看方案细节」：按用户所选方案与指标展示逐事件指标曲线。"""
+        payload = self._reco_payload
+        if not payload or not payload.get("schemes"):
+            QMessageBox.information(
+                self, "提示", "尚无推荐方案，自动优化完成后才能查看方案细节")
+            return
+        dialog = SchemeDetailDialog(
+            payload, self._exchange_dir, self._output_dir,
+            selection=self._detail_selection, parent=self)
+        dialog.exec_()
+        self._detail_selection = dialog.selection()
 
     # ---------------- 推荐结果载入（最近一次） ----------------
     def _recommendation_file(self, batch_id: str) -> Path:
