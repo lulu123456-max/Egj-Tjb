@@ -2,7 +2,7 @@
 
 > 适用契约：`docs/MetricTrace_JSON_Contract_v1.0.md`（**独立于** `docs/MIDAS_JSON_API_Spec_v1.1.md`）
 > 读者：A 侧（MIDAS 分析程序）开发与对接人员
-> 目的：请 A 侧确认本文与契约草案中的口径、字段与写入方式；确认后按本文实现。
+> 目的：A 侧已逐条答复 Q1–Q11（2026-12-29），本文按答复修订；待 B 侧确认 Q2 同距离共享工况口径、A 侧提供真实样例后定稿实施。
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **目标**：A 侧在按主契约逐个方案完成 MIDAS 计算时，把每个**关键事件（梁体上墩 / 梁体脱离）**处的六项力学指标保留下来，写入独立旁路文件 `MetricTrace_<task_id>.jsonl`，一行一个方案。优化结束后 B 侧从中取出推荐方案 / 力学最优 / 支墩最少三个方案的轨迹用于展示。
 - **不改主契约**：`AnalysisRequest` / `AnalysisResponse` / `schema_version="1.1"` / `result_definition` 全部保持现状；现有主链路的成功判定、六指标单值、失败码与进度边车也不变。
-- **不增加求解**：指标取自 A 侧当前已经计算的关键事件工况，只是把每个事件的值多导出一份；**不要求** A 侧为逐事件曲线新增 MIDAS 求解或补算全阶段工况。
+- **不增加求解**：A 侧当前已一次性取回全部阶段的 `BeamStress` 行，只是只保留了最大值；逐事件指标从已取回的行中按结构组聚合即可，**不要求**新增 MIDAS 求解或补算工况。
 - **A 侧不参与优化**：不做方案筛选、不算适应度、不判断推荐方案。
 
 ---
@@ -23,9 +23,9 @@
 | 文件名 | `MetricTrace_<task_id>.jsonl`，`task_id` 与同批 `AnalysisRequest` 完全一致 |
 | 格式 | UTF-8（无 BOM），JSON Lines：一行 = 一个 case 的轨迹对象（字段见契约 §4） |
 | 初始化 | 任务开始处理请求时，**新建空文件（同名已存在则清空覆盖）**，防止重试导致重复行 |
-| 追加时机 | 每个 case 计算完成（成功或失败）后**立即追加一行并 flush**；不要等整批结束再一次性写 |
+| 追加时机 | 每个**成功** case 计算完成后**立即追加一行并 flush**；并行时由 A 侧主进程集中追加，避免并发写冲突；不要等整批结束再一次性写（答复 Q6） |
 | 写入失败 | 记日志即可，**不得**影响主响应写回与 case 状态；主响应仍是唯一成功判定依据 |
-| 失败 case | 可写一行 `status="failed"`、`events=[]`、`envelope=null`、带 `error`；也可不写，B 端以主响应对应状态为准 |
+| 失败 case | **不写轨迹行**，以主响应对应状态为准；B 端容忍读到 `status="failed"` 行但会忽略（答复 Q6） |
 | 禁止 | 不得使用其他文件名（如 `MetricTrace_<task>_v2.jsonl`、`trace_<task>.json`） |
 
 **伪代码：**
@@ -36,6 +36,8 @@ open(trace_path, "w", encoding="utf-8").close()        # 任务开始：清空/�
 
 for case in request.cases:
     result = run_midas_and_extract(case)               # 主流程（含关键事件计算）
+    if result.status != "success":                     # 失败 case 不写轨迹行
+        continue
     line = build_trace_line(request, case, result)     # 见 §3
     with open(trace_path, "a", encoding="utf-8") as fp:
         fp.write(json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -55,6 +57,7 @@ for case in request.cases:
 3. `pier_id` 沿用请求原值，`pier_type` 沿用请求原值（缺省 `temporary`）。
 
 > 目的：请求里临时墩 `P01…` 基本按 x 递增，但永久墩 `F01…` 是追加在末尾的，字面墩号不等于里程顺序；`pier_no` 保证“事件按墩号沿顶推进程由小到大推进”有唯一、可校验的定义。
+> **实施前提**：A 侧当前解析请求时会丢弃 `pier_id`，实施时需保留请求原值（小改动，答复 Q3）。
 
 ### 步骤 2：生成/确认关键事件清单
 
@@ -63,7 +66,9 @@ for case in request.cases:
 - 只保留发生在顶推窗口内的事件：`0 < distance < launch_end`（窗口外不写，例如初始状态已经压在墩上的不写 `on`，终态仍未脱离的不写 `off`）；
 - 同一 `x` 的上下两排墩同时上墩/脱离时，**每根墩各出一条事件**（`distance` 相同，`pier_no` 连续）；
 - 不写拼装、拆除、最终状态等非"梁体上下墩"事件；
-- `events[]` 按 `distance` 升序排列，`distance` 相同按 `pier_no` 升序，`seq` 从 1 连续递增。
+- `events[]` 按 `distance` 升序排列，`distance` 相同按 `pier_no` 升序，`seq` 从 1 连续递增；同一墩的 `on` 在 `off` 前，与其他墩事件交错（答复 Q11）；
+- **同距离共享工况（答复 Q2，待 B 侧确认）**：同一 `distance` 同时有上墩与脱离时，A 侧只有一个合并 after 工况（`顶推d-上墩+脱离`），该距离下各墩事件共用这一工况的六项指标，不再按单墩区分先后；A 侧内部按同距离合并为事件组，输出时展开为逐墩事件。
+- `distance` 由 B 端墩位 x 与模型前/后支承线几何算出：上墩 `d_on = 墩 x − 前支承线`、脱离 `d_off = 墩 x − 后支承线`，不从阶段名反推，阶段名中的数字即该 d（答复 Q5）。
 
 ### 步骤 3：每个事件取六项指标
 
@@ -80,22 +85,20 @@ for case in request.cases:
 
 - 单位 MPa（MIDAS 输出为 kN/m² 时乘 `1e-3`，与主契约一致）；
 - 数值四舍五入保留 **3 位小数**，必须是 JSON number（不得用字符串、`NaN`、`Infinity`）；
-- 某结构组在该事件时不存在（如导梁尚未安装或已拆除）→ 对应键写 `null`，**不得写 0**；
-- `metrics` 六个键必须全部出现。
+- 某结构组在该事件时不存在（如导梁尚未安装或已拆除）→ 对应键写 `null`，**不得写 0**（答复 Q4）；A 侧正常 M3 模型在事件阶段三组（导梁、主拱、系梁）均存在，一般不会出现 null；若某组整阶段无结果，当前按 `RESULT_EXTRACT_FAILED` 判该 case 失败，不写假值；
+- `metrics` 六个键必须全部出现；`stage_name` 必填，取该事件对应的 after 工况名（答复 Q8）。
 
 ### 步骤 4：计算包络 `envelope`
 
 - 对六个指标键分别取该轨迹所有事件中**非 null 值的最大值**；
 - 某键在所有事件中均为 null → `envelope` 中该键为 `null`。
 
-### 步骤 5：与主响应核对（A 侧自检）
+### 步骤 5：与主响应的口径差异说明（不做相等校验，A 侧答复 Q9）
 
-- 若主响应该 case 的六项指标同样是关键事件包络（当前 A 侧口径），则应有：
-
-  `envelope[k] ≈ AnalysisResponse.results[].mechanics.*.value`（容差 0.001 MPa）
-
-- 不一致时记录日志（写明 `case_id`、指标键、两个值），仍按实际轨迹写出；
-- `status="failed"` 的 case：`events=[]`、`envelope=null`，不计算指标。
+- **两者口径不同**：主响应六值按主契约 v1.1 取「顶推全过程最大绝对值」，统计全部阶段（拼主拱、拼导梁、各事件前/后、最终状态、拆导梁）；轨迹 `envelope` 只统计关键事件 after 工况，因此 `envelope[k]` 一般**小于**主响应对应值。
+- 现成例子：`TASK-GA-INIT-20261225-143838-G001` 的 `G0001_I001`（40 个阶段）中，导梁组合应力最大值在第 39 阶段（最终状态），导梁剪应力、主拱剪应力、系梁剪应力分别在事件前的第 27、19、31 阶段，六项里只有两项落在事件后的第 38 阶段。
+- **自检规则**：不做 `envelope` 与主响应相等（0.001 MPa）的校验；仅当出现 `envelope[k] > 主响应值 + 0.001` 时记日志提示核查（理论上轨迹应为主响应统计范围的子集）。按实际轨迹写出，主响应仍是唯一权威。
+- 失败 case 不写轨迹行（见 §2）。
 
 ### 步骤 6：写出一行 JSONL
 
@@ -104,8 +107,14 @@ for case in request.cases:
 - 示例（节选，完整示例见契约 §5）：
 
 ```json
-{"trace_version":"1.0","task_id":"TASK-GA-INIT-20261228-162436-G001","case_id":"G0001_I001","status":"success","units":{"distance":"m","stress":"MPa"},"launch":{"launch_end":620.5},"events":[{"seq":1,"pier_id":"P01","pier_no":1,"pier_type":"temporary","event":"on","distance":41.92,"metrics":{"guide_combined":120.15,"guide_shear":55.2,"arch_combined":168.4,"arch_shear":99.8,"tie_combined":150.2,"tie_shear":71.3}}],"envelope":{"guide_combined":120.15,"guide_shear":55.2,"arch_combined":168.4,"arch_shear":99.8,"tie_combined":150.2,"tie_shear":71.3},"error":null}
+{"trace_version":"1.0","task_id":"TASK-GA-INIT-20261228-162436-G001","case_id":"G0001_I001","status":"success","units":{"distance":"m","stress":"MPa"},"launch":{"launch_end":620.5},"events":[{"seq":1,"pier_id":"P01","pier_no":1,"pier_type":"temporary","event":"on","distance":41.92,"stage_name":"顶推41.92-上墩","metrics":{"guide_combined":120.15,"guide_shear":55.2,"arch_combined":168.4,"arch_shear":99.8,"tie_combined":150.2,"tie_shear":71.3}}],"envelope":{"guide_combined":120.15,"guide_shear":55.2,"arch_combined":168.4,"arch_shear":99.8,"tie_combined":150.2,"tie_shear":71.3},"error":null}
 ```
+
+### A 侧实施前提（三项小改动，无需额外求解）
+
+1. 请求解析保留 `pier_id` 原值（当前会丢弃）；
+2. 把规划中的 `events`、`launch_end` 带到输出层；
+3. 在现有逐 case 评价后，按 after 阶段从已取回的 `BeamStress` 行中按结构组取六项值并追加 JSONL。
 
 ---
 
@@ -122,13 +131,14 @@ for case in request.cases:
 ## 5. 验收清单（联调时逐项确认）
 
 - [ ] 同一 task 能生成 `MetricTrace_<task_id>.jsonl`，命名与 `task_id` 完全一致；
-- [ ] 每个成功 case 恰有一行；`case_id` 与请求一致且不重复；`trace_version="1.0"`；
+- [ ] 每个成功 case 恰有一行；失败 case 不写行；`case_id` 与请求一致且不重复；`trace_version="1.0"`；
 - [ ] `events` 非空，`seq` 从 1 连续，`distance` 升序，同 distance 时 `pier_no` 升序；
-- [ ] 每条事件都带 `pier_id`、`pier_no`（按 §3 步骤 1 排序）、`event`（`on`/`off`）、`distance`；
+- [ ] 每条事件都带 `pier_id`、`pier_no`（按 §3 步骤 1 排序）、`event`（`on`/`off`）、`distance`、`stage_name`；
 - [ ] `metrics` 六个键齐全，值为 JSON number 或 `null`，单位 MPa、3 位小数；
 - [ ] 结构组不存在的阶段为 `null` 而非 0；
-- [ ] `envelope` 等于各事件对应列的非 null 最大值（容差 0.001 MPa）；
-- [ ] 与主响应六值核对一致（若主响应为关键事件包络）；
+- [ ] `envelope` 等于各事件对应列的非 null 最大值（容差 0.001 MPa），事件内自洽；
+- [ ] 不做 `envelope` 与主响应六值相等校验（两者口径不同：主响应为全过程最大绝对值）；仅核查不存在 `envelope[k] > 主响应值 + 0.001`；
+- [ ] 同距离同时上墩与脱离时共用合并 after 工况指标（Q2，待 B 侧确认）；
 - [ ] 重试同一 task 时文件被重新清空，不产生重复 `case_id` 行；
 - [ ] 追加写失败只记日志，不影响主响应与 case 状态；
 - [ ] 任务运行中可读到已完成的若干行（逐 case 追加已生效）。
@@ -137,26 +147,26 @@ for case in request.cases:
 
 ## 6. 请 A 侧确认的问题
 
-| 编号 | 问题 | 草案默认口径 | A 侧回复 |
+| 编号 | 问题 | 草案默认口径 | A 侧回复（2026-12-29） |
 |---:|---|---|---|
-| Q1 | 关键事件是否只有"梁体上墩 / 梁体脱离"两类？是否包含拼装、拆除、最终状态？ | 仅 `on` / `off`，其余不写 | |
-| Q2 | 每个事件的六项指标取"事件发生后的工况"还是"事件前后两个工况的包络"？ | 事件发生完成后的工况 | |
-| Q3 | 同一 `x` 的上下两排墩，是每根墩各出一条事件（同 `distance`），还是合并为一条？ | 每根墩各一条，`distance` 相同 | |
-| Q4 | 结构组在该事件不存在时写 `null` 是否可行？是否存在 A 侧无法判断"不存在"只能给 0 的情况？ | 写 `null`，不得写 0 | |
-| Q5 | `distance` 的原点与计算方式是否与 B 坐标一致（顶推起点 d=0，沿顶推方向增大）？A 侧现有 `d` 如何得到？ | 顶推起点 0，沿顶推方向增大，保留 3 位小数 | |
-| Q6 | A 侧是否方便逐 case 追加写 JSONL 并 flush？还是只能整批结束后一次性写文件？ | 逐 case 追加；若只能整批写，再协商改为任务级覆盖写但仍为 JSONL | |
-| Q7 | 事件枚举用英文 `on`/`off` 是否可以？是否需要中文/其他命名？ | `on` / `off` | |
-| Q8 | 是否需要保留 `stage_name`（A 侧工况名）与 `analysis_info` 其他字段？ | `stage_name` 可选，建议保留 | |
-| Q9 | 主响应六项指标是否就是这些关键事件的包络？若两者口径不同，请说明差异 | 认为是同一包络，要求 `envelope` 与主响应一致 | |
-| Q10 | 是否需要一份 A 侧真实样例（1 个 case 的完整轨迹行）用于 B 端联调前校验？ | 需要，确认后请提供 1 行样例 | |
-| Q11 | 事件排序：按 `distance` 升序（同距离按 `pier_no` 升序），同一根墩的 `on`、`off` 会与其他墩事件在时序上交错，而不是同一墩两条相邻。是否符合 A 侧计算顺序与 B 侧展示预期？ | 按 `distance` 升序，交错排列 | |
+| Q1 | 关键事件是否只有"梁体上墩 / 梁体脱离"两类？是否包含拼装、拆除、最终状态？ | 仅 `on` / `off`，其余不写 | **是**。仅 `on` / `off`（内部 up / release）；拼主拱、拼导梁、事件前、最终状态、拆导梁不写入 `events` |
+| Q2 | 每个事件的六项指标取"事件发生后的工况"还是"事件前后两个工况的包络"？ | 事件发生完成后的工况 | **取 after**。同一 `distance` 同时上墩与脱离时只有一个合并 after 工况「顶推d-上墩+脱离」，同距离各墩事件共用其指标、无法按单墩区分先后，**待 B 侧确认可接受** |
+| Q3 | 同一 `x` 的上下两排墩，是每根墩各出一条事件（同 `distance`），还是合并为一条？ | 每根墩各一条，`distance` 相同 | **每根墩各一条**，`distance` 相同；`pier_no` 按 §2 排序。A 侧当前解析请求会丢 `pier_id`，实施时保留原值即可 |
+| Q4 | 结构组在该事件不存在时写 `null` 是否可行？是否存在 A 侧无法判断"不存在"只能给 0 的情况？ | 写 `null`，不得写 0 | **可以写 `null`，不写 0**；正常 M3 三组在事件阶段均存在，若某组整阶段无结果，按 `RESULT_EXTRACT_FAILED` 判失败，不写假值 |
+| Q5 | `distance` 的原点与计算方式是否与 B 坐标一致（顶推起点 d=0，沿顶推方向增大）？A 侧现有 `d` 如何得到？ | 顶推起点 0，沿顶推方向增大，保留 3 位小数 | **一致**。由 B 的墩位 x 与模型前/后支承线几何算出：`d_on = 墩 x − 前支承线`，`d_off = 墩 x − 后支承线`；不由阶段名反推，阶段名中数字即该 d，保留 3 位小数 |
+| Q6 | A 侧是否方便逐 case 追加写 JSONL 并 flush？还是只能整批结束后一次性写文件？ | 逐 case 追加；若只能整批写，再协商改为任务级覆盖写但仍为 JSONL | **可以逐 case 追加并 flush**；任务开始清空文件，并行时由主进程集中追加避免写冲突；**失败 case 不写轨迹行**，以主响应为准 |
+| Q7 | 事件枚举用英文 `on`/`off` 是否可以？是否需要中文/其他命名？ | `on` / `off` | **可以**，用 `on` / `off` |
+| Q8 | 是否需要保留 `stage_name`（A 侧工况名）与 `analysis_info` 其他字段？ | `stage_name` 可选，建议保留 | **建议保留 `stage_name`**（契约已改为必填）；after 工况名形如「顶推41.92-上墩」「顶推96.7-脱离」，同距离混合为「顶推d-上墩+脱离」；solver、耗时等仍在主响应 `analysis_info`，不进轨迹 |
+| Q9 | 主响应六项指标是否就是这些关键事件的包络？若两者口径不同，请说明差异 | 认为是同一包络，要求 `envelope` 与主响应一致 | **不是同一口径**。主响应为「顶推全过程最大绝对值」（统计全部阶段）；轨迹 `envelope` 仅统计事件后工况，一般小于主响应。例：`TASK-GA-INIT-20261225-143838-G001` 的 `G0001_I001`（40 阶段）六项中仅两项落在事件后第 38 阶段。建议主响应保持唯一权威，轨迹仅事件内自洽，**不做相等校验**，不一致时最多记日志 |
+| Q10 | 是否需要一份 A 侧真实样例（1 个 case 的完整轨迹行）用于 B 端联调前校验？ | 需要，确认后请提供 1 行样例 | **可以**。口径确认后提供 1 个真实 case 的轨迹行 + 对应主响应 `results` 片段 |
+| Q11 | 事件排序：按 `distance` 升序（同距离按 `pier_no` 升序），同一根墩的 `on`、`off` 会与其他墩事件在时序上交错，而不是同一墩两条相邻。是否符合 A 侧计算顺序与 B 侧展示预期？ | 按 `distance` 升序，交错排列 | **符合**。`distance` 升序、同距离按 `pier_no` 升序，同一墩 `on` 在 `off` 前且与其他墩交错；A 侧内部按同距离合并为事件组，输出时展开为逐墩事件 |
 
 ---
 
 ## 7. 联调步骤建议
 
-1. A 侧按本要求提供 1 个真实 case 的轨迹行 + 对应主响应 `results[]`；
-2. B 侧按契约 §6 校验通过（排序、键名、`envelope` 与主响应一致）；
+1. B 侧确认 Q2（同距离共享合并 after 工况口径），A 侧按本要求提供 1 个真实 case 的轨迹行 + 对应主响应 `results[]`（答复 Q10）；
+2. B 侧按契约 §6 校验通过（排序、键名、`envelope` 事件内自洽；**不做**与主响应相等校验）；
 3. 小批量联调（1 个任务、1 代 case），确认逐 case 追加与 B 端读取；
 4. 全量优化跑通后，核对推荐/力学最优/支墩最少三方案轨迹可查、界面曲线与关键事件对应；
-5. 双方确认后再决定是否合入仓库文档与实现。
+5. 双方确认后再推进 B 侧解析与界面实现。
