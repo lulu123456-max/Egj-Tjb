@@ -344,6 +344,9 @@ QFrame#zoom_bar {
 }
 QDialog#advanced_dialog { background-color: #FFFFFF; }
 QDialog#advanced_dialog QLabel { background-color: transparent; }
+QDialog#export_dialog { background-color: #FFFFFF; }
+QDialog#export_dialog QLabel { background-color: transparent; }
+QDialog#export_dialog QCheckBox { background-color: transparent; }
 QLabel#lbl_adv_param { font-size: 10pt; }
 QPushButton#btn_advanced {
     background-color: #FFFFFF;

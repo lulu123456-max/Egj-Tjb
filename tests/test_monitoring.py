@@ -383,6 +383,77 @@ class TestProgressPoller(unittest.TestCase):
 
         self.assertGreaterEqual(len(seen), 3)
 
+    def test_freeze_stops_timer_and_resume_restarts(self):
+        from src.CoordinateGeneration.monitoring.poller import ProgressPoller
+
+        with tempfile.TemporaryDirectory() as d:
+            _write_request(d, "T-POLL-F", ["C1"])
+            poller = ProgressPoller(interval_ms=60000)
+            self.addCleanup(poller.shutdown)
+            poller.watch("T-POLL-F", d)
+            self.assertTrue(poller._timer.isActive())
+            poller.freeze()
+            self.assertFalse(poller._timer.isActive())
+            self.assertEqual(poller._task_id, "T-POLL-F")  # 目标保留，可恢复
+            poller.resume()
+            self.assertTrue(poller._timer.isActive())
+            poller.shutdown()
+
+
+class TestMonitorPollingFreeze(unittest.TestCase):
+    """优化结束后不再反复扫描：更新时间停在最后一次快照，不随轮询跳动。"""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from src.CoordinateGeneration.qt_runtime import configure_qt_environment
+        configure_qt_environment()
+        from PyQt5.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_terminal_snapshot_freezes_polling_and_keeps_update_time(self):
+        from src.CoordinateGeneration.monitoring.monitor_tab import MonitorTab
+        from src.CoordinateGeneration.monitoring.progress_model import (
+            CaseSnapshot, TaskSnapshot, QUEUED, SUCCESS,
+        )
+        with tempfile.TemporaryDirectory() as d:
+            _write_request(d, "T-DONE", ["C1", "C2"])
+            tab = MonitorTab(output_dir=d)
+            self.addCleanup(tab._poller.shutdown)
+            tab.watch("T-DONE", d)
+            self.assertTrue(tab._poller._timer.isActive())
+
+            # 未完成：继续轮询，更新时间随扫描刷新
+            running = TaskSnapshot(
+                task_id="T-DONE", found_request=True, found_response=False,
+                scanned_at="2026-12-29T09:00:00",
+                cases=[CaseSnapshot("C1", status=SUCCESS),
+                       CaseSnapshot("C2", status=QUEUED)])
+            tab.on_snapshot(running)
+            self.assertTrue(tab._poller._timer.isActive())
+            self.assertEqual(tab.lbl_update.text(), "更新：2026-12-29T09:00:00")
+
+            # 全部 case 出终态：自动冻结轮询，更新时间停在最后一份快照
+            done = TaskSnapshot(
+                task_id="T-DONE", found_request=True, found_response=True,
+                scanned_at="2026-12-29T09:02:30",
+                cases=[CaseSnapshot("C1", status=SUCCESS),
+                       CaseSnapshot("C2", status=SUCCESS)])
+            tab.on_snapshot(done)
+            self.assertFalse(tab._poller._timer.isActive())
+            self.assertEqual(tab._poller._task_id, "T-DONE")
+            self.assertEqual(tab.lbl_update.text(), "更新：2026-12-29T09:02:30")
+
+            # 手动暂停/恢复与重新监视新任务均可再启动轮询
+            tab.resume_polling()
+            self.assertTrue(tab._poller._timer.isActive())
+            tab.freeze_polling()
+            self.assertFalse(tab._poller._timer.isActive())
+            _write_request(d, "T-DONE2", ["C1"])
+            tab.watch("T-DONE2", d)
+            self.assertTrue(tab._poller._timer.isActive())
+            tab._poller.shutdown()
+
 
 class TestMonitorCards(unittest.TestCase):
     @classmethod

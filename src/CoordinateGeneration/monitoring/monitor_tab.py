@@ -2,6 +2,7 @@
 """数据交换与 MIDAS 计算进度监控界面（只读展示）。"""
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
@@ -9,12 +10,14 @@ from pathlib import Path
 from PyQt5.QtCore import Qt, QRect, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QPainter, QPen
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QComboBox, QFileDialog, QFrame, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
-    QTableWidget, QTableWidgetItem, QScrollArea, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QProgressBar,
+    QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QScrollArea,
+    QVBoxLayout, QWidget,
 )
 
 from ..optimization.config import default_fitness_config
+from . import coordinate_export
 from .poller import ProgressPoller
 from .progress_model import (
     FAILED, QUEUED, RUNNING, SUCCESS, CaseSnapshot, TaskSnapshot,
@@ -201,18 +204,110 @@ class SchemeSketchWidget(QWidget):
         return number if math.isfinite(number) else None
 
 
+class ExportCoordinatesDialog(QDialog):
+    """导出方案坐标选项：勾选方案（至少一项）、是否含永久墩、文件格式。"""
+
+    def __init__(self, payload: dict, parent=None):
+        super().__init__(parent)
+        self.setObjectName("export_dialog")
+        self.setWindowTitle("导出方案坐标")
+        self.setModal(True)
+        self._schemes = list((payload or {}).get("schemes") or [])
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+
+        scheme_group = QGroupBox("选择方案（可多选）")
+        scheme_layout = QVBoxLayout(scheme_group)
+        scheme_layout.setSpacing(4)
+        self._checks: list[QCheckBox] = []
+        permanent_count = 0
+        for index, scheme in enumerate(self._schemes):
+            summary = coordinate_export.scheme_summary(scheme, payload)
+            if index == 0:
+                permanent_count = summary["permanent_count"]
+            text = "{}（{} 列 · {} 个临时墩）".format(
+                summary["label"], summary["column_count"],
+                summary["temporary_count"])
+            if summary["duplicate_of"]:
+                text += "　与「{}」布局相同".format(summary["duplicate_of"])
+            check = QCheckBox(text)
+            check.setChecked(index == 0)
+            check.stateChanged.connect(self._refresh_ok)
+            scheme_layout.addWidget(check)
+            self._checks.append(check)
+        layout.addWidget(scheme_group)
+
+        option_group = QGroupBox("导出选项")
+        option_layout = QVBoxLayout(option_group)
+        option_layout.setSpacing(6)
+        if permanent_count:
+            self.cb_permanent = QCheckBox(
+                "包含永久墩（{} 个）".format(permanent_count))
+            self.cb_permanent.setChecked(True)
+        else:
+            self.cb_permanent = QCheckBox("包含永久墩（无）")
+            self.cb_permanent.setChecked(False)
+            self.cb_permanent.setEnabled(False)
+        option_layout.addWidget(self.cb_permanent)
+        fmt_row = QHBoxLayout()
+        fmt_row.addWidget(QLabel("文件格式"))
+        self.cb_format = QComboBox()
+        self.cb_format.addItem("CSV（Excel 可直接打开）", "csv")
+        self.cb_format.addItem("JSON（程序 / 脚本读取）", "json")
+        fmt_row.addWidget(self.cb_format, 1)
+        option_layout.addLayout(fmt_row)
+        layout.addWidget(option_group)
+
+        hint = QLabel(
+            "坐标单位 m，坐标系与图纸一致；临时墩按列编号 T01…，永久墩沿用 F01… 编号。")
+        hint.setWordWrap(True)
+        hint.setObjectName("lbl_step_hint")
+        layout.addWidget(hint)
+
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+        self.b_ok = QPushButton("导出…")
+        self.b_ok.setDefault(True)
+        self.b_ok.clicked.connect(self.accept)
+        self.b_cancel = QPushButton("取消")
+        self.b_cancel.clicked.connect(self.reject)
+        button_row.addWidget(self.b_ok)
+        button_row.addWidget(self.b_cancel)
+        layout.addLayout(button_row)
+        self.setMinimumWidth(380)
+        self._refresh_ok()
+
+    def _refresh_ok(self, *_args):
+        self.b_ok.setEnabled(any(check.isChecked() for check in self._checks))
+
+    def selected_indices(self) -> list[int]:
+        return [index for index, check in enumerate(self._checks)
+                if check.isChecked()]
+
+    def include_permanent(self) -> bool:
+        return self.cb_permanent.isEnabled() and self.cb_permanent.isChecked()
+
+    def fmt(self) -> str:
+        return self.cb_format.currentData() or "csv"
+
+
 class MonitorTab(QWidget):
     """监控页：显示一个任务的数据交换链路与 MIDAS 计算进度。"""
 
     snapshot_ready = pyqtSignal(object)  # TaskSnapshot，供自动优化编排器接管
     enter_midas_requested = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, output_dir=None):
         super().__init__(parent)
         self._snapshot: TaskSnapshot | None = None
         self._cases: list[CaseSnapshot] = []
         self._batch_tasks: dict[str, str] = {}
         self._exchange_dir: Path | None = None
+        self._output_dir = Path(output_dir) if output_dir else Path("exports")
+        # 当前展示的推荐方案 payload 与所属批次（用于导出方案坐标及批次切换）
+        self._reco_payload: dict | None = None
+        self._reco_batch: str | None = None
         # 「查看代」下拉：显示文本 → 真实任务号；历史代快照读一次缓存
         self._generation_tasks: dict[str, str] = {}
         self._watched_task_id: str | None = None
@@ -264,6 +359,12 @@ class MonitorTab(QWidget):
         self.b_export = QPushButton("导出进度报告")
         self.b_export.clicked.connect(self.export_report)
         header.addWidget(self.b_export)
+        self.b_export_coords = QPushButton("导出方案坐标")
+        self.b_export_coords.setToolTip(
+            "选择推荐方案 / 力学最优 / 支墩最少，导出临时墩与永久墩坐标（CSV / JSON）")
+        self.b_export_coords.setEnabled(False)
+        self.b_export_coords.clicked.connect(self.export_coordinates)
+        header.addWidget(self.b_export_coords)
         root.addLayout(header)
 
         status_row = QHBoxLayout()
@@ -573,6 +674,7 @@ class MonitorTab(QWidget):
         self._viewing_history = False
         self._refresh_generation_combo(task_id)
         self._select_generation_combo(task_id)
+        self._sync_recommendation_with_batch(batch)
         self._poller.watch(
             task_id, exchange_dir or default_exchange_dir(), self._fitness_config
         )
@@ -591,6 +693,22 @@ class MonitorTab(QWidget):
             os.startfile(directory)
         except Exception:
             QMessageBox.information(self, "交换目录", directory)
+
+    def freeze_polling(self):
+        """暂停后台轮询（任务已完成或优化终止），保留当前任务与刷新能力。"""
+        self._poller.freeze()
+
+    def resume_polling(self):
+        """恢复被暂停的后台轮询（如自动优化从暂停中继续）。"""
+        self._poller.resume()
+
+    @staticmethod
+    def _snapshot_terminal(snapshot: TaskSnapshot) -> bool:
+        """响应已到且全部 case 进入终态（成功/失败）→ 无需继续轮询。"""
+        return bool(
+            snapshot.found_response
+            and snapshot.total > 0
+            and snapshot.progress >= 1.0)
 
     def on_snapshot(self, snapshot: TaskSnapshot):
         self._snapshot = snapshot
@@ -616,10 +734,17 @@ class MonitorTab(QWidget):
             self._update_reco_placeholder(snapshot)
         self.lbl_warn.setText("；".join(snapshot.warnings[:3]))
         self.lbl_warn.setVisible(bool(snapshot.warnings))
+        # 当前代全部 case 已出终态：停止定时扫描，更新时间停在最后一次扫描时刻。
+        # 需确认轮询器仍指向本快照任务：回调中编排器可能已 watch 下一代，避免误停。
+        if self._snapshot_terminal(snapshot):
+            self._poller.freeze(snapshot.task_id)
 
     def _show_reco_placeholder(self, message: str, percent: int = 0):
         """未产出正式推荐时，在推荐区显示三张占位卡片与当前进度。"""
         self._has_recommendation = False
+        self._reco_payload = None
+        self._reco_batch = None
+        self.b_export_coords.setEnabled(False)
         self.lbl_reco_state.setText(message)
         self.reco_progress.setValue(max(0, min(100, int(percent))))
         self.reco_status_widget.setVisible(True)
@@ -722,25 +847,32 @@ class MonitorTab(QWidget):
         except (TypeError, ValueError):
             return str(value)
 
-    def set_recommendation(self, payload: dict):
-        """展示自动优化结束后的三方案卡片与六项指标比选（面向工程人员）。"""
+    def set_recommendation(self, payload: dict, note: str = ""):
+        """展示自动优化结束后的三方案卡片与六项指标比选（面向工程人员）。
+
+        ``note`` 用于载入历史保存结果时的来源说明（普通完成回调不传）。
+        """
         schemes = (payload or {}).get("schemes", [])
         if not schemes:
             self._show_reco_placeholder("尚未开始自动优化", 0)
             return
         self._has_recommendation = True
+        self._reco_payload = payload
+        self._reco_batch = str(payload.get("batch_id") or "") or None
+        self.b_export_coords.setEnabled(True)
         self.reco_status_widget.setVisible(False)
         self.lbl_reco_placeholder.setVisible(False)
         self.lbl_reco_reason.setVisible(True)
         self.reco_compare.setVisible(True)
         self.lbl_reco_limit_note.setVisible(True)
-        self.lbl_reco_reason.setText(
-            "共迭代 {} 代，终止原因：{}。{}".format(
-                payload.get("generations", 0),
-                payload.get("stop_reason", "—"),
-                schemes[0].get("reason", "") if schemes else "",
-            )
+        reason_text = "共迭代 {} 代，终止原因：{}。{}".format(
+            payload.get("generations", 0),
+            payload.get("stop_reason", "—"),
+            schemes[0].get("reason", "") if schemes else "",
         )
+        if note:
+            reason_text = "{} {}".format(note, reason_text)
+        self.lbl_reco_reason.setText(reason_text)
         warnings = [w for w in (payload.get("pool_warnings") or []) if w]
         if warnings:
             self.lbl_reco_warning.setText(
@@ -847,3 +979,112 @@ class MonitorTab(QWidget):
             QMessageBox.warning(self, "导出失败", str(exc))
             return
         QMessageBox.information(self, "导出完成", str(written))
+
+    # ---------------- 导出方案坐标 ----------------
+    def export_coordinates(self):
+        """弹出选项对话框，把所选方案的临时墩 / 永久墩坐标导出为 CSV / JSON。"""
+        payload = self._reco_payload
+        if not payload or not payload.get("schemes"):
+            QMessageBox.information(
+                self, "提示", "尚无推荐方案，自动优化完成后才能导出坐标")
+            return
+        dialog = ExportCoordinatesDialog(payload, self)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        indices = dialog.selected_indices()
+        if not indices:
+            QMessageBox.information(self, "提示", "请至少选择一个方案")
+            return
+        fmt = dialog.fmt()
+        include_permanent = dialog.include_permanent()
+        default_path = str(
+            self._output_dir / coordinate_export.default_filename(payload, fmt))
+        if fmt == "json":
+            file_filter = "JSON 文件 (*.json)"
+        else:
+            file_filter = "CSV 文件 (*.csv)"
+        path, _selected = QFileDialog.getSaveFileName(
+            self, "导出方案坐标", default_path, file_filter)
+        if not path:
+            return
+        suffix = "." + fmt
+        if not path.lower().endswith(suffix):
+            path += suffix
+        try:
+            schemes = coordinate_export.build_coordinates(
+                payload, indices, include_permanent)
+            written = coordinate_export.write_coordinates(
+                payload, schemes, path, fmt)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+        row_count = len(coordinate_export.coordinate_rows(schemes))
+        QMessageBox.information(
+            self, "导出完成",
+            "已导出 {} 行坐标（{}）。\n{}".format(
+                row_count,
+                "、".join(scheme["label"] for scheme in schemes),
+                written))
+
+    # ---------------- 推荐结果载入（最近一次） ----------------
+    def _recommendation_file(self, batch_id: str) -> Path:
+        return self._output_dir / "Recommended_{}.json".format(batch_id)
+
+    @staticmethod
+    def _read_recommendation(path: Path) -> dict | None:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict) or not data.get("schemes"):
+            return None
+        return data
+
+    def _apply_loaded_recommendation(self, payload: dict, path: Path) -> None:
+        batch = str(payload.get("batch_id") or "")
+        if not batch:
+            prefix = "Recommended_"
+            stem = path.stem
+            batch = stem[len(prefix):] if stem.startswith(prefix) else stem
+            payload["batch_id"] = batch
+        self.set_recommendation(
+            payload, note="（已载入历史推荐结果：{}）".format(path.name))
+
+    def load_latest_recommendation(self) -> bool:
+        """启动时载入最近一次保存的推荐结果，便于直接查看与导出坐标。"""
+        candidates = []
+        for path in self._output_dir.glob("Recommended_*.json"):
+            try:
+                candidates.append((path.stat().st_mtime, path.name, path))
+            except OSError:
+                continue
+        for _, _, path in sorted(candidates, reverse=True):
+            payload = self._read_recommendation(path)
+            if payload is None:
+                continue
+            self._apply_loaded_recommendation(payload, path)
+            return True
+        return False
+
+    def load_recommendation_for_batch(self, batch_id: str) -> bool:
+        """按批次载入其已保存的推荐结果；文件不存在或损坏返回 False。"""
+        if not batch_id:
+            return False
+        path = self._recommendation_file(batch_id)
+        if not path.is_file():
+            return False
+        payload = self._read_recommendation(path)
+        if payload is None:
+            return False
+        payload["batch_id"] = payload.get("batch_id") or batch_id
+        self._apply_loaded_recommendation(payload, path)
+        return True
+
+    def _sync_recommendation_with_batch(self, batch: str) -> None:
+        """监视批次变化时切换推荐区：优先载入该批次结果，没有则回到占位。"""
+        if not batch or self._reco_batch == batch:
+            return
+        if self.load_recommendation_for_batch(batch):
+            return
+        if self._has_recommendation:
+            self._show_reco_placeholder("尚未开始自动优化", 0)
