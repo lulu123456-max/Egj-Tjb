@@ -497,9 +497,14 @@ class OptimizationController(QObject):
             self._fail("没有可用适应度的 Pareto 解，无法给出推荐方案")
             return None
         candidates = self.solver.evaluated_individuals()
+        finite = [ind for ind in candidates if math.isfinite(ind.fitness)]
+        if not finite:
+            self._fail("没有已评价的可行个体，无法给出推荐方案")
+            return None
+        best = min(finite, key=lambda ind: (ind.fitness, ind.pier_count))
+        min_pier = min(finite, key=lambda ind: (ind.pier_count, ind.fitness))
         items = choose_recommendations(
-            front, self.solver.best_individual(),
-            self.solver.min_pier_individual(),
+            front, best, min_pier,
             candidates=candidates,
             fitness_rel_tol=self.fitness_rel_tol,
         )

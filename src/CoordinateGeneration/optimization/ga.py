@@ -1703,7 +1703,10 @@ class GeneticSolver:
             elite_sigs.add(sig)
             next_pop.append(Individual(
                 src.xs, src.a, fitness=src.fitness, feasible=src.feasible,
-                indicators=dict(src.indicators)))
+                indicators=dict(src.indicators),
+                # 精英是已评价个体的副本，不是即将提交的新 case；保留原始
+                # case_id 才能让最终方案的逐事件轨迹找到对应求解结果。
+                case_base=src.case_base, index=src.index))
 
         if self.elite >= 2:
             _keep_elite(min(range(len(pool)), key=lambda k: (
@@ -1751,6 +1754,9 @@ class GeneticSolver:
                 next_pop.append(Individual(src.xs, src.a))
 
         for i, ind in enumerate(next_pop):
+            # 精英复制体保留已评价编号；只有待评价的新个体才分配下一代编号。
+            if math.isfinite(ind.fitness) and ind.case_base:
+                continue
             ind.case_base = "G{:04d}".format(self.gen + 1)
             ind.index = i + 1
 
