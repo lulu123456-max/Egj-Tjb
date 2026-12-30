@@ -59,6 +59,11 @@ _STATUS_DOT_COLORS = {
     "run": "#2672B8",
 }
 
+# 单代 M4 的兜底等待上限。真实算例中 6 个 case、2 个并行实例约需 35 分钟，
+# 原固定 30 分钟会把仍在正常计算的代提前判超时。常规失败由 M4 失败信号
+# 立即上报；这里只保留足够大的异常兜底，且超时后仍可从当前代恢复。
+AUTO_RESPONSE_TIMEOUT_S = 12 * 60 * 60
+
 
 def _set_status_dot(label: QLabel, state: str):
     color = _STATUS_DOT_COLORS.get(state, _STATUS_DOT_COLORS["idle"])
@@ -439,12 +444,25 @@ class JointWindow(QWidget):
         response = Path(exchange_dir) / response_filename(task_id)
         return not response.is_file()
 
+    def _can_resume_auto(self) -> bool:
+        auto = self._auto
+        return bool(
+            auto is not None
+            and getattr(auto, "state", None) == STATE_FAILED
+            and getattr(auto, "can_resume", False)
+        )
+
     def _retry_unfinished_m4_task(self) -> bool:
         if self._m4_busy or self._controller.busy or self.cb_mock_a.isChecked():
             return False
         if not self._model_ready or not self._has_unfinished_m4_task():
             return False
         task_id, exchange_dir = self._last_m4_task
+        if self._can_resume_auto() and self._auto.current_task_id == task_id:
+            self._auto.resume()
+            if not self._auto.is_running():
+                return False
+            self._auto_timeout.start()
         self.monitor_tab.watch(
             task_id, exchange_dir, self.grid_tab._collect_fitness_config()
         )
@@ -744,7 +762,7 @@ class JointWindow(QWidget):
             submit=self._auto_submit,
             fitness_rel_tol=self.grid_tab._collect_ga_params().get(
                 "fitness_rel_tol", 0.01),
-            response_timeout_s=1800,
+            response_timeout_s=AUTO_RESPONSE_TIMEOUT_S,
             batch_id=task_id,
             parent=self,
         )
@@ -806,12 +824,17 @@ class JointWindow(QWidget):
         }.get(state, "run")
         _set_status_dot(self.dot_auto, dot_state)
         running = self._auto is not None and self._auto.is_running()
-        self.b_auto_pause.setEnabled(running or state == STATE_PAUSED)
+        resumable = self._can_resume_auto()
+        if running:
+            self._auto_timeout.start()
+        self.b_auto_pause.setEnabled(running or state == STATE_PAUSED or resumable)
         self.b_auto_pause.blockSignals(True)
         self.b_auto_pause.setChecked(state == STATE_PAUSED)
         self.b_auto_pause.blockSignals(False)
         self.b_auto_pause.setText(
-            "继续自动优化" if state == STATE_PAUSED else "暂停自动优化")
+            "继续自动优化"
+            if state == STATE_PAUSED or resumable
+            else "暂停自动优化")
         self.b_auto_stop.setEnabled(running or state == STATE_PAUSED)
         self.grid_tab.b_ga_init.setEnabled(
             not (self._m4_busy or running or state == STATE_PAUSED))
@@ -824,7 +847,9 @@ class JointWindow(QWidget):
         if state == STATE_FINISHED:
             self.progress_auto.setValue(100)
             return
-        if self._auto is None or state in (STATE_IDLE, STATE_FAILED):
+        if self._auto is None or (
+            state in (STATE_IDLE, STATE_FAILED) and not self._can_resume_auto()
+        ):
             self.progress_auto.setValue(0)
             return
         solver = self._auto.solver
@@ -835,6 +860,12 @@ class JointWindow(QWidget):
     def _on_auto_pause_clicked(self, checked: bool):
         if self._auto is None:
             return
+        if self._can_resume_auto():
+            self.b_auto_pause.blockSignals(True)
+            self.b_auto_pause.setChecked(False)
+            self.b_auto_pause.blockSignals(False)
+            self._resume_failed_auto()
+            return
         if checked:
             self._auto.pause()
             self._cancel_inflight_m4_for_pause()
@@ -843,6 +874,39 @@ class JointWindow(QWidget):
             self._auto.resume()
             self.monitor_tab.resume_polling()
             self._resubmit_cancelled_m4()
+
+    def _resume_failed_auto(self) -> bool:
+        """从可恢复失败继续当前代：有回包就回填，没有就续算同一 task。"""
+
+        if not self._can_resume_auto():
+            return False
+        self._auto.resume()
+        if not self._auto.is_running():
+            return False
+        self._auto_timeout.start()
+        task_id = self._auto.current_task_id
+        if not task_id:
+            return True
+        exchange_dir = Path(self._auto.exchange_dir)
+        self.monitor_tab.watch(
+            task_id, exchange_dir, self.grid_tab._collect_fitness_config()
+        )
+        if self.cb_mock_a.isChecked():
+            if not (exchange_dir / response_filename(task_id)).is_file():
+                return self._submit_generation(task_id, str(exchange_dir))
+            return True
+        if (exchange_dir / response_filename(task_id)).is_file():
+            return True
+        if not self._model_ready:
+            self._m4_retry_pending = True
+            if self._model_path is not None and not self._preparing_model():
+                self._start_midas_preparation(self._model_path)
+            return True
+        if self._controller.busy:
+            self._pending_task = (str(task_id), str(exchange_dir))
+            self._pending_retry.start()
+            return True
+        return self._start_m4(str(task_id), str(exchange_dir))
 
     def _cancel_inflight_m4_for_pause(self):
         """暂停时取消在途 M4：已完成 case 留在检查点，恢复后按同一 task 续算。"""
@@ -920,10 +984,20 @@ class JointWindow(QWidget):
 
     def _on_auto_failed(self, message: str):
         self._auto_timeout.stop()
-        self.monitor_tab.freeze_polling()
+        resumable = self._can_resume_auto()
+        if not resumable:
+            self.monitor_tab.freeze_polling()
         log_event("自动优化失败：{}".format(message))
-        QMessageBox.warning(self, "自动优化已停止", message)
-        self._maybe_close_when_idle()
+        detail = str(message)
+        if resumable:
+            detail += (
+                "\n\n已完成的算例和检查点均已保留。问题解决后点击"
+                "“继续自动优化”即可从当前代接着运行，不会整批重算；"
+                "若本代仍在计算，结果到达后会自动续跑。"
+            )
+        QMessageBox.warning(self, "自动优化已停止", detail)
+        if not resumable:
+            self._maybe_close_when_idle()
 
     def _on_busy_changed(self, busy: bool):
         self._m4_busy = bool(busy)
@@ -939,6 +1013,14 @@ class JointWindow(QWidget):
 
     def _on_m4_failed(self, message: str):
         log_event(f"M4 计算失败：{message}")
+        if self._auto is not None and self._auto.is_running():
+            self._auto.abort(
+                "第 {} 代 A 侧计算失败：{}".format(
+                    self._auto.solver.gen, message
+                ),
+                resumable=True,
+            )
+            return
         QMessageBox.warning(
             self, "M4 计算失败",
             message,

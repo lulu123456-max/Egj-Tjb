@@ -207,6 +207,7 @@ class OptimizationController(QObject):
         self.stop_reason = ""
         self._started_at = None
         self._paused = False
+        self._resumable = False
         self._sync = False
         self._limit_gen = None
         self.result = None
@@ -241,6 +242,16 @@ class OptimizationController(QObject):
     def is_running(self):
         return self.state in (STATE_EXPORTING, STATE_WAIT_A,
                               STATE_APPLYING, STATE_EVOLVING)
+
+    @property
+    def can_resume(self):
+        """失败但仍有请求/检查点时，可从当前代继续而不重算已完成部分。"""
+
+        return bool(
+            self.state == STATE_FAILED
+            and self._resumable
+            and self.current_task_id
+        )
 
     # ---------------- 导出与提交 ----------------
     def export_generation(self, gen=None, save_copy=True):
@@ -323,7 +334,10 @@ class OptimizationController(QObject):
             while self.is_running():
                 if self.response_timeout_s is not None and self._started_at:
                     if time.monotonic() - self._started_at > self.response_timeout_s:
-                        self._fail("第 {} 代等待 A 侧响应超时".format(self.solver.gen))
+                        self._fail(
+                            "第 {} 代等待 A 侧响应超时".format(self.solver.gen),
+                            resumable=True,
+                        )
                         break
                 snapshot = build_snapshot(
                     self.current_task_id, self.exchange_dir, self.fitness_config)
@@ -343,6 +357,17 @@ class OptimizationController(QObject):
             self._set_state(STATE_WAIT_A, "已恢复，继续等待当前代结果")
             if self._sync:
                 self.run_sync()
+        elif self.can_resume:
+            self._paused = False
+            self._resumable = False
+            self.stop_reason = ""
+            self._started_at = time.monotonic()
+            self._set_state(
+                STATE_WAIT_A,
+                "已恢复，继续等待第 {} 代结果".format(self.solver.gen),
+            )
+            if self._sync:
+                self.run_sync()
 
     def stop(self):
         if self.is_running() or self.state == STATE_PAUSED:
@@ -355,14 +380,37 @@ class OptimizationController(QObject):
                 and self._started_at
                 and time.monotonic() - self._started_at > self.response_timeout_s):
             self._fail("第 {} 代等待 A 侧响应超时（{} s）".format(
-                self.solver.gen, self.response_timeout_s))
+                self.solver.gen, self.response_timeout_s), resumable=True)
+
+    def abort(self, message, *, resumable=False):
+        """由外部计算通道调用：当前代等待失败时终止（可保留继续运行资格）。"""
+
+        if self.is_running():
+            self._fail(str(message), resumable=resumable)
 
     # ---------------- 响应处理 ----------------
     def on_snapshot(self, snapshot):
         """生产模式入口：监控页每次扫描到快照时回调。"""
-        if not self.is_running() or self._sync:
+        if self._sync:
             return
         if snapshot.task_id != self.current_task_id:
+            return
+        if (
+            self.can_resume
+            and snapshot.found_response
+            and snapshot.progress >= 1.0
+        ):
+            # 超时或连接失败后 A 侧仍可能把本代结果算完。监控未停时，
+            # 发现完整终态回包就自动恢复当前代，复用现有结果继续进化。
+            self._paused = False
+            self._resumable = False
+            self.stop_reason = ""
+            self._started_at = time.monotonic()
+            self._set_state(
+                STATE_WAIT_A,
+                "检测到第 {} 代已完成回包，继续处理".format(self.solver.gen),
+            )
+        if not self.is_running():
             return
         self.check_timeout()
         if self.state == STATE_WAIT_A:
@@ -434,7 +482,8 @@ class OptimizationController(QObject):
                                  self.early_stop_patience,
                                  self.early_stop_rel)
 
-    def _fail(self, message):
+    def _fail(self, message, *, resumable=False):
+        self._resumable = bool(resumable)
         self.stop_reason = message
         self._set_state(STATE_FAILED, message)
         self.failed.emit(message)
