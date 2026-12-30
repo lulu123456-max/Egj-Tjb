@@ -39,8 +39,11 @@ from src.midas_opt.launch_gui import (  # noqa: E402
     resolve_model_path,
 )
 from src.midas_opt.launch_eval import LaunchEvalError  # noqa: E402
-from src.midas_opt.mapi_client import ClientAbsent  # noqa: E402
-from src.midas_opt.midas_session import MidasSession  # noqa: E402
+from src.midas_opt.mapi_client import ClientAbsent, MapiError  # noqa: E402
+from src.midas_opt.midas_session import (  # noqa: E402
+    MidasSession,
+    MidasStartupError,
+)
 from src.midas_opt.midas_desktop import MidasModelStatus  # noqa: E402
 
 SAMPLE_REQUEST = ROOT / "examples" / "analysis_request_sample.json"
@@ -392,6 +395,86 @@ class TestMidasSession(unittest.TestCase):
         launch.assert_called_once()
         self.assertEqual(session.launch_dedicated(), new)
         self.assertEqual(launch.call_count, 2)
+
+    def test_startup_waits_through_transient_api_error(self):
+        session = MidasSession()
+        transient = MidasStartupError("查询 MIDAS API 连接失败")
+        transient.__cause__ = MapiError(
+            "HTTP 503: service unavailable", status=503, retryable=True
+        )
+        session._is_connected = Mock(side_effect=[transient, True])
+        process = Mock()
+        process.poll.return_value = None
+
+        with patch(
+            "src.midas_opt.midas_session.time.monotonic", return_value=0.0
+        ), patch(
+            "src.midas_opt.midas_session.time.sleep"
+        ) as sleep, patch(
+            "src.midas_opt.midas_session.log_event"
+        ) as log:
+            session._wait_for_instance_connection(
+                process, MapiConfig(key="new-key"), 90.0
+            )
+
+        self.assertEqual(session._is_connected.call_count, 2)
+        sleep.assert_called_once_with(1.0)
+        self.assertEqual(log.call_count, 1)
+        self.assertIn("暂时不可用", log.call_args.args[0])
+
+    def test_startup_does_not_retry_nonretryable_api_error(self):
+        session = MidasSession()
+        error = MidasStartupError("查询 MIDAS API 连接失败")
+        error.__cause__ = MapiError(
+            "HTTP 401: unauthorized", status=401, retryable=False
+        )
+        session._is_connected = Mock(side_effect=error)
+        process = Mock()
+        process.poll.return_value = None
+
+        with self.assertRaises(MidasStartupError):
+            session._wait_for_instance_connection(
+                process, MapiConfig(key="new-key"), 90.0
+            )
+
+        self.assertEqual(session._is_connected.call_count, 1)
+
+    def test_launch_uses_connection_wait_helper(self):
+        from src.midas_opt import midas_session as midas_session_module
+
+        session = MidasSession()
+        process = Mock()
+        process.pid = 1234
+        with patch.object(
+            midas_session_module, "_create_new_key", return_value="new-key"
+        ), patch.object(
+            midas_session_module,
+            "_find_connection_path",
+            return_value=("connection-path", 1, 1),
+        ), patch.object(
+            midas_session_module, "_connection_paths", return_value=[]
+        ), patch.object(
+            midas_session_module, "_write_connection"
+        ), patch.object(
+            midas_session_module,
+            "find_midas_exe",
+            return_value=Path("CVLw.exe"),
+        ), patch.object(
+            midas_session_module.subprocess, "Popen", return_value=process
+        ), patch.object(
+            session, "_wait_for_instance_connection"
+        ) as wait:
+            result = session._launch_new_instance_locked(
+                MapiConfig(key="old-key"), 90.0
+            )
+
+        self.assertEqual(result.key, "new-key")
+        self.assertIs(session._process, process)
+        wait.assert_called_once()
+        wait_args = wait.call_args.args
+        self.assertIs(wait_args[0], process)
+        self.assertEqual(wait_args[1].key, "new-key")
+        self.assertEqual(wait_args[2], 90.0)
 
     def test_shutdown_terminates_owned_instance(self):
         old = MapiConfig(key="old-key")
