@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ._runtime import runtime_paths
 from .launch_stage_plan import FIXED_DOF, SLIDING_DOF, LaunchPlanningResult
 
 
@@ -145,6 +146,7 @@ def build_viewer_payload(result: LaunchPlanningResult, *,
 
 def render_viewer_html(payload: dict[str, Any]) -> str:
     """Render the self-contained offline HTML page."""
-    template = (Path(__file__).with_name(TEMPLATE_NAME)).read_text(encoding="utf-8")
+    template = runtime_paths.resource_path(
+        "src", "midas_opt", TEMPLATE_NAME).read_text(encoding="utf-8")
     data = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     return template.replace("__M2_VIEWER_DATA__", data)

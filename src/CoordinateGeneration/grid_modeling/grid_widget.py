@@ -14,6 +14,8 @@ import math
 import os
 from datetime import datetime
 
+from src import runtime_paths
+
 from ..qt_runtime import configure_qt_environment
 
 configure_qt_environment()
@@ -1635,13 +1637,13 @@ class GridTab(QWidget):
         # 任务号唯一化：避免多次生成互相覆盖，监控也能区分不同批次
         task_id = "TASK-GA-INIT-" + datetime.now().strftime("%Y%m%d-%H%M%S")
         if self.auto_optimize_enabled:
-            path = os.path.join(
-                "exports", "GA_InitialPopulation_{}.json".format(task_id))
+            path = str(runtime_paths.exports_dir() /
+                       "GA_InitialPopulation_{}.json".format(task_id))
         else:
             path, _ = QFileDialog.getSaveFileName(
                 self,
                 "导出初始种群坐标 JSON",
-                "exports/GA_InitialPopulation.json",
+                str(runtime_paths.exports_dir() / "GA_InitialPopulation.json"),
                 "JSON 文件 (*.json)",
             )
             if not path:

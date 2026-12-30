@@ -869,5 +869,192 @@ class TestMetricTraceParallel(unittest.TestCase):
         )
 
 
+class TestCancellation(unittest.TestCase):
+    def test_cancel_stops_new_cases_and_raises_cancelled(self):
+        request = _request(("C1", "C2", "C3", "C4"))
+        cancel_event = threading.Event()
+        evaluator = RecordingEvaluator("A")
+        recorded: list[str] = []
+
+        def recorder(case_id, _result):
+            recorded.append(case_id)
+            cancel_event.set()  # 第 1 个 case 完成即要求取消
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(LaunchEvalError) as ctx:
+                run_parallel_analysis_request(
+                    request, (evaluator,), exchange_dir=directory,
+                    result_recorder=recorder, cancel_event=cancel_event,
+                )
+            response_exists = (
+                Path(directory) / response_filename(request.task_id)
+            ).exists()
+
+        self.assertEqual(ctx.exception.code, "CANCELLED")
+        self.assertEqual(recorded, ["C1"])
+        self.assertEqual(evaluator.seen, ["C1"])
+        self.assertFalse(response_exists)
+
+    def test_inflight_result_after_cancel_is_discarded(self):
+        request = _request(("C1", "C2"))
+        cancel_event = threading.Event()
+        recorded: list[str] = []
+
+        class CancellingEvaluator(RecordingEvaluator):
+            def evaluate_case(self, request_obj, case):
+                result = super().evaluate_case(request_obj, case)
+                cancel_event.set()
+                return result
+
+        evaluator = CancellingEvaluator("A")
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(LaunchEvalError) as ctx:
+                run_parallel_analysis_request(
+                    request, (evaluator,), exchange_dir=directory,
+                    result_recorder=lambda case_id, _r: recorded.append(case_id),
+                    cancel_event=cancel_event,
+                )
+
+        self.assertEqual(ctx.exception.code, "CANCELLED")
+        self.assertEqual(evaluator.seen, ["C1"])
+        self.assertEqual(recorded, [])
+
+    def test_launch_dedicated_evaluators_stops_between_instances_on_cancel(self):
+        cancel_event = threading.Event()
+        sessions: list[_FakeSession] = []
+
+        class CancellingSession(_FakeSession):
+            def launch_dedicated(self):
+                result = super().launch_dedicated()
+                cancel_event.set()
+                return result
+
+        def factory():
+            session = CancellingSession()
+            sessions.append(session)
+            return session
+
+        with patch.object(
+            launch_parallel, "_new_evaluator", return_value=Mock()
+        ), patch.object(launch_parallel.time, "sleep"):
+            workers = launch_dedicated_evaluators(
+                3, "bridge.mcb", profile=object(), session_factory=factory,
+                cancel_event=cancel_event,
+            )
+
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].shutdown_calls, 1)
+        self.assertEqual(workers.evaluators, ())
+        self.assertEqual(workers.sessions, ())
+        self.assertEqual(workers.failures, ())
+
+    def test_cancel_watcher_closes_sessions_and_interrupts_inflight(self):
+        request = _request(("C1", "C2"))
+        cancel_event = threading.Event()
+        release = threading.Event()
+        started = threading.Event()
+
+        class BlockingSession:
+            def __init__(self):
+                self.shutdown_calls = 0
+
+            def shutdown(self):
+                self.shutdown_calls += 1
+                release.set()
+
+        class BlockingEvaluator:
+            def evaluate_case(self, _request_obj, case):
+                started.set()
+                release.wait(5.0)
+                raise RuntimeError("instance closed")
+
+        session = BlockingSession()
+        workers = WorkerSet(
+            evaluators=(BlockingEvaluator(),), sessions=(session,)
+        )
+        outcome: dict = {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+
+            def target():
+                try:
+                    run_request_with_dedicated_workers(
+                        request, base, workers=1, exchange_dir=directory,
+                        run_dir=run_dir, cancel_event=cancel_event,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    outcome["error"] = exc
+
+            with patch.object(
+                launch_parallel,
+                "launch_dedicated_evaluators",
+                return_value=workers,
+            ):
+                thread = threading.Thread(target=target, daemon=True)
+                thread.start()
+                self.assertTrue(started.wait(3.0))
+                cancel_event.set()
+                thread.join(5.0)
+
+            response_exists = (
+                Path(directory) / response_filename(request.task_id)
+            ).exists()
+
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(outcome.get("error"), LaunchEvalError)
+        self.assertEqual(outcome["error"].code, "CANCELLED")
+        self.assertEqual(session.shutdown_calls, 1)
+        self.assertFalse(response_exists)
+
+    def test_cancelled_run_keeps_completed_cases_for_checkpoint_resume(self):
+        request = _request(("C1", "C2", "C3"))
+        cancel_event = threading.Event()
+        first = RecordingEvaluator("A")
+        progress_calls: list[int] = []
+
+        def on_progress(index, _total, _result):
+            progress_calls.append(index)
+            if len(progress_calls) == 1:
+                cancel_event.set()  # C1 已写入检查点后再取消
+
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+            with patch.object(
+                launch_parallel,
+                "launch_dedicated_evaluators",
+                return_value=WorkerSet(
+                    evaluators=(first,), sessions=(Mock(),)),
+            ):
+                with self.assertRaises(LaunchEvalError) as ctx:
+                    run_request_with_dedicated_workers(
+                        request, base, workers=1, exchange_dir=directory,
+                        run_dir=run_dir, cancel_event=cancel_event,
+                        on_progress=on_progress,
+                    )
+                self.assertFalse(
+                    (Path(directory) / response_filename(request.task_id))
+                    .exists()
+                )
+                second = RecordingEvaluator("B")
+                with patch.object(
+                    launch_parallel,
+                    "launch_dedicated_evaluators",
+                    return_value=WorkerSet(
+                        evaluators=(second,), sessions=(Mock(),)),
+                ) as launch_second:
+                    resumed = run_request_with_dedicated_workers(
+                        request, base, workers=1, exchange_dir=directory,
+                        run_dir=run_dir,
+                    )
+
+        self.assertEqual(ctx.exception.code, "CANCELLED")
+        self.assertEqual(progress_calls, [1])
+        self.assertEqual(first.seen, ["C1"])
+        self.assertEqual(second.seen, ["C2", "C3"])
+        self.assertEqual(sorted(resumed.results), ["C1", "C2", "C3"])
+        self.assertTrue(launch_second.called)
+
+
 if __name__ == "__main__":
     unittest.main()

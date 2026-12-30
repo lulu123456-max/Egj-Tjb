@@ -28,6 +28,7 @@ from typing import Callable
 import psutil
 import requests
 
+from ._runtime import runtime_paths
 from .config import MapiConfig, load_config
 from .mapi_client import ClientAbsent, MapiClient, MapiError
 from .mapi_model import HttpMapiGateway, read_api_model
@@ -37,14 +38,15 @@ try:
 except ImportError:  # pragma: no cover - 本界面只在 Windows 运行
     winreg = None  # type: ignore[assignment]
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-LOG_PATH = PROJECT_ROOT / "runs" / "logs" / "midas_session.log"
+# 可写数据根目录（frozen 下为 exe 同级 data/），日志与实例归属记录都落在这里
+PROJECT_ROOT = runtime_paths.data_dir()
+LOG_PATH = runtime_paths.logs_dir() / "midas_session.log"
 REGISTRY_ROOT = r"Software\MIDAS"
 DEFAULT_CONNECTION_PATH = r"Software\MIDAS\CVLwNX_CH\CONNECTION"
 AUTH_VERIFY_URL = "https://moa-engineers.midasit.com/mapikey/verify"
 AUTH_NEW_KEY_URL = "https://moa-engineers.midasit.com/openws/civil"
 CONNECTION_TIMEOUT_S = 90.0
-OWNED_INSTANCES_PATH = PROJECT_ROOT / "runs" / "logs" / "midas_owned_instances.json"
+OWNED_INSTANCES_PATH = runtime_paths.logs_dir() / "midas_owned_instances.json"
 MIDAS_PROCESS_NAMES = {"cvlw.exe", "cvl.exe", "cvlwnx.exe"}
 PROCESS_MATCH_TOLERANCE_S = 2.0
 

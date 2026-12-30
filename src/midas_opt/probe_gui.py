@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ._runtime import runtime_paths
 from .performance_probe import (
     DEFAULT_LAUNCH_TIMEOUT_S,
     DEFAULT_MAX_WORKERS,
@@ -41,7 +42,7 @@ from .performance_probe import (
     run_quick_probe,
 )
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = runtime_paths.data_dir()
 
 
 class PerformanceProbeWorker(QThread):
@@ -257,6 +258,10 @@ class PerformanceProbeWindow(QWidget):
         if not path.is_absolute():
             path = PROJECT_ROOT / path
         path = path.resolve()
+        if not path.is_file() and not Path(raw).expanduser().is_absolute():
+            alt = (runtime_paths.resource_dir() / Path(raw).expanduser()).resolve()
+            if alt.is_file():
+                path = alt
         if not path.is_file():
             raise ValueError(f"探测模型不存在：{path}")
         if path.suffix.lower() != ".mcb":

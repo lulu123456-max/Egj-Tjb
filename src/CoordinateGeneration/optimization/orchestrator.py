@@ -19,6 +19,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from src import runtime_paths
+
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from ..monitoring.progress_model import (
@@ -191,7 +193,7 @@ class OptimizationController(QObject):
                              else default_exchange_dir())
         self.fitness_config = dict(fitness_config or {})
         self.permanent_piers = list(permanent_piers or [])
-        self.output_dir = Path(output_dir) if output_dir else Path("exports")
+        self.output_dir = Path(output_dir) if output_dir else runtime_paths.exports_dir()
         self.submit = submit
         self.early_stop_patience = max(1, int(early_stop_patience))
         self.early_stop_rel = max(0.0, float(early_stop_rel))

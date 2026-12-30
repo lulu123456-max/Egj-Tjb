@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
 
+from ._runtime import runtime_paths
 from .exchange import (
     parse_analysis_request,
     request_filename,
@@ -23,9 +25,9 @@ from .launch_parallel import (
 from .midas_session import get_midas_session, log_event
 from .performance_probe import probe_workers_for_run
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_EXCHANGE_DIR = PROJECT_ROOT / "runs" / "exchange"
-DEFAULT_RUN_DIR = PROJECT_ROOT / "runs" / "launch_eval"
+PROJECT_ROOT = runtime_paths.data_dir()
+DEFAULT_EXCHANGE_DIR = runtime_paths.exchange_dir()
+DEFAULT_RUN_DIR = runtime_paths.launch_eval_dir()
 PREPARATION_WAIT_S = 180.0
 
 _PREPARATION_LOCK = threading.Lock()
@@ -65,6 +67,11 @@ def resolve_model_path(text: str | Path | None) -> Path:
     if not raw:
         raise ValueError("未检测到可用的基础 .mcb 模型文件")
     path = _absolute_path(raw)
+    if not path.is_file() and not Path(raw).expanduser().is_absolute():
+        # 随包分发的模型位于只读资源目录，用户可替换副本优先放在 data/models
+        alt = _absolute_path(raw, base=runtime_paths.resource_dir())
+        if alt.is_file():
+            path = alt
     if not path.is_file():
         raise ValueError(f"基础模型文件不存在：{path}")
     if path.suffix.lower() != ".mcb":
@@ -85,6 +92,7 @@ def execute_m4_task(
     start_attempts: int = 2,
     case_attempts: int = 2,
     progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> RequestRunResult:
     """对一个交换目录中的任务执行 M4。
 
@@ -93,7 +101,9 @@ def execute_m4_task(
     重试同一任务；单实例启动失败则由剩余实例继续完成整批。
 
     ``workers=None`` 时先自动做一次性能探测，再使用探测推荐值；传入
-    正整数则跳过探测，直接按该数值执行。
+    正整数则跳过探测，直接按该数值执行。传入 ``cancel_event`` 后，
+    置位将终止本批专用实例并抛出 ``code=CANCELLED`` 的 LaunchEvalError，
+    不写最终响应，可凭检查点用同一 task_id 续算。
     """
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -150,15 +160,22 @@ def execute_m4_task(
         case_attempts=case_attempts,
         on_progress=on_progress,
         log=on_log,
+        cancel_event=cancel_event,
     )
 
 
 class M4RunWorker(QThread):
-    """在界面线程外执行 M4，避免长时间求解阻塞 Qt 事件循环。"""
+    """在界面线程外执行 M4，避免长时间求解阻塞 Qt 事件循环。
+
+    支持协作式取消：``cancel()`` 置位取消事件后，执行器会关闭本批专用
+    MIDAS 实例打断在途调用并尽快退出，结果通过 ``cancelled`` 信号上报
+    （不写最终响应，已完成 case 留在检查点，可由同一 task_id 续算）。
+    """
 
     log = pyqtSignal(str)
     completed = pyqtSignal(object)
     failed = pyqtSignal(str)
+    cancelled = pyqtSignal(str)
 
     def __init__(
         self,
@@ -176,14 +193,41 @@ class M4RunWorker(QThread):
         self.exchange_dir = str(exchange_dir)
         self.run_dir = str(run_dir) if run_dir is not None else None
         self.workers = None if workers is None else int(workers)
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        """请求取消当前 M4 计算；幂等，可由任意线程调用。"""
+        self._cancel.set()
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
+
+    def _emit_cancelled(self, message: str) -> None:
+        text = message or "已取消"
+        self.log.emit(f"M4 计算已取消：{text}")
+        self.cancelled.emit(text)
 
     def run(self) -> None:  # noqa: D401 - QThread API
         if not _PREPARATION_DONE.is_set():
             self.log.emit("等待 MIDAS 模型准备完成后再开始 M4...")
-            if not _PREPARATION_DONE.wait(timeout=PREPARATION_WAIT_S):
-                self.log.emit("等待 MIDAS 模型准备超时，继续 M4")
-            else:
+            deadline = time.monotonic() + PREPARATION_WAIT_S
+            prepared = False
+            while not prepared:
+                if self._cancel.is_set():
+                    self._emit_cancelled("已取消")
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                prepared = _PREPARATION_DONE.wait(timeout=min(0.1, remaining))
+            if prepared:
                 self.log.emit("MIDAS 模型准备完成，开始 M4")
+            else:
+                self.log.emit("等待 MIDAS 模型准备超时，继续 M4")
+        if self._cancel.is_set():
+            self._emit_cancelled("已取消")
+            return
         self.log.emit(
             f"开始 M4 计算：任务 {self.task_id}，模型 {Path(self.model_path).name}"
         )
@@ -195,8 +239,15 @@ class M4RunWorker(QThread):
                 run_dir=self.run_dir,
                 workers=self.workers,
                 progress=self.log.emit,
+                cancel_event=self._cancel,
             )
         except Exception as exc:  # noqa: BLE001 - 任务级错误统一转给界面
+            if self._cancel.is_set() or (
+                isinstance(exc, LaunchEvalError)
+                and getattr(exc, "code", "") == "CANCELLED"
+            ):
+                self._emit_cancelled(str(exc))
+                return
             message = str(exc) or type(exc).__name__
             self.log.emit(f"M4 计算失败：{message}")
             self.failed.emit(message)
@@ -244,6 +295,7 @@ class M4AutoRunner(QObject):
     started = pyqtSignal(str)
     completed = pyqtSignal(object)
     failed = pyqtSignal(str)
+    cancelled = pyqtSignal(str)
     busy_changed = pyqtSignal(bool)
 
     def __init__(self, parent=None) -> None:
@@ -277,6 +329,7 @@ class M4AutoRunner(QObject):
         self._worker = worker
         worker.completed.connect(self.completed.emit)
         worker.failed.connect(self.failed.emit)
+        worker.cancelled.connect(self.cancelled.emit)
         worker.finished.connect(self._on_finished)
         worker.finished.connect(worker.deleteLater)
         self.busy_changed.emit(True)
@@ -291,14 +344,30 @@ class M4AutoRunner(QObject):
         self.started.emit(str(task_id))
         return True
 
+    def cancel(self) -> bool:
+        """请求取消当前后台 M4 计算；无任务时返回 False。"""
+        worker = self._worker
+        if worker is None:
+            return False
+        worker.cancel()
+        return True
+
     def _on_finished(self) -> None:
         self._worker = None
         self.busy_changed.emit(False)
 
-    def wait(self) -> None:
+    def wait(self, msecs: int = 0) -> bool:
+        """等待后台 M4 线程退出，返回是否已退出。
+
+        ``msecs<=0`` 表示无限等待；正数表示最多等待的毫秒数。
+        """
         worker = self._worker
-        if worker is not None and worker.isRunning():
-            worker.wait()
+        if worker is None:
+            return True
+        if not worker.isRunning():
+            return True
+        finished = worker.wait(int(msecs)) if msecs and msecs > 0 else worker.wait()
+        return bool(finished)
 
 
 __all__ = [
