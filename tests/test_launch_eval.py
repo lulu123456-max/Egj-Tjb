@@ -663,6 +663,86 @@ class TestBatchFiles(unittest.TestCase):
         for item in progress["cases"]:
             self.assertIsInstance(item["elapsed_s"], (int, float))
 
+    def test_completed_task_removes_only_ca6_scratch(self) -> None:
+        request = _request(("C1", "C2"))
+        evaluator = StubEvaluator({"C1": _ok_result, "C2": _ok_result})
+        with tempfile.TemporaryDirectory() as tmp:
+            run_root = Path(tmp) / "run"
+            evaluator.run_dir = run_root
+            task_root = run_root / request.task_id
+            for case in request.cases:
+                case_dir = task_root / case.case_id
+                case_dir.mkdir(parents=True)
+                (case_dir / "model.CA6").write_bytes(b"scratch" * 512)
+                (case_dir / "model.mcb").write_bytes(b"model")
+                (case_dir / "model.OUT").write_text("solver output", encoding="utf-8")
+                (case_dir / "analysis.json").write_text("{}", encoding="utf-8")
+            other_case = task_root / "KEEP" / "model.CA6"
+            other_case.parent.mkdir(parents=True)
+            other_case.write_bytes(b"not requested")
+
+            outcome = run_analysis_request(
+                request, evaluator, exchange_dir=tmp
+            )
+            self.assertEqual(outcome.response["status"], "completed")
+            self.assertTrue(outcome.response_path.is_file())
+            for case in request.cases:
+                case_dir = task_root / case.case_id
+                self.assertFalse((case_dir / "model.CA6").exists())
+                self.assertTrue((case_dir / "model.mcb").is_file())
+                self.assertTrue((case_dir / "model.OUT").is_file())
+                self.assertTrue((case_dir / "analysis.json").is_file())
+            self.assertTrue(other_case.is_file())
+
+    def test_partial_failure_terminal_response_still_removes_ca6(self) -> None:
+        request = _request(("C1", "C2"))
+        evaluator = StubEvaluator({
+            "C1": _ok_result, "C2": _failed_result,
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            run_root = Path(tmp) / "run"
+            evaluator.run_dir = run_root
+            scratches = []
+            for case in request.cases:
+                case_dir = run_root / request.task_id / case.case_id
+                case_dir.mkdir(parents=True)
+                scratch = case_dir / "model.CA6"
+                scratch.write_bytes(b"scratch")
+                scratches.append(scratch)
+
+            outcome = run_analysis_request(
+                request, evaluator, exchange_dir=tmp
+            )
+            remaining = [scratch.exists() for scratch in scratches]
+
+        self.assertEqual(outcome.response["status"], "partial_completed")
+        self.assertFalse(any(remaining))
+
+    def test_scratch_cleanup_failure_does_not_block_final_response(self) -> None:
+        request = _request(("C1",))
+        evaluator = StubEvaluator({"C1": _ok_result})
+        original_unlink = Path.unlink
+
+        def deny_ca6_unlink(path: Path, *args, **kwargs):
+            if path.name == "model.CA6":
+                raise PermissionError("scratch is still locked")
+            return original_unlink(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_root = Path(tmp) / "run"
+            evaluator.run_dir = run_root
+            case_dir = run_root / request.task_id / "C1"
+            case_dir.mkdir(parents=True)
+            scratch = case_dir / "model.CA6"
+            scratch.write_bytes(b"locked")
+            with patch.object(Path, "unlink", deny_ca6_unlink):
+                outcome = run_analysis_request(
+                    request, evaluator, exchange_dir=tmp
+                )
+            self.assertEqual(outcome.response["status"], "completed")
+            self.assertTrue(outcome.response_path.is_file())
+            self.assertTrue(scratch.is_file())
+
     def test_partial_failure_keeps_all_cases(self) -> None:
         request = _request(("C1", "C2"))
         evaluator = StubEvaluator({"C1": _ok_result, "C2": _failed_result})

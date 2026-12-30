@@ -41,6 +41,7 @@ from .launch_mapi_rebuild import rebuild_launch_model_via_api
 from .launch_state import (
     base_model_fingerprint,
     request_fingerprint,
+    safe_component,
 )
 from .mapi_client import ClientAbsent, MapiError
 from .mapi_model import (
@@ -837,6 +838,78 @@ def _write_progress(path: Path, task_id: str,
     write_json(path, build_progress_payload(task_id, states))
 
 
+def _cleanup_task_scratch(
+    task_id: str,
+    case_ids: Sequence[str],
+    roots: Sequence[str | Path | None],
+    *,
+    log: Callable[[str], None] | None = None,
+) -> tuple[int, int]:
+    """终态响应落盘后删除本任务的 MIDAS 求解临时文件 ``model.CA6``。
+
+    只清理最终响应已经写出的任务；取消、断线等待等未完成任务的缓存保留，
+    供同一 task_id 断点续算。``model.mcb``、``analysis.json`` 和其他文件
+    一律保留。清理失败只记日志，不影响最终响应。
+    """
+
+    def announce(message: str) -> None:
+        if log is None:
+            return
+        try:
+            log(message)
+        except Exception:  # noqa: BLE001 - 清理日志不能影响任务结果
+            pass
+
+    resolved_roots: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if root is None:
+            continue
+        try:
+            resolved = Path(root).expanduser().resolve()
+        except (OSError, RuntimeError) as exc:
+            announce(f"跳过无效的 MIDAS 临时目录：{root}：{exc}")
+            continue
+        key = str(resolved).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        resolved_roots.append(resolved)
+
+    removed = 0
+    freed_bytes = 0
+    for root in resolved_roots:
+        task_root = root / safe_component(task_id)
+        for case_id in case_ids:
+            scratch = (
+                task_root / safe_component(case_id) / "model.CA6"
+            )
+            try:
+                size = scratch.stat().st_size
+                scratch.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                announce(
+                    "清理 MIDAS 临时求解文件失败（不影响任务结果）："
+                    f"{scratch}：{type(exc).__name__}: {exc}"
+                )
+                continue
+            removed += 1
+            freed_bytes += int(size)
+
+    if removed:
+        if freed_bytes >= 1024 ** 3:
+            size_text = f"{freed_bytes / (1024 ** 3):.2f} GB"
+        else:
+            size_text = f"{freed_bytes / (1024 ** 2):.1f} MB"
+        announce(
+            f"已清理任务 {task_id} 的 MIDAS 临时求解文件 {removed} 个，"
+            f"释放 {size_text}"
+        )
+    return removed, freed_bytes
+
+
 def run_analysis_request(
     request: ParsedRequest | Mapping[str, Any] | str | Path,
     evaluator: LaunchEvaluator,
@@ -967,6 +1040,15 @@ def run_analysis_request(
             code="FINAL_RESPONSE_EXISTS", recoverable=True,
         )
     write_json(response_path, response)
+    scratch_root = getattr(evaluator, "case_root", None)
+    if scratch_root is None:
+        scratch_root = getattr(evaluator, "run_dir", None)
+    _cleanup_task_scratch(
+        parsed.task_id,
+        [case.case_id for case in parsed.cases],
+        (scratch_root,),
+        log=log_event,
+    )
     return RequestRunResult(
         request=parsed,
         results=results,
