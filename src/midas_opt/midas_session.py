@@ -429,6 +429,50 @@ class MidasSession:
         except MapiError as exc:
             raise MidasStartupError(f"查询 MIDAS API 连接失败：{exc}") from exc
 
+    def _wait_for_instance_connection(
+        self,
+        process: subprocess.Popen,
+        config: MapiConfig,
+        timeout_s: float,
+    ) -> None:
+        """等待专用实例连上；云端短暂 5xx/网络错误不立即判为启动失败。"""
+
+        deadline = time.monotonic() + float(timeout_s)
+        transient_logged = False
+        transient_seen = False
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise MidasStartupError(
+                    f"MIDAS 启动后退出（退出码 {process.returncode}），"
+                    "未建立 API 连接"
+                )
+            try:
+                if self._is_connected(config):
+                    return
+            except MidasStartupError as exc:
+                cause = exc.__cause__
+                if not getattr(cause, "retryable", False):
+                    raise
+                transient_seen = True
+                if not transient_logged:
+                    status = getattr(cause, "status", -1)
+                    reason = (
+                        f"HTTP {status}"
+                        if isinstance(status, int) and status > 0
+                        else str(cause)[:160]
+                    )
+                    log_event(
+                        f"专用 MIDAS API 暂时不可用（{reason}），"
+                        "继续等待连接..."
+                    )
+                    transient_logged = True
+            time.sleep(1.0)
+        suffix = "；等待期间 MAPI 服务曾暂时不可用" if transient_seen else ""
+        raise MidasStartupError(
+            f"等待 MIDAS 建立 API 连接超时（{timeout_s:.0f} 秒）{suffix}；"
+            "请确认本机 MIDAS 未弹出版权/登录/保存对话框"
+        )
+
     def _shutdown_owned_process_locked(self) -> None:
         process = self._process
         if process is None:
@@ -586,25 +630,13 @@ class MidasSession:
             log_event(f"启动专用 MIDAS：{executable}")
             process = subprocess.Popen([str(executable)])
             new_config = replace(current, key=new_key)
-            deadline = time.monotonic() + float(timeout_s)
-            while time.monotonic() < deadline:
-                if process.poll() is not None:
-                    raise MidasStartupError(
-                        f"MIDAS 启动后退出（退出码 {process.returncode}），"
-                        "未建立 API 连接"
-                    )
-                if self._is_connected(new_config):
-                    self._process = process
-                    log_event(
-                        f"专用 MIDAS 已连接（PID {process.pid}）"
-                    )
-                    self._record_owned_process_locked(process)
-                    return new_config
-                time.sleep(1.0)
-            raise MidasStartupError(
-                f"等待 MIDAS 建立 API 连接超时（{timeout_s:.0f} 秒）；"
-                "请确认本机 MIDAS 未弹出版权/登录/保存对话框"
+            self._wait_for_instance_connection(process, new_config, timeout_s)
+            self._process = process
+            log_event(
+                f"专用 MIDAS 已连接（PID {process.pid}）"
             )
+            self._record_owned_process_locked(process)
+            return new_config
         except MidasStartupError:
             if process is not None and process.poll() is None:
                 process.terminate()

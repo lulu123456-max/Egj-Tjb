@@ -52,6 +52,9 @@ DEFAULT_WORKERS = 2
 DEFAULT_START_ATTEMPTS = 2
 DEFAULT_CASE_ATTEMPTS = 2
 DEFAULT_WORKER_RESTARTS = 3
+DEFAULT_RECOVERY_WINDOW_S = 1800.0
+DEFAULT_RECOVERY_BACKOFF_S = 2.0
+DEFAULT_RECOVERY_MAX_BACKOFF_S = 60.0
 PREFLIGHT_SETTLE_S = 1.0
 PREFLIGHT_ATTEMPTS = 2
 
@@ -66,6 +69,21 @@ _CLIENT_LOSS_MARKERS = (
     "remotedisconnected",
     "connection reset by peer",
 )
+
+
+class WorkerRecoveryRequired(LaunchEvalError):
+    """批处理中断时仍有算例排队；不写最终响应，保留检查点供自动续跑。"""
+
+    def __init__(self, pending_case_ids: Sequence[str]) -> None:
+        self.pending_case_ids = tuple(str(case_id) for case_id in pending_case_ids)
+        super().__init__(
+            "仍有 {} 个算例等待专用 MIDAS 实例恢复：{}".format(
+                len(self.pending_case_ids),
+                "、".join(self.pending_case_ids),
+            ),
+            code="MODEL_REBUILD_FAILED",
+            recoverable=True,
+        )
 
 
 @dataclass
@@ -297,6 +315,8 @@ def run_parallel_analysis_request(
 
     提供 ``worker_replacer`` 时，检测到 MAPI 客户端掉线会先让当前 case
     重新排队，再调用它重启对应实例；正常恢复不计入 case 重试次数。
+    若所有 worker 都已退出而仍有排队 case，则抛 ``WorkerRecoveryRequired``
+    并保留排队状态，不写最终响应；上层可据检查点自动续跑。
     """
     parsed = (
         request if isinstance(request, ParsedRequest)
@@ -547,21 +567,20 @@ def run_parallel_analysis_request(
     for thread in threads:
         thread.join()
 
-    # 正常路径不会留下 unfinished；这里只防御 worker 在极端情况下退出。
+    # worker 已全部退出但仍有未完成算例时，不伪造失败终态，也不写最终响应。
+    # 已完成结果已经逐案写入检查点；上层可以用同一 task_id 继续运行。
     with condition:
-        for case in parsed.cases:
-            if case.case_id in unfinished:
-                finish_locked(
-                    case,
-                    _failed_result(
-                        parsed.layout_of(case).layout_id(),
-                        _status_for_code("UNKNOWN_ERROR"),
-                        "UNKNOWN_ERROR",
-                        "worker 未返回该 case 的结果",
-                        recoverable=True,
-                    ),
-                    worker_index=0,
-                )
+        pending_ids = [
+            case.case_id for case in parsed.cases if case.case_id in unfinished
+        ]
+    if pending_ids:
+        _emit(
+            log,
+            "{}；进度保持排队，已完成结果已保存，等待自动恢复".format(
+                "仍有 {} 个算例未返回".format(len(pending_ids))
+            ),
+        )
+        raise WorkerRecoveryRequired(pending_ids)
 
     response = build_analysis_response(parsed, results)
     parse_analysis_response(response)
@@ -594,11 +613,18 @@ def run_request_with_dedicated_workers(
     start_attempts: int = DEFAULT_START_ATTEMPTS,
     case_attempts: int = DEFAULT_CASE_ATTEMPTS,
     worker_restarts: int = DEFAULT_WORKER_RESTARTS,
+    recovery_window_s: float = DEFAULT_RECOVERY_WINDOW_S,
+    recovery_backoff_s: float = DEFAULT_RECOVERY_BACKOFF_S,
+    recovery_max_backoff_s: float = DEFAULT_RECOVERY_MAX_BACKOFF_S,
     on_progress: Callable[[int, int, EvalResult], None] | None = None,
     log: Callable[[str], None] | None = None,
     session_factory: Callable[[], MidasSession] = MidasSession,
 ) -> RequestRunResult:
-    """启动专用实例、并行执行请求并在结束时只关闭本批实例。"""
+    """启动专用实例、并行执行请求并在结束时只关闭本批实例。
+
+    临时断线时先保留已成功的检查点。实例全部暂时不可用不会写成失败终态，
+    而是在 ``recovery_window_s`` 内按退避间隔自动重建实例，只接续排队算例。
+    """
     parsed = (
         request if isinstance(request, ParsedRequest)
         else parse_analysis_request(request)
@@ -649,7 +675,6 @@ def run_request_with_dedicated_workers(
             str(exc), code="UNKNOWN_ERROR", recoverable=True
         ) from exc
 
-    workers_set: WorkerSet | None = None
     sessions_by_index: dict[int, Any] = {}
     sessions_lock = threading.Lock()
 
@@ -662,120 +687,166 @@ def run_request_with_dedicated_workers(
                 f"关闭专用 MIDAS 实例失败：{type(exc).__name__}: {exc}",
             )
 
-    try:
-        checkpoint.load()
-        initial_results = checkpoint.reusable_results(parsed)
-        if initial_results:
-            _emit(
-                log,
-                f"任务 {parsed.task_id} 从 checkpoint 恢复："
-                f"已完成 {len(initial_results)}/{case_count} 个 case，跳过重算",
-            )
-
-        def record_result(case_id: str, result: EvalResult) -> None:
-            checkpoint.record(case_id, result)
-
-        if len(initial_results) >= case_count:
-            return run_parallel_analysis_request(
-                parsed,
-                (),
-                exchange_dir=exchange_dir,
-                on_progress=on_progress,
-                case_attempts=case_attempts,
-                log=log,
-                initial_results=initial_results,
-                result_recorder=record_result,
-            )
-
-        workers_set = launch_dedicated_evaluators(
-            effective_workers,
-            base_model,
-            profile=profile,
-            run_dir=run_dir,
-            case_root=case_root,
-            save_models=save_models,
-            analysis_timeout_s=analysis_timeout_s,
-            table_timeout_s=table_timeout_s,
-            start_attempts=start_attempts,
-            log=log,
-            session_factory=session_factory,
-        )
-        if not workers_set.evaluators:
-            message = "没有可用的专用 MIDAS 实例"
-            if workers_set.failures:
-                message += "：" + "；".join(workers_set.failures)
-            workers_set.close()
-            raise LaunchEvalError(
-                message, code="MODEL_REBUILD_FAILED", recoverable=True
-            )
-
-        sessions_by_index = {
-            index: session
-            for index, session in enumerate(workers_set.sessions, start=1)
-        }
-
-        def replace_worker(index: int, _failed_evaluator: Any) -> Any | None:
-            with sessions_lock:
-                old_session = sessions_by_index.pop(index, None)
-            if old_session is not None:
-                close_worker_session(old_session)
-            _emit(log, f"[实例{index}] 正在启动替换的专用 MIDAS 实例")
-            try:
-                replacement = launch_dedicated_evaluators(
-                    1,
-                    base_model,
-                    profile=profile,
-                    run_dir=run_dir,
-                    case_root=case_root,
-                    save_models=save_models,
-                    analysis_timeout_s=analysis_timeout_s,
-                    table_timeout_s=table_timeout_s,
-                    start_attempts=start_attempts,
-                    log=log,
-                    session_factory=session_factory,
-                    first_worker_index=index,
-                )
-            except Exception as exc:  # noqa: BLE001 - 单个实例重启失败由批次处理
-                _emit(
-                    log,
-                    f"[实例{index}] 替换实例启动异常："
-                    f"{type(exc).__name__}: {exc}",
-                )
-                return None
-            if not replacement.evaluators:
-                detail = "；".join(replacement.failures) or "未返回可用 evaluator"
-                _emit(log, f"[实例{index}] 替换实例启动失败：{detail}")
-                return None
-            with sessions_lock:
-                sessions_by_index[index] = replacement.sessions[0]
-            return replacement.evaluators[0]
-
-        return run_parallel_analysis_request(
-            parsed,
-            workers_set.evaluators,
-            exchange_dir=exchange_dir,
-            on_progress=on_progress,
-            case_attempts=case_attempts,
-            log=log,
-            worker_replacer=replace_worker,
-            worker_restarts=worker_restarts,
-            initial_results=initial_results,
-            result_recorder=record_result,
-        )
-    finally:
+    def close_active_sessions() -> None:
         with sessions_lock:
             active_sessions = list(sessions_by_index.values())
             sessions_by_index.clear()
         for session in active_sessions:
             close_worker_session(session)
+
+    def record_result(case_id: str, result: EvalResult) -> None:
+        checkpoint.record(case_id, result)
+
+    def replace_worker(index: int, _failed_evaluator: Any) -> Any | None:
+        with sessions_lock:
+            old_session = sessions_by_index.pop(index, None)
+        if old_session is not None:
+            close_worker_session(old_session)
+        _emit(log, f"[实例{index}] 正在启动替换的专用 MIDAS 实例")
+        try:
+            replacement = launch_dedicated_evaluators(
+                1,
+                base_model,
+                profile=profile,
+                run_dir=run_dir,
+                case_root=case_root,
+                save_models=save_models,
+                analysis_timeout_s=analysis_timeout_s,
+                table_timeout_s=table_timeout_s,
+                start_attempts=start_attempts,
+                log=log,
+                session_factory=session_factory,
+                first_worker_index=index,
+            )
+        except Exception as exc:  # noqa: BLE001 - 单个实例重启失败由批次处理
+            _emit(
+                log,
+                f"[实例{index}] 替换实例启动异常："
+                f"{type(exc).__name__}: {exc}",
+            )
+            return None
+        if not replacement.evaluators:
+            detail = "；".join(replacement.failures) or "未返回可用 evaluator"
+            _emit(log, f"[实例{index}] 替换实例启动失败：{detail}")
+            replacement.close()
+            return None
+        with sessions_lock:
+            sessions_by_index[index] = replacement.sessions[0]
+        return replacement.evaluators[0]
+
+    try:
+        checkpoint.load()
+        saved_results = checkpoint.reusable_results(parsed)
+        if saved_results:
+            _emit(
+                log,
+                f"任务 {parsed.task_id} 从 checkpoint 恢复："
+                f"已完成 {len(saved_results)}/{case_count} 个 case，跳过重算",
+            )
+        recovery_deadline = time.monotonic() + max(0.0, float(recovery_window_s))
+        recovery_delay = max(0.0, float(recovery_backoff_s))
+        recovery_max_delay = max(recovery_delay, float(recovery_max_backoff_s))
+
+        def wait_for_recovery(reason: str, pending_count: int) -> bool:
+            nonlocal recovery_delay
+            remaining = recovery_deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            wait_s = min(
+                recovery_delay if recovery_delay > 0 else 0.2,
+                remaining,
+            )
+            _emit(
+                log,
+                "{}；{} 个算例保持排队，{:.0f} 秒后自动重建实例".format(
+                    reason, pending_count, wait_s
+                ),
+            )
+            time.sleep(wait_s)
+            recovery_delay = min(
+                max(recovery_delay * 2, 0.2),
+                recovery_max_delay,
+            )
+            return True
+
+        while True:
+            initial_results = checkpoint.reusable_results(parsed)
+            if len(initial_results) >= case_count:
+                return run_parallel_analysis_request(
+                    parsed,
+                    (),
+                    exchange_dir=exchange_dir,
+                    on_progress=on_progress,
+                    case_attempts=case_attempts,
+                    log=log,
+                    initial_results=initial_results,
+                    result_recorder=record_result,
+                )
+
+            workers_set = launch_dedicated_evaluators(
+                effective_workers,
+                base_model,
+                profile=profile,
+                run_dir=run_dir,
+                case_root=case_root,
+                save_models=save_models,
+                analysis_timeout_s=analysis_timeout_s,
+                table_timeout_s=table_timeout_s,
+                start_attempts=start_attempts,
+                log=log,
+                session_factory=session_factory,
+            )
+            if not workers_set.evaluators:
+                message = "没有可用的专用 MIDAS 实例"
+                if workers_set.failures:
+                    message += "：" + "；".join(workers_set.failures)
+                workers_set.close()
+                if not wait_for_recovery(
+                    message, case_count - len(initial_results)
+                ):
+                    raise LaunchEvalError(
+                        message, code="MODEL_REBUILD_FAILED", recoverable=True
+                    )
+                continue
+
+            sessions_by_index = {
+                index: session
+                for index, session in enumerate(workers_set.sessions, start=1)
+            }
+            try:
+                return run_parallel_analysis_request(
+                    parsed,
+                    workers_set.evaluators,
+                    exchange_dir=exchange_dir,
+                    on_progress=on_progress,
+                    case_attempts=case_attempts,
+                    log=log,
+                    worker_replacer=replace_worker,
+                    worker_restarts=worker_restarts,
+                    initial_results=initial_results,
+                    result_recorder=record_result,
+                )
+            except WorkerRecoveryRequired as exc:
+                close_active_sessions()
+                if not wait_for_recovery(
+                    f"专用 MIDAS 实例全部中断（{exc}）",
+                    len(exc.pending_case_ids),
+                ):
+                    raise
+    finally:
+        close_active_sessions()
         task_lock.release()
 
 
 __all__ = [
     "DEFAULT_CASE_ATTEMPTS",
+    "DEFAULT_RECOVERY_BACKOFF_S",
+    "DEFAULT_RECOVERY_MAX_BACKOFF_S",
+    "DEFAULT_RECOVERY_WINDOW_S",
     "DEFAULT_START_ATTEMPTS",
     "DEFAULT_WORKER_RESTARTS",
     "DEFAULT_WORKERS",
+    "WorkerRecoveryRequired",
     "WorkerSet",
     "launch_dedicated_evaluators",
     "run_parallel_analysis_request",

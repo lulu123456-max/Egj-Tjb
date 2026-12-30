@@ -35,6 +35,7 @@ from src.midas_opt.exchange import (  # noqa: E402
 from src.midas_opt.launch_eval import LaunchEvalError  # noqa: E402
 from src.midas_opt.launch_parallel import (  # noqa: E402
     WorkerSet,
+    WorkerRecoveryRequired,
     launch_dedicated_evaluators,
     run_parallel_analysis_request,
     run_request_with_dedicated_workers,
@@ -337,6 +338,42 @@ class TestParallelRequest(unittest.TestCase):
 
         self.assertEqual(len(replacements), 1)
         self.assertTrue(all(result.ok for result in outcome.results.values()))
+
+    def test_unfinished_cases_are_resumable_when_all_workers_exit(self):
+        request = _request(("C1", "C2"))
+        failed = _ConnectionDroppingEvaluator("A")
+        replacements = []
+
+        def replacer(index, evaluator):
+            replacements.append((index, evaluator))
+            return None
+
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(WorkerRecoveryRequired) as ctx:
+                run_parallel_analysis_request(
+                    request,
+                    (failed,),
+                    exchange_dir=directory,
+                    case_attempts=1,
+                    worker_replacer=replacer,
+                    worker_restarts=1,
+                )
+            progress = json.loads(
+                (Path(directory) / progress_filename(request.task_id)).read_text(
+                    encoding="utf-8"
+                )
+            )
+            response_exists = (
+                Path(directory) / response_filename(request.task_id)
+            ).exists()
+
+        self.assertEqual(len(replacements), 1)
+        self.assertEqual(ctx.exception.pending_case_ids, ("C1", "C2"))
+        self.assertEqual(
+            [item["status"] for item in progress["cases"]],
+            ["queued", "queued"],
+        )
+        self.assertFalse(response_exists)
 
     def test_existing_final_response_is_not_overwritten(self):
         request = _request(("C1",))
@@ -689,13 +726,88 @@ class TestHighLevelRunner(unittest.TestCase):
                 with self.assertRaises(LaunchEvalError) as ctx:
                     run_request_with_dedicated_workers(
                         request, base, workers=2, exchange_dir=directory,
-                        run_dir=run_dir,
+                        run_dir=run_dir, recovery_window_s=0,
                     )
             self.assertFalse(
                 (Path(directory) / response_filename(request.task_id)).exists()
             )
         self.assertEqual(ctx.exception.code, "MODEL_REBUILD_FAILED")
         self.assertIn("license busy", str(ctx.exception))
+
+    def test_temporarily_unavailable_workers_then_resume(self):
+        request = _request(("C1", "C2"))
+        unavailable = WorkerSet(
+            evaluators=(), sessions=(), failures=("HTTP 503",)
+        )
+        evaluator = RecordingEvaluator("RECOVERED")
+        session = Mock()
+        recovered = WorkerSet(evaluators=(evaluator,), sessions=(session,))
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+            with patch.object(
+                launch_parallel,
+                "launch_dedicated_evaluators",
+                side_effect=[unavailable, recovered],
+            ) as launch, patch.object(launch_parallel.time, "sleep"):
+                outcome = run_request_with_dedicated_workers(
+                    request,
+                    base,
+                    workers=1,
+                    exchange_dir=directory,
+                    run_dir=run_dir,
+                    recovery_backoff_s=1,
+                )
+
+        self.assertEqual(launch.call_count, 2)
+        self.assertEqual(evaluator.seen, ["C1", "C2"])
+        self.assertTrue(all(result.ok for result in outcome.results.values()))
+        session.shutdown.assert_called_once()
+
+    def test_recovers_lost_worker_pool_and_reuses_checkpoint(self):
+        request = _request(("C1", "C2", "C3"))
+        old_session = Mock()
+        recovered_session = Mock()
+        failed = _ConnectionDroppingEvaluator("OLD")
+        recovered = RecordingEvaluator("RECOVERED")
+        initial = WorkerSet(
+            evaluators=(failed,), sessions=(old_session,)
+        )
+        replacement_failed = WorkerSet(
+            evaluators=(), sessions=(), failures=("HTTP 503",)
+        )
+        replacement_ready = WorkerSet(
+            evaluators=(recovered,), sessions=(recovered_session,)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+            checkpoint = TaskCheckpoint(
+                path=run_dir / "m4_state" / "tasks"
+                / f"{safe_component(request.task_id)}.json",
+                task_id=request.task_id,
+                request_fingerprint=request_fingerprint(request),
+                base_model_fingerprint=base_model_fingerprint(base),
+            )
+            checkpoint.record("C1", _ok_result(request, request.cases[0]))
+            with patch.object(
+                launch_parallel,
+                "launch_dedicated_evaluators",
+                side_effect=[initial, replacement_failed, replacement_ready],
+            ) as launch, patch.object(launch_parallel.time, "sleep") as sleep:
+                outcome = run_request_with_dedicated_workers(
+                    request,
+                    base,
+                    workers=1,
+                    exchange_dir=directory,
+                    run_dir=run_dir,
+                )
+
+        self.assertEqual(launch.call_count, 3)
+        self.assertEqual(failed.seen, ["C2"])
+        self.assertEqual(recovered.seen, ["C2", "C3"])
+        self.assertTrue(all(result.ok for result in outcome.results.values()))
+        old_session.shutdown.assert_called_once()
+        recovered_session.shutdown.assert_called_once()
+        sleep.assert_called_once()
 
 
 class TestMetricTraceParallel(unittest.TestCase):
