@@ -47,6 +47,7 @@ from .mapi_client import ClientAbsent, MapiClient
 from .mapi_model import HttpMapiGateway
 from .metric_trace import append_trace_line, reset_trace_file
 from .midas_session import MidasSession, log_event
+from .power_guard import prevent_idle_sleep
 
 DEFAULT_WORKERS = 2
 DEFAULT_START_ATTEMPTS = 2
@@ -861,6 +862,9 @@ def run_request_with_dedicated_workers(
             sessions_by_index[index] = replacement.sessions[0]
         return replacement.evaluators[0]
 
+    # 长时求解期间阻止系统空闲睡眠；显示器仍可按系统设置熄灭。
+    idle_guard = prevent_idle_sleep()
+    idle_guard.start()
     try:
         checkpoint.load()
         saved_results = checkpoint.reusable_results(parsed)
@@ -980,6 +984,7 @@ def run_request_with_dedicated_workers(
         close_active_sessions()
         if watcher is not None:
             watcher.join(timeout=1.0)
+        idle_guard.close()
         task_lock.release()
 
 

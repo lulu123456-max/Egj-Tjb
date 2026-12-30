@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -198,6 +199,7 @@ class TestOrchestratorSync(unittest.TestCase):
             )
             ctrl.run_sync()
             self.assertEqual(ctrl.state, STATE_FAILED)
+            self.assertFalse(ctrl.can_resume)
             self.assertIn("全部计算失败", ctrl.stop_reason)
             self.assertIsNone(ctrl.result)
 
@@ -279,6 +281,98 @@ class TestOrchestratorAsync(unittest.TestCase):
             ctrl.stop()
             self.assertEqual(ctrl.state, STATE_IDLE)
 
+    def test_timeout_is_resumable_and_late_response_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            solver = build_solver(max_gen=5, pop_size=6)
+            submitted = []
+
+            def submit_but_leave_pending(task_id, request, exchange_dir):
+                submitted.append(task_id)
+                return True
+
+            ctrl = OptimizationController(
+                solver,
+                exchange_dir=tmp_path,
+                output_dir=tmp_path,
+                permanent_piers=PERMANENTS,
+                submit=submit_but_leave_pending,
+                batch_id="TASK-TIMEOUT-RESUME",
+                response_timeout_s=-1,
+            )
+            completed = []
+            ctrl.generation_done.connect(completed.append)
+            ctrl.start_from_generation()
+            task_id = ctrl.current_task_id
+
+            ctrl.check_timeout()
+            self.assertEqual(ctrl.state, STATE_FAILED)
+            self.assertTrue(ctrl.can_resume)
+            self.assertIn("超时", ctrl.stop_reason)
+            ctrl.response_timeout_s = 30
+
+            # A 侧在界面超时后才把完整的本代响应写入交换目录。
+            mock_a_side.main([
+                "--exchange-dir", str(tmp_path),
+                "--task-id", task_id,
+                "--interval", "0.01",
+                "--per-tick", "100",
+                "--fail-rate", "0.0",
+                "--seed", "17",
+            ])
+            snapshot = build_snapshot(task_id, tmp_path, ctrl.fitness_config)
+            self.assertTrue(snapshot.found_response)
+            self.assertEqual(snapshot.progress, 1.0)
+            ctrl.on_snapshot(snapshot)
+
+            self.assertEqual(len(completed), 1)
+            self.assertEqual(completed[0]["gen"], 0)
+            self.assertEqual(ctrl.solver.gen, 1)
+            self.assertEqual(ctrl.state, STATE_WAIT_A)
+            self.assertEqual(len(submitted), 2)
+
+    def test_failed_generation_can_resume_same_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            solver = build_solver(max_gen=5, pop_size=6)
+            ctrl = OptimizationController(
+                solver,
+                exchange_dir=tmp_path,
+                output_dir=tmp_path,
+                permanent_piers=PERMANENTS,
+                submit=lambda *_args: True,
+                batch_id="TASK-MANUAL-RESUME",
+                response_timeout_s=-1,
+            )
+            ctrl.start_from_generation()
+            task_id = ctrl.current_task_id
+            ctrl.check_timeout()
+            self.assertTrue(ctrl.can_resume)
+
+            ctrl.resume()
+
+            self.assertEqual(ctrl.state, STATE_WAIT_A)
+            self.assertFalse(ctrl.can_resume)
+            self.assertEqual(ctrl.current_task_id, task_id)
+            ctrl.stop()
+
+    def test_worker_failure_aborts_auto_as_resumable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = OptimizationController(
+                build_solver(max_gen=5, pop_size=6),
+                exchange_dir=Path(tmp),
+                output_dir=Path(tmp),
+                permanent_piers=PERMANENTS,
+                submit=lambda *_args: True,
+                batch_id="TASK-WORKER-ABORT",
+            )
+            ctrl.start_from_generation()
+            ctrl.abort("第 0 代 A 侧计算失败", resumable=True)
+
+            self.assertEqual(ctrl.state, STATE_FAILED)
+            self.assertTrue(ctrl.can_resume)
+            self.assertIn("A 侧计算失败", ctrl.stop_reason)
+
 
 class TestUIIntegration(unittest.TestCase):
     @classmethod
@@ -345,6 +439,94 @@ class TestUIIntegration(unittest.TestCase):
                 window._on_auto_finished(
                     {"generations": 1, "stop_reason": "测试", "schemes": []})
             freeze.assert_called_once()
+
+    def test_resumable_failure_keeps_polling_and_offers_continue(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window._auto = mock.Mock()
+        window._auto.state = STATE_FAILED
+        window._auto.can_resume = True
+        window._auto.is_running.return_value = False
+        window._auto.solver = mock.Mock(max_gen=10, gen=1)
+        with mock.patch.object(window.monitor_tab, "freeze_polling") as freeze, \
+                mock.patch("src.CoordinateGeneration.main.QMessageBox.warning") as warn, \
+                mock.patch.object(window, "_maybe_close_when_idle"):
+            window._on_auto_state(STATE_FAILED, "第 1 代等待 A 侧响应超时")
+            self.assertTrue(window.b_auto_pause.isEnabled())
+            self.assertEqual(window.b_auto_pause.text(), "继续自动优化")
+
+            window._on_auto_failed("第 1 代等待 A 侧响应超时")
+            freeze.assert_not_called()
+            self.assertIn("继续自动优化", warn.call_args.args[2])
+
+    def test_continue_button_resumes_resumable_failure(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window._auto = mock.Mock()
+        window._auto.state = STATE_FAILED
+        window._auto.can_resume = True
+        window._auto.is_running.return_value = False
+        with mock.patch.object(window, "_resume_failed_auto") as resume:
+            window._on_auto_pause_clicked(True)
+        resume.assert_called_once()
+        self.assertFalse(window.b_auto_pause.isChecked())
+
+    def test_resume_failed_auto_reuses_late_response_or_resubmits(self):
+        from src.CoordinateGeneration.main import JointWindow
+        from src.midas_opt.exchange import response_filename
+
+        with tempfile.TemporaryDirectory() as directory:
+            window = JointWindow()
+            self.addCleanup(window.monitor_tab._poller.shutdown)
+            window._auto = mock.Mock()
+            window._auto.state = STATE_FAILED
+            window._auto.can_resume = True
+            window._auto.is_running.return_value = True
+            window._auto.current_task_id = "T-RESUME"
+            window._auto.exchange_dir = directory
+            window._auto_timeout = mock.Mock()
+            window._model_ready = True
+            window._start_m4 = mock.Mock(return_value=True)
+            window.monitor_tab.watch = mock.Mock()
+
+            self.assertTrue(window._resume_failed_auto())
+            window._auto.resume.assert_called_once_with()
+            window._auto_timeout.start.assert_called_once_with()
+            window._start_m4.assert_called_once_with("T-RESUME", directory)
+            window.monitor_tab.watch.assert_called_once()
+
+            # 本代完整响应已在盘上时只恢复回填/轮询，不再重复提交 M4。
+            window._auto.reset_mock()
+            window._auto.can_resume = True
+            window._auto.current_task_id = "T-RESUME"
+            window._auto.exchange_dir = directory
+            window._start_m4 = mock.Mock(return_value=True)
+            (Path(directory) / response_filename("T-RESUME")).write_text(
+                "{}", encoding="utf-8"
+            )
+            self.assertTrue(window._resume_failed_auto())
+            window._auto.resume.assert_called_once_with()
+            window._start_m4.assert_not_called()
+
+    def test_m4_failure_aborts_waiting_auto_as_resumable(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window._auto = mock.Mock()
+        window._auto.is_running.return_value = True
+        window._auto.solver = mock.Mock(gen=1)
+        with mock.patch("src.CoordinateGeneration.main.QMessageBox.warning") as warn:
+            window._on_m4_failed("专用 MIDAS 暂时不可用")
+        window._auto.abort.assert_called_once_with(
+            "第 1 代 A 侧计算失败：专用 MIDAS 暂时不可用",
+            resumable=True,
+        )
+        warn.assert_not_called()
 
     def test_auto_submit_switches_monitor_to_new_generation(self):
         from src.CoordinateGeneration.main import JointWindow

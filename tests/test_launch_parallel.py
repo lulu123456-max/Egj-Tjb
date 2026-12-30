@@ -547,6 +547,41 @@ class TestHighLevelRunner(unittest.TestCase):
         run.assert_called_once()
         session.shutdown.assert_called_once()
 
+    def test_keeps_system_awake_for_the_whole_batch(self):
+        request = _request(("C1", "C2"))
+        workers = WorkerSet(
+            evaluators=(RecordingEvaluator("A"),), sessions=(Mock(),)
+        )
+        idle_guard = Mock()
+        sentinel = object()
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+            with patch.object(
+                launch_parallel,
+                "prevent_idle_sleep",
+                return_value=idle_guard,
+            ) as guard_factory, patch.object(
+                launch_parallel,
+                "launch_dedicated_evaluators",
+                return_value=workers,
+            ), patch.object(
+                launch_parallel,
+                "run_parallel_analysis_request",
+                return_value=sentinel,
+            ):
+                outcome = run_request_with_dedicated_workers(
+                    request,
+                    base,
+                    workers=1,
+                    exchange_dir=directory,
+                    run_dir=run_dir,
+                )
+
+        self.assertIs(outcome, sentinel)
+        guard_factory.assert_called_once_with()
+        idle_guard.start.assert_called_once_with()
+        idle_guard.close.assert_called_once_with()
+
     def test_worker_count_is_capped_to_case_count(self):
         request = _request(("C1",))
         workers = WorkerSet(
