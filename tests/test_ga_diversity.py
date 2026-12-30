@@ -165,6 +165,38 @@ class TestDualObjectiveElites(unittest.TestCase):
         solver.step()
         self.assertEqual(solver.pop[0].signature(), best.signature())
 
+    def test_elite_copies_keep_evaluated_case_identity(self):
+        """精英只是已评价个体的副本，不能换成未提交计算的下一代编号。"""
+        solver, _ = _make_solver(pop_size=6, elite=2, seed=11)
+        solver.gen = 2
+        by_count = sorted(solver.pop, key=lambda ind: len(ind.xs))
+        fewest = by_count[0]
+        most = by_count[-1]
+        for i, ind in enumerate(solver.pop):
+            ind.case_base = "G0002"
+            ind.index = i + 1
+            ind.fitness = 10.0 - i * 0.1
+            ind.feasible = True
+        most.fitness = 0.5
+        fewest.fitness = 8.0
+        expected = {
+            (most.case_base, most.index),
+            (fewest.case_base, fewest.index),
+        }
+
+        solver.step()
+
+        finite = [ind for ind in solver.pop if isinstance(ind.fitness, float)
+                  and ind.fitness < float("inf")]
+        self.assertEqual(len(finite), 2)
+        self.assertEqual(
+            {(ind.case_base, ind.index) for ind in finite}, expected)
+        self.assertTrue(all(
+            ind.case_base == "G0003"
+            for ind in solver.pop
+            if ind.fitness == float("inf")
+        ))
+
     def test_small_population_does_not_collapse_to_single_layout(self):
         """4 组 × 3 代下不再塌缩为单一列数/单一布局。"""
         for seed in (42, 7):

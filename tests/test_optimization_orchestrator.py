@@ -201,6 +201,39 @@ class TestOrchestratorSync(unittest.TestCase):
             self.assertIn("全部计算失败", ctrl.stop_reason)
             self.assertIsNone(ctrl.result)
 
+    def test_final_schemes_keep_traced_case_ids_after_last_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            submit = make_mock_submit(fail_rate=0.0)
+            ctrl = OptimizationController(
+                build_solver(max_gen=2, pop_size=6),
+                exchange_dir=tmp_path,
+                output_dir=tmp_path,
+                permanent_piers=PERMANENTS,
+                submit=submit,
+                batch_id="TASK-SCHEME-TRACE",
+                response_timeout_s=30,
+            )
+            result = ctrl.run_sync()
+
+            self.assertIsNotNone(result)
+            evaluated = set()
+            for path in tmp_path.glob("AnalysisResponse_*.json"):
+                if path.name.endswith(".progress.json"):
+                    continue
+                response = json.loads(path.read_text(encoding="utf-8"))
+                evaluated.update(
+                    item["case_id"] for item in response.get("results", [])
+                    if item.get("status") == "success"
+                )
+            for scheme in result["schemes"]:
+                self.assertTrue(scheme.get("case_id"), scheme.get("label"))
+                self.assertIn(
+                    scheme["case_id"], evaluated,
+                    "{} 指向未提交计算的下一代编号 {}".format(
+                        scheme.get("label"), scheme.get("case_id")),
+                )
+
     def test_checkpoint_restores_solver_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
