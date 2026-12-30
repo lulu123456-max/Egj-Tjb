@@ -28,6 +28,7 @@ from .launch_eval import (
     LaunchEvalError,
     LaunchEvaluator,
     RequestRunResult,
+    _cleanup_task_scratch,
     _failed_result,
     _progress_states,
     _status_for_code,
@@ -360,6 +361,7 @@ def run_parallel_analysis_request(
     initial_results: Mapping[str, EvalResult] | None = None,
     result_recorder: Callable[[str, EvalResult], None] | None = None,
     cancel_event: threading.Event | None = None,
+    cleanup_scratch: bool = True,
 ) -> RequestRunResult:
     """用多个已就绪 evaluator 并行处理完整请求。
 
@@ -375,6 +377,11 @@ def run_parallel_analysis_request(
     退出（在途请求需由调用方终止对应实例来打断）；此时不写最终响应，
     抛出 ``code=CANCELLED`` 的 :class:`LaunchEvalError`，已完成结果保留
     在检查点中，可用同一 task_id 断点续算。
+
+    最终响应写出后默认删除各 case 的 ``model.CA6`` 求解临时文件；取消或
+    实例全部失联等未写最终响应的路径不清理，保留断点续算缓存。若调用方
+    仍持有专用 MIDAS 实例，可传 ``cleanup_scratch=False``，待关闭实例后
+    再清理本任务临时文件。
     """
     parsed = (
         request if isinstance(request, ParsedRequest)
@@ -676,6 +683,19 @@ def run_parallel_analysis_request(
             code="FINAL_RESPONSE_EXISTS", recoverable=True,
         )
     write_json(response_path, response)
+    if cleanup_scratch:
+        roots: list[str | Path | None] = []
+        for evaluator in evaluator_list:
+            root = getattr(evaluator, "case_root", None)
+            if root is None:
+                root = getattr(evaluator, "run_dir", None)
+            roots.append(root)
+        _cleanup_task_scratch(
+            parsed.task_id,
+            [case.case_id for case in parsed.cases],
+            roots,
+            log=lambda message: _emit(log, message),
+        )
     return RequestRunResult(
         request=parsed,
         results=results,
@@ -774,6 +794,7 @@ def run_request_with_dedicated_workers(
 
     sessions_by_index: dict[int, Any] = {}
     sessions_lock = threading.Lock()
+    final_outcome: RequestRunResult | None = None
 
     def close_worker_session(session: Any) -> None:
         try:
@@ -910,7 +931,7 @@ def run_request_with_dedicated_workers(
             raise_if_cancelled()
             initial_results = checkpoint.reusable_results(parsed)
             if len(initial_results) >= case_count:
-                return run_parallel_analysis_request(
+                final_outcome = run_parallel_analysis_request(
                     parsed,
                     (),
                     exchange_dir=exchange_dir,
@@ -920,7 +941,9 @@ def run_request_with_dedicated_workers(
                     initial_results=initial_results,
                     result_recorder=record_result,
                     cancel_event=cancel_event,
+                    cleanup_scratch=False,
                 )
+                return final_outcome
 
             workers_set = launch_dedicated_evaluators(
                 effective_workers,
@@ -959,7 +982,7 @@ def run_request_with_dedicated_workers(
                     for index, session in enumerate(workers_set.sessions, start=1)
                 })
             try:
-                return run_parallel_analysis_request(
+                final_outcome = run_parallel_analysis_request(
                     parsed,
                     workers_set.evaluators,
                     exchange_dir=exchange_dir,
@@ -971,7 +994,9 @@ def run_request_with_dedicated_workers(
                     initial_results=initial_results,
                     result_recorder=record_result,
                     cancel_event=cancel_event,
+                    cleanup_scratch=False,
                 )
+                return final_outcome
             except WorkerRecoveryRequired as exc:
                 close_active_sessions()
                 if not wait_for_recovery(
@@ -985,7 +1010,18 @@ def run_request_with_dedicated_workers(
         if watcher is not None:
             watcher.join(timeout=1.0)
         idle_guard.close()
-        task_lock.release()
+        try:
+            if final_outcome is not None:
+                # 必须等本批专用 MIDAS 实例全部关闭后再删，否则求解器仍可能
+                # 占用 model.CA6；清理失败只记日志，不影响已落盘的最终响应。
+                _cleanup_task_scratch(
+                    parsed.task_id,
+                    [case.case_id for case in parsed.cases],
+                    (case_root,),
+                    log=lambda message: _emit(log, message),
+                )
+        finally:
+            task_lock.release()
 
 
 __all__ = [

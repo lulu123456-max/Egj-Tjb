@@ -232,6 +232,35 @@ class TestParallelRequest(unittest.TestCase):
         self.assertTrue(all(evaluator.seen for evaluator in evaluators))
         parse_analysis_response(raw)
 
+    def test_terminal_run_removes_saved_case_ca6_scratch(self):
+        request = _request(("C1", "C2"))
+        evaluator = RecordingEvaluator("A")
+        with tempfile.TemporaryDirectory() as directory:
+            case_root = Path(directory) / "cases"
+            evaluator.case_root = case_root
+            task_root = case_root / request.task_id
+            pairs = []
+            for case in request.cases:
+                case_dir = task_root / case.case_id
+                case_dir.mkdir(parents=True)
+                scratch = case_dir / "model.CA6"
+                scratch.write_bytes(b"scratch")
+                model = case_dir / "model.mcb"
+                model.write_bytes(b"model")
+                pairs.append((scratch, model))
+
+            outcome = run_parallel_analysis_request(
+                request, (evaluator,), exchange_dir=directory,
+            )
+            remaining = [
+                (scratch.exists(), model.is_file()) for scratch, model in pairs
+            ]
+            response_exists = outcome.response_path.is_file()
+
+        self.assertTrue(response_exists)
+        self.assertTrue(all(not scratch for scratch, _model in remaining))
+        self.assertTrue(all(model for _scratch, model in remaining))
+
     def test_retries_transient_case_exception_without_duplicate(self):
         request = _request(("C1", "C2"))
         evaluator = RecordingEvaluator("A", fail_once={"C1"})
@@ -546,6 +575,57 @@ class TestHighLevelRunner(unittest.TestCase):
         launch.assert_called_once()
         run.assert_called_once()
         session.shutdown.assert_called_once()
+
+    def test_completed_run_closes_workers_before_removing_ca6(self):
+        request = _request(("C1", "C2"))
+        evaluator = RecordingEvaluator("A")
+        events: list[str] = []
+        session = Mock()
+        session.shutdown.side_effect = lambda: events.append("shutdown")
+        workers = WorkerSet(evaluators=(evaluator,), sessions=(session,))
+        original_cleanup = launch_parallel._cleanup_task_scratch
+
+        def record_cleanup(*args, **kwargs):
+            events.append("cleanup")
+            return original_cleanup(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            base, run_dir = _base_file(directory)
+            task_root = (
+                run_dir / "m4_state" / "cases" / request.task_id
+            )
+            pairs = []
+            for case in request.cases:
+                case_dir = task_root / case.case_id
+                case_dir.mkdir(parents=True)
+                scratch = case_dir / "model.CA6"
+                scratch.write_bytes(b"scratch")
+                model = case_dir / "model.mcb"
+                model.write_bytes(b"model")
+                pairs.append((scratch, model))
+            with patch.object(
+                launch_parallel,
+                "launch_dedicated_evaluators",
+                return_value=workers,
+            ), patch.object(
+                launch_parallel,
+                "_cleanup_task_scratch",
+                side_effect=record_cleanup,
+            ) as cleanup:
+                outcome = run_request_with_dedicated_workers(
+                    request, base, workers=1, exchange_dir=directory,
+                    run_dir=run_dir,
+                )
+            remaining = [
+                (scratch.exists(), model.is_file()) for scratch, model in pairs
+            ]
+            response_exists = outcome.response_path.is_file()
+
+        self.assertTrue(response_exists)
+        self.assertEqual(events, ["shutdown", "cleanup"])
+        cleanup.assert_called_once()
+        self.assertTrue(all(not scratch for scratch, _model in remaining))
+        self.assertTrue(all(model for _scratch, model in remaining))
 
     def test_keeps_system_awake_for_the_whole_batch(self):
         request = _request(("C1", "C2"))
@@ -1055,6 +1135,16 @@ class TestCancellation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             base, run_dir = _base_file(directory)
+            task_root = (
+                run_dir / "m4_state" / "cases" / request.task_id
+            )
+            scratches = []
+            for case in request.cases:
+                case_dir = task_root / case.case_id
+                case_dir.mkdir(parents=True)
+                scratch = case_dir / "model.CA6"
+                scratch.write_bytes(b"scratch")
+                scratches.append(scratch)
             with patch.object(
                 launch_parallel,
                 "launch_dedicated_evaluators",
@@ -1071,6 +1161,7 @@ class TestCancellation(unittest.TestCase):
                     (Path(directory) / response_filename(request.task_id))
                     .exists()
                 )
+                kept_after_cancel = [scratch.exists() for scratch in scratches]
                 second = RecordingEvaluator("B")
                 with patch.object(
                     launch_parallel,
@@ -1082,6 +1173,9 @@ class TestCancellation(unittest.TestCase):
                         request, base, workers=1, exchange_dir=directory,
                         run_dir=run_dir,
                     )
+                remaining_after_resume = [
+                    scratch.exists() for scratch in scratches
+                ]
 
         self.assertEqual(ctx.exception.code, "CANCELLED")
         self.assertEqual(progress_calls, [1])
@@ -1089,6 +1183,8 @@ class TestCancellation(unittest.TestCase):
         self.assertEqual(second.seen, ["C2", "C3"])
         self.assertEqual(sorted(resumed.results), ["C1", "C2", "C3"])
         self.assertTrue(launch_second.called)
+        self.assertTrue(all(kept_after_cancel))
+        self.assertFalse(any(remaining_after_resume))
 
 
 if __name__ == "__main__":
