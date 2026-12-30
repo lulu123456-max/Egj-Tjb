@@ -20,12 +20,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from ._runtime import runtime_paths
 from .mapi_client import MapiClient
 from .midas_session import MidasSession
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = runtime_paths.data_dir()
 DEFAULT_PROBE_DIR = PROJECT_ROOT / "runs" / "probe"
-DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "tjb_simplify" / "TJB_S35_beams.mcb"
+DEFAULT_MODEL_PATH = (runtime_paths.models_dir() / "tjb_simplify"
+                      / "TJB_S35_beams.mcb")
 LATEST_RESULT_NAME = "performance_probe_latest.json"
 RESULT_SCHEMA = "performance_probe_v1"
 

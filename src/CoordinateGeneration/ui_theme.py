@@ -5,19 +5,21 @@
 在程序入口调用 :func:`apply_theme` 即可全局生效。
 """
 
-import os
+from src import runtime_paths
 
 from PyQt5.QtWidgets import QApplication
 
-_QSS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_theme.qss")
-_ASSETS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+# frozen 下资源位于 _MEIPASS/src/CoordinateGeneration/，与仓库层级一致
+_CG_DIR = runtime_paths.resource_path("src", "CoordinateGeneration")
+_QSS_PATH = _CG_DIR / "ui_theme.qss"
+_ASSETS_DIR = _CG_DIR / "assets"
 
 
 def load_theme() -> str:
     """读取 QSS 主题文本，并把 `__ASSETS__` 替换为图标目录的绝对路径。"""
-    with open(_QSS_PATH, "r", encoding="utf-8") as handle:
+    with _QSS_PATH.open("r", encoding="utf-8") as handle:
         style = handle.read()
-    return style.replace("__ASSETS__", _ASSETS_DIR.replace("\\", "/"))
+    return style.replace("__ASSETS__", str(_ASSETS_DIR).replace("\\", "/"))
 
 
 def apply_theme(app: QApplication | None = None) -> str:

@@ -15,13 +15,13 @@ from pathlib import Path
 
 import psutil
 
+from ._runtime import runtime_paths
 from .midas_session import (
     MIDAS_PROCESS_NAMES,
-    PROJECT_ROOT,
     find_midas_exe,
 )
 
-RUN_ROOT = PROJECT_ROOT / "runs" / "launch_eval"
+RUN_ROOT = runtime_paths.launch_eval_dir()
 
 _TITLE_PATH_RE = re.compile(
     r"\[((?:[A-Za-z]:[\\/]|\\\\|/)[^\[\]]+)\]"

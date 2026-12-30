@@ -23,6 +23,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from src import runtime_paths
+
 try:
     from ..optimization import exchange_bridge as bridge
     from ..optimization.fitness import (
@@ -73,9 +75,8 @@ def _safe_read_json(path: Path, warnings: list[str]) -> Any | None:
 
 
 def default_exchange_dir() -> Path:
-    """项目根目录下的 runs/exchange（相对本文件的两层父目录）。"""
-    root = Path(__file__).resolve().parents[3]
-    return root / "runs" / "exchange"
+    """数据根目录下的 runs/exchange（frozen 下为 exe 同级 data/runs/exchange）。"""
+    return runtime_paths.exchange_dir()
 
 
 @dataclass

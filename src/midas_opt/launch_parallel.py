@@ -55,6 +55,29 @@ DEFAULT_WORKER_RESTARTS = 3
 PREFLIGHT_SETTLE_S = 1.0
 PREFLIGHT_ATTEMPTS = 2
 
+CANCEL_CODE = "CANCELLED"
+
+
+def _cancelled(cancel_event: threading.Event | None) -> bool:
+    """协作式取消：置位 ``cancel_event`` 表示调用方要求尽快停止本批计算。"""
+    return cancel_event is not None and cancel_event.is_set()
+
+
+def _sleep_or_cancel(
+    seconds: float, cancel_event: threading.Event | None,
+) -> bool:
+    """等待 ``seconds`` 秒；期间收到取消则提前返回 True。"""
+    if seconds <= 0:
+        return _cancelled(cancel_event)
+    if cancel_event is None:
+        time.sleep(seconds)
+        return False
+    return cancel_event.wait(seconds)
+
+
+class _EvaluationCancelled(Exception):
+    """内部信号：专用实例启动/预检阶段收到取消。"""
+
 _CLIENT_LOSS_MARKERS = (
     "client does not exist",
     "client disconnected",
@@ -175,8 +198,13 @@ def launch_dedicated_evaluators(
     session_factory: Callable[[], MidasSession] = MidasSession,
     first_worker_index: int = 1,
     case_root: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> WorkerSet:
-    """启动最多 ``worker_count`` 个专用实例；单个实例失败不终止其余实例。"""
+    """启动最多 ``worker_count`` 个专用实例；单个实例失败不终止其余实例。
+
+    传入 ``cancel_event`` 时会在实例之间与预检等待期间检查取消，命中后
+    立即关闭已启动的实例并返回已就绪的部分（可能为空）。
+    """
     count = int(worker_count)
     if count < 1:
         raise ValueError("并行 MIDAS 实例数必须至少为 1")
@@ -194,8 +222,12 @@ def launch_dedicated_evaluators(
     preflight_wall_s = 0.0
 
     for index in range(first_index, first_index + count):
+        if _cancelled(cancel_event):
+            break
         last_error: Exception | None = None
         for attempt in range(1, attempts + 1):
+            if _cancelled(cancel_event):
+                break
             session: MidasSession | None = None
             try:
                 session = session_factory()
@@ -218,7 +250,9 @@ def launch_dedicated_evaluators(
                 # MIDAS 的 /config/ver 已可用时，工程界面可能还没完全就绪；
                 # 立即 /doc/open 会偶发 “The project is not opened”。等待后
                 # 重试 preflight，不把这种启动竞态误判成实例不可用。
-                time.sleep(PREFLIGHT_SETTLE_S)
+                _sleep_or_cancel(PREFLIGHT_SETTLE_S, cancel_event)
+                if _cancelled(cancel_event):
+                    raise _EvaluationCancelled()
                 for preflight_try in range(1, PREFLIGHT_ATTEMPTS + 1):
                     try:
                         evaluator.preflight()
@@ -232,8 +266,17 @@ def launch_dedicated_evaluators(
                             f"{preflight_try}/{PREFLIGHT_ATTEMPTS} 次）："
                             f"{type(exc).__name__}: {exc}；稍后重试",
                         )
-                        time.sleep(PREFLIGHT_SETTLE_S)
+                        _sleep_or_cancel(PREFLIGHT_SETTLE_S, cancel_event)
+                        if _cancelled(cancel_event):
+                            raise _EvaluationCancelled()
                 preflight_wall_s += time.perf_counter() - started
+            except _EvaluationCancelled:
+                if session is not None:
+                    try:
+                        _close_worker_session(session)
+                    except Exception:  # noqa: BLE001 - 取消路径只求尽快释放
+                        pass
+                break
             except Exception as exc:  # noqa: BLE001 - 单实例启动失败可重试
                 last_error = exc
                 if session is not None:
@@ -247,11 +290,19 @@ def launch_dedicated_evaluators(
                     f"{type(exc).__name__}: {exc}",
                 )
                 continue
+            if _cancelled(cancel_event):
+                try:
+                    _close_worker_session(session)
+                except Exception:  # noqa: BLE001 - 取消路径只求尽快释放
+                    pass
+                break
             sessions.append(session)
             evaluators.append(evaluator)
             _emit(log, f"专用 MIDAS 实例 {index} 已就绪")
             break
         else:
+            if _cancelled(cancel_event):
+                break
             failures.append(
                 f"实例 {index} 启动失败：{type(last_error).__name__}: {last_error}"
             )
@@ -289,6 +340,7 @@ def run_parallel_analysis_request(
     worker_restarts: int = DEFAULT_WORKER_RESTARTS,
     initial_results: Mapping[str, EvalResult] | None = None,
     result_recorder: Callable[[str, EvalResult], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> RequestRunResult:
     """用多个已就绪 evaluator 并行处理完整请求。
 
@@ -297,11 +349,21 @@ def run_parallel_analysis_request(
 
     提供 ``worker_replacer`` 时，检测到 MAPI 客户端掉线会先让当前 case
     重新排队，再调用它重启对应实例；正常恢复不计入 case 重试次数。
+
+    传入 ``cancel_event`` 时，置位后各 worker 不再领取新 case，并尽快
+    退出（在途请求需由调用方终止对应实例来打断）；此时不写最终响应，
+    抛出 ``code=CANCELLED`` 的 :class:`LaunchEvalError`，已完成结果保留
+    在检查点中，可用同一 task_id 断点续算。
     """
     parsed = (
         request if isinstance(request, ParsedRequest)
         else parse_analysis_request(request)
     )
+    if _cancelled(cancel_event):
+        raise LaunchEvalError(
+            "M4 计算已取消，已完成结果已保存，可断点续算",
+            code=CANCEL_CODE, recoverable=True,
+        )
     evaluator_list = tuple(evaluators)
     if not parsed.cases:
         raise LaunchEvalError("请求中没有 case", code="INVALID_REQUEST", recoverable=False)
@@ -408,9 +470,10 @@ def run_parallel_analysis_request(
         try:
             while True:
                 with condition:
-                    while not pending and unfinished:
-                        condition.wait()
-                    if not unfinished:
+                    while (not pending and unfinished
+                           and not _cancelled(cancel_event)):
+                        condition.wait(timeout=0.2)
+                    if _cancelled(cancel_event) or not unfinished:
                         return
                     current = pending.popleft()
                     mark(current.case_id, "running", 0.0)
@@ -423,10 +486,18 @@ def run_parallel_analysis_request(
                     result = None
                     error = exc
 
+                if _cancelled(cancel_event):
+                    # 取消后不记录在途结果，已完成部分保留在检查点
+                    with condition:
+                        condition.notify_all()
+                    return
+
                 if (
                     worker_replacer is not None
                     and _is_worker_connection_loss(error, result)
                 ):
+                    if _cancelled(cancel_event):
+                        return
                     case_id = current.case_id
                     with condition:
                         if current.case_id not in results:
@@ -453,6 +524,8 @@ def run_parallel_analysis_request(
                         )
                         return
                     _emit(log, f"[实例{worker_index}] 正在重启专用 MIDAS 实例")
+                    if _cancelled(cancel_event):
+                        return
                     replacement = worker_replacer(worker_index, evaluator)
                     if replacement is None:
                         _emit(log, f"实例 {worker_index} 重启失败，停止该实例")
@@ -517,6 +590,8 @@ def run_parallel_analysis_request(
                     except Exception as exc:  # noqa: BLE001 - UI 回调失败不影响结果
                         _emit(log, f"进度回调失败：{type(exc).__name__}: {exc}")
         except BaseException as exc:  # noqa: BLE001 - 防止 worker 异常导致整批悬挂
+            if _cancelled(cancel_event):
+                return
             with condition:
                 if current is not None and current.case_id in unfinished:
                     retry_counts[current.case_id] += 1
@@ -546,6 +621,16 @@ def run_parallel_analysis_request(
         thread.start()
     for thread in threads:
         thread.join()
+
+    if _cancelled(cancel_event):
+        with condition:
+            has_unfinished = bool(unfinished)
+        if has_unfinished:
+            # 不写最终响应：同一 task_id 可凭检查点续算剩余 case
+            raise LaunchEvalError(
+                "M4 计算已取消，已完成结果已保存，可断点续算",
+                code=CANCEL_CODE, recoverable=True,
+            )
 
     # 正常路径不会留下 unfinished；这里只防御 worker 在极端情况下退出。
     with condition:
@@ -597,12 +682,23 @@ def run_request_with_dedicated_workers(
     on_progress: Callable[[int, int, EvalResult], None] | None = None,
     log: Callable[[str], None] | None = None,
     session_factory: Callable[[], MidasSession] = MidasSession,
+    cancel_event: threading.Event | None = None,
 ) -> RequestRunResult:
-    """启动专用实例、并行执行请求并在结束时只关闭本批实例。"""
+    """启动专用实例、并行执行请求并在结束时只关闭本批实例。
+
+    传入 ``cancel_event`` 时，置位后会关闭本批专用实例以打断在途 MAPI
+    调用，并抛出 ``code=CANCELLED`` 的 :class:`LaunchEvalError`；不写最终
+    响应，已完成 case 留在检查点中供同一 task_id 续算。
+    """
     parsed = (
         request if isinstance(request, ParsedRequest)
         else parse_analysis_request(request)
     )
+    if _cancelled(cancel_event):
+        raise LaunchEvalError(
+            "M4 计算已取消，已完成结果已保存，可断点续算",
+            code=CANCEL_CODE, recoverable=True,
+        )
     requested = int(workers)
     if requested < 1:
         raise LaunchEvalError(
@@ -662,7 +758,34 @@ def run_request_with_dedicated_workers(
                 f"关闭专用 MIDAS 实例失败：{type(exc).__name__}: {exc}",
             )
 
+    # 取消监视：置位后立刻关闭本批专用实例，打断在途 analyse/post_table 等
+    # 阻塞调用，让 worker 线程能在秒级退出（否则单案最长等 3600s）。
+    stop_watching = threading.Event()
+    watcher: threading.Thread | None = None
+    if cancel_event is not None:
+        cancel_signal = cancel_event
+
+        def watch_cancel() -> None:
+            while not stop_watching.is_set():
+                if cancel_signal.wait(0.2):
+                    with sessions_lock:
+                        doomed = list(sessions_by_index.values())
+                        sessions_by_index.clear()
+                    for session in doomed:
+                        close_worker_session(session)
+                    return
+
+        watcher = threading.Thread(
+            target=watch_cancel, name="m4-cancel-watch", daemon=True,
+        )
+        watcher.start()
+
     try:
+        if _cancelled(cancel_event):
+            raise LaunchEvalError(
+                "M4 计算已取消，已完成结果已保存，可断点续算",
+                code=CANCEL_CODE, recoverable=True,
+            )
         checkpoint.load()
         initial_results = checkpoint.reusable_results(parsed)
         if initial_results:
@@ -685,6 +808,7 @@ def run_request_with_dedicated_workers(
                 log=log,
                 initial_results=initial_results,
                 result_recorder=record_result,
+                cancel_event=cancel_event,
             )
 
         workers_set = launch_dedicated_evaluators(
@@ -699,7 +823,14 @@ def run_request_with_dedicated_workers(
             start_attempts=start_attempts,
             log=log,
             session_factory=session_factory,
+            cancel_event=cancel_event,
         )
+        if _cancelled(cancel_event):
+            workers_set.close()
+            raise LaunchEvalError(
+                "M4 计算已取消，已完成结果已保存，可断点续算",
+                code=CANCEL_CODE, recoverable=True,
+            )
         if not workers_set.evaluators:
             message = "没有可用的专用 MIDAS 实例"
             if workers_set.failures:
@@ -709,12 +840,15 @@ def run_request_with_dedicated_workers(
                 message, code="MODEL_REBUILD_FAILED", recoverable=True
             )
 
-        sessions_by_index = {
-            index: session
-            for index, session in enumerate(workers_set.sessions, start=1)
-        }
+        with sessions_lock:
+            sessions_by_index.update({
+                index: session
+                for index, session in enumerate(workers_set.sessions, start=1)
+            })
 
         def replace_worker(index: int, _failed_evaluator: Any) -> Any | None:
+            if _cancelled(cancel_event):
+                return None
             with sessions_lock:
                 old_session = sessions_by_index.pop(index, None)
             if old_session is not None:
@@ -734,6 +868,7 @@ def run_request_with_dedicated_workers(
                     log=log,
                     session_factory=session_factory,
                     first_worker_index=index,
+                    cancel_event=cancel_event,
                 )
             except Exception as exc:  # noqa: BLE001 - 单个实例重启失败由批次处理
                 _emit(
@@ -741,6 +876,10 @@ def run_request_with_dedicated_workers(
                     f"[实例{index}] 替换实例启动异常："
                     f"{type(exc).__name__}: {exc}",
                 )
+                return None
+            if _cancelled(cancel_event):
+                for session in replacement.sessions:
+                    close_worker_session(session)
                 return None
             if not replacement.evaluators:
                 detail = "；".join(replacement.failures) or "未返回可用 evaluator"
@@ -761,8 +900,12 @@ def run_request_with_dedicated_workers(
             worker_restarts=worker_restarts,
             initial_results=initial_results,
             result_recorder=record_result,
+            cancel_event=cancel_event,
         )
     finally:
+        stop_watching.set()
+        if watcher is not None:
+            watcher.join(timeout=1.0)
         with sessions_lock:
             active_sessions = list(sessions_by_index.values())
             sessions_by_index.clear()
@@ -772,6 +915,7 @@ def run_request_with_dedicated_workers(
 
 
 __all__ = [
+    "CANCEL_CODE",
     "DEFAULT_CASE_ATTEMPTS",
     "DEFAULT_START_ATTEMPTS",
     "DEFAULT_WORKER_RESTARTS",

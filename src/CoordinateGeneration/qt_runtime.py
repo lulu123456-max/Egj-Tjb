@@ -62,8 +62,15 @@ def _configure_fonts():
 
 
 def configure_qt_environment():
-    """配置当前解释器对应的 Qt 插件路径，返回 plugins 目录；未找到返回 None。"""
+    """配置当前解释器对应的 Qt 插件路径，返回 plugins 目录；未找到返回 None。
+
+    frozen（PyInstaller）模式下插件目录由 PyInstaller 的 runtime hook 设置，
+    此处必须直接返回，否则末尾「清理指向其他环境的 QT_PLUGIN_PATH」会把
+    ``_MEIPASS/PyQt5/Qt5/plugins`` 误判为外部残留并删除，导致启动即 Qt 插件报错。
+    """
     _configure_fonts()
+    if getattr(sys, "frozen", False):
+        return None
     plugin_root = None
     platforms_dir = None
 

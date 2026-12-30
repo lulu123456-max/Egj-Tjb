@@ -38,6 +38,7 @@ from src.midas_opt.launch_gui import (  # noqa: E402
     execute_m4_task,
     resolve_model_path,
 )
+from src.midas_opt.launch_eval import LaunchEvalError  # noqa: E402
 from src.midas_opt.mapi_client import ClientAbsent  # noqa: E402
 from src.midas_opt.midas_session import MidasSession  # noqa: E402
 from src.midas_opt.midas_desktop import MidasModelStatus  # noqa: E402
@@ -165,7 +166,7 @@ class TestM4RunWorker(unittest.TestCase):
 
         def fake_execute(
             task_id, model_path, exchange_dir, *,
-            run_dir=None, workers=None, progress=None,
+            run_dir=None, workers=None, progress=None, cancel_event=None,
         ):
             calls.append((task_id, model_path, exchange_dir, run_dir, workers))
             if progress:
@@ -206,6 +207,62 @@ class TestM4RunWorker(unittest.TestCase):
         self.assertEqual(completed, [])
         self.assertEqual(failed, ["模型不可读"])
         self.assertIn("模型不可读", "\n".join(logs))
+
+    def test_worker_cancel_emits_cancelled_signal_not_failure(self):
+        logs: list[str] = []
+        failed: list[str] = []
+        cancelled: list[str] = []
+        completed: list[object] = []
+        seen_cancel_events: list[threading.Event] = []
+
+        def fake_execute(
+            task_id, model_path, exchange_dir, *,
+            run_dir=None, workers=None, progress=None, cancel_event=None,
+        ):
+            seen_cancel_events.append(cancel_event)
+            worker.cancel()
+            raise LaunchEvalError(
+                "M4 计算已取消，已完成结果已保存，可断点续算",
+                code="CANCELLED", recoverable=True,
+            )
+
+        ready = threading.Event()
+        ready.set()
+        worker = M4RunWorker("T1", "bridge.mcb", "exchange")
+        worker.log.connect(logs.append)
+        worker.failed.connect(failed.append)
+        worker.cancelled.connect(cancelled.append)
+        worker.completed.connect(completed.append)
+        with patch.object(launch_gui, "_PREPARATION_DONE", ready), patch.object(
+            launch_gui, "execute_m4_task", side_effect=fake_execute
+        ):
+            worker.run()
+
+        self.assertEqual(len(seen_cancel_events), 1)
+        self.assertTrue(seen_cancel_events[0].is_set())
+        self.assertEqual(completed, [])
+        self.assertEqual(failed, [])
+        self.assertEqual(len(cancelled), 1)
+        self.assertIn("取消", "\n".join(logs))
+        self.assertNotIn("M4 计算失败", "\n".join(logs))
+
+    def test_worker_cancel_during_preparation_wait_exits_without_m4(self):
+        logs: list[str] = []
+        cancelled: list[str] = []
+        blocked = threading.Event()  # 未置位：模拟模型准备尚未完成
+        with patch.object(launch_gui, "_PREPARATION_DONE", blocked):
+            worker = M4RunWorker("T1", "bridge.mcb", "exchange")
+            worker.log.connect(logs.append)
+            worker.cancelled.connect(cancelled.append)
+            worker.cancel()
+            with patch.object(
+                launch_gui, "execute_m4_task",
+                side_effect=AssertionError("取消后不应再启动 M4"),
+            ):
+                worker.run()
+
+        self.assertEqual(len(cancelled), 1)
+        self.assertIn("取消", "\n".join(logs))
 
 
 class TestModelPreparationGate(unittest.TestCase):
@@ -257,6 +314,27 @@ class TestM4AutoRunner(unittest.TestCase):
 
         self.assertIsNone(worker_cls.call_args.kwargs["workers"])
         fake_worker.start.assert_called_once()
+
+    def test_cancel_delegates_to_worker_and_wait_reports_idle(self) -> None:
+        runner = launch_gui.M4AutoRunner()
+        self.assertFalse(runner.cancel())
+        self.assertTrue(runner.wait())
+        fake_worker = Mock()
+        with patch.object(
+            launch_gui, "M4RunWorker", return_value=fake_worker
+        ), patch.object(
+            launch_gui, "resolve_model_path",
+            return_value=Path("C:/models/bridge.mcb"),
+        ):
+            self.assertTrue(runner.start("T1", "exchange", "bridge.mcb"))
+        self.assertTrue(runner.busy)
+        self.assertTrue(runner.cancel())
+        fake_worker.cancel.assert_called_once()
+        fake_worker.isRunning.return_value = False
+        self.assertTrue(runner.wait(50))
+        runner._on_finished()
+        self.assertFalse(runner.busy)
+        self.assertFalse(runner.cancel())
 
 
 class _FakeMapiClient:
@@ -834,7 +912,7 @@ class TestJointWindowAutoRun(unittest.TestCase):
         clear_key.assert_called_once()
         self.assertTrue(event.isAccepted())
 
-    def test_refused_close_does_not_clear_registry_mapi_key(self):
+    def test_refused_close_dialog_cancel_keeps_window_and_key(self):
         from PyQt5.QtGui import QCloseEvent
         from src.CoordinateGeneration.main import JointWindow
 
@@ -843,15 +921,245 @@ class TestJointWindowAutoRun(unittest.TestCase):
         window._auto = Mock()
         window._auto.is_running.return_value = True
         event = QCloseEvent()
-        with patch(
+        with patch.object(
+            window, "_ask_close_with_background", return_value="cancel"
+        ) as ask, patch(
             "src.CoordinateGeneration.main.clear_stored_mapi_key"
-        ) as clear_key, patch(
-            "src.CoordinateGeneration.main.QMessageBox.warning"
-        ):
+        ) as clear_key:
             window.closeEvent(event)
 
+        ask.assert_called_once()
         clear_key.assert_not_called()
         self.assertFalse(event.isAccepted())
+        self.assertFalse(window._close_when_idle)
+
+    def test_close_terminate_stops_background_and_accepts(self):
+        from PyQt5.QtGui import QCloseEvent
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window._auto = Mock()
+        window._auto.is_running.return_value = True
+        event = QCloseEvent()
+
+        def fake_terminate():
+            window._auto.is_running.return_value = False
+
+        with patch.object(
+            window, "_ask_close_with_background", return_value="terminate"
+        ) as ask, patch.object(
+            window, "_terminate_background", side_effect=fake_terminate
+        ) as terminate, patch(
+            "src.CoordinateGeneration.main.clear_stored_mapi_key",
+            return_value=True,
+        ) as clear_key:
+            window.closeEvent(event)
+
+        ask.assert_called_once()
+        terminate.assert_called_once()
+        clear_key.assert_called_once()
+        self.assertTrue(event.isAccepted())
+
+    def test_close_wait_flag_auto_closes_when_background_idle(self):
+        from PyQt5.QtGui import QCloseEvent
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window._auto = Mock()
+        window._auto.is_running.return_value = True
+        event = QCloseEvent()
+        with patch.object(
+            window, "_ask_close_with_background", return_value="wait"
+        ), patch("src.CoordinateGeneration.main.clear_stored_mapi_key") as clear:
+            window.closeEvent(event)
+
+        self.assertFalse(event.isAccepted())
+        self.assertTrue(window._close_when_idle)
+        clear.assert_not_called()
+
+        window._auto.is_running.return_value = False
+        with patch.object(window, "close") as close_mock:
+            window._maybe_close_when_idle()
+
+        close_mock.assert_called_once()
+        self.assertFalse(window._close_when_idle)
+
+    def test_terminate_background_cancels_m4_and_clears_pending(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window._auto = Mock()
+        window._auto.is_running.return_value = True
+        window._pending_task = ("T-X", "unused")
+        window._m4_cancelled_task = "T-X"
+        window._auto_timeout.start()
+        window._pending_retry.start()
+        with patch.object(window._controller, "cancel") as cancel, patch.object(
+            window.monitor_tab, "freeze_polling"
+        ) as freeze:
+            window._terminate_background()
+
+        window._auto.stop.assert_called_once()
+        cancel.assert_called_once()
+        freeze.assert_called_once()
+        self.assertIsNone(window._pending_task)
+        self.assertIsNone(window._m4_cancelled_task)
+        self.assertFalse(window._auto_timeout.isActive())
+        self.assertFalse(window._pending_retry.isActive())
+
+    def test_terminate_background_skips_m4_cancel_in_mock_mode(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window.cb_mock_a.setChecked(True)
+        window._auto = Mock()
+        window._auto.is_running.return_value = True
+        with patch.object(window._controller, "cancel") as cancel, patch.object(
+            window.monitor_tab, "freeze_polling"
+        ):
+            window._terminate_background()
+
+        window._auto.stop.assert_called_once()
+        cancel.assert_not_called()
+
+    def test_pause_cancels_inflight_m4_and_resume_resubmits_same_task(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "bridge.mcb"
+            model.write_bytes(b"model")
+            window._model_path = model.resolve()
+            window._model_ready = True
+            exchange = str(Path(tmp) / "exchange")
+            window._auto = Mock()
+            window._auto.current_task_id = "T1-G000"
+            window._auto.exchange_dir = exchange
+            window._auto.is_running.return_value = True
+            window._controller._worker = object()  # 模拟 M4 线程仍在计算
+            with patch.object(window._controller, "cancel") as cancel, patch.object(
+                window.monitor_tab, "freeze_polling"
+            ), patch.object(window.monitor_tab, "resume_polling"):
+                window._on_auto_pause_clicked(True)
+
+            window._auto.pause.assert_called_once()
+            cancel.assert_called_once()
+            self.assertEqual(window._m4_cancelled_task, "T1-G000")
+            self.assertIsNone(window._pending_task)
+
+            with patch.object(window, "_start_m4", return_value=True) as start:
+                window._on_auto_pause_clicked(False)
+
+            window._auto.resume.assert_called_once()
+            # M4 线程尚未退完：先排队，退出后补交同一 task 断点续算
+            self.assertEqual(window._pending_task, ("T1-G000", exchange))
+            self.assertEqual(start.call_count, 0)
+
+            window._controller._worker = None
+            with patch.object(window, "_start_m4", return_value=True) as start2:
+                window._on_busy_changed(False)
+
+            start2.assert_called_once_with("T1-G000", exchange)
+            self.assertIsNone(window._pending_task)
+
+    def test_resume_submits_cancelled_task_immediately_when_idle(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            window._auto = Mock()
+            window._auto.current_task_id = "T2-G001"
+            window._auto.exchange_dir = tmp
+            window._auto.is_running.return_value = True
+            window._m4_cancelled_task = "T2-G001"
+            with patch.object(window, "_start_m4", return_value=True) as start:
+                window._resubmit_cancelled_m4()
+
+        start.assert_called_once_with("T2-G001", tmp)
+        self.assertIsNone(window._m4_cancelled_task)
+
+    def test_resume_skips_resubmit_when_response_already_written(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = Path(tmp) / "exchange"
+            exchange.mkdir()
+            (exchange / response_filename("T3-G002")).write_text(
+                "{}", encoding="utf-8")
+            window._auto = Mock()
+            window._auto.current_task_id = "T3-G002"
+            window._auto.exchange_dir = str(exchange)
+            window._auto.is_running.return_value = True
+            window._m4_cancelled_task = "T3-G002"
+            with patch.object(window, "_start_m4") as start:
+                window._resubmit_cancelled_m4()
+
+        start.assert_not_called()
+        self.assertIsNone(window._m4_cancelled_task)
+
+    def test_pause_does_not_cancel_controller_in_mock_mode(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window.cb_mock_a.setChecked(True)
+        window._auto = Mock()
+        window._auto.current_task_id = "T-MOCK-G000"
+        window._auto.exchange_dir = "unused"
+        window._auto.is_running.return_value = True
+        window._controller._worker = object()
+        with patch.object(window._controller, "cancel") as cancel, patch.object(
+            window.monitor_tab, "freeze_polling"
+        ):
+            window._on_auto_pause_clicked(True)
+
+        cancel.assert_not_called()
+        self.assertIsNone(window._m4_cancelled_task)
+
+    def test_flush_pending_task_discards_queue_when_auto_not_running(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window._auto = Mock()
+        window._auto.is_running.return_value = False
+        window._pending_task = ("T-P", "unused")
+        window._pending_retry.start()
+        with patch.object(window, "_start_pending_task") as start:
+            window._flush_pending_task()
+
+        start.assert_not_called()
+        self.assertIsNone(window._pending_task)
+        self.assertFalse(window._pending_retry.isActive())
+
+    def test_stop_cancels_inflight_m4_and_clears_pending(self):
+        from src.CoordinateGeneration.main import JointWindow
+
+        window = JointWindow()
+        self.addCleanup(window.monitor_tab._poller.shutdown)
+        window._auto = Mock()
+        window._auto.is_running.return_value = True
+        window._controller._worker = object()
+        window._pending_task = ("T-N", "unused")
+        window._pending_retry.start()
+        with patch.object(window._controller, "cancel") as cancel, patch.object(
+            window.monitor_tab, "freeze_polling"
+        ):
+            window._on_auto_stop_clicked()
+
+        window._auto.stop.assert_called_once()
+        cancel.assert_called_once()
+        self.assertIsNone(window._pending_task)
+        self.assertIsNone(window._m4_cancelled_task)
+        self.assertFalse(window._pending_retry.isActive())
 
 
 if __name__ == "__main__":

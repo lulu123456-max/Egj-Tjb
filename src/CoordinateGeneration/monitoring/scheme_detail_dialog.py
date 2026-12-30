@@ -12,6 +12,8 @@ import math
 from datetime import datetime
 from pathlib import Path
 
+from src import runtime_paths
+
 from PyQt5.QtCore import QPoint, QRect, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QPainter, QPen, QPolygon,
@@ -379,7 +381,7 @@ class SchemeDetailDialog(QDialog):
         self.setModal(True)
         self._payload = payload or {}
         self._exchange_dir = exchange_dir or default_exchange_dir()
-        self._output_dir = Path(output_dir) if output_dir else Path("exports")
+        self._output_dir = Path(output_dir) if output_dir else runtime_paths.exports_dir()
         self._schemes = list(self._payload.get("schemes") or [])
         self._previous_selection = dict(selection or {})
         cfg = self._payload.get("fitness_config") or {}

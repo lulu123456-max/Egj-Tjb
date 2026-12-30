@@ -10,9 +10,12 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._runtime import runtime_paths
+
 DEFAULT_BASE_URL = "https://moa-engineers.midasit.cn:443/civil"
 REGISTRY_PATH = r"Software\MIDAS\CVLwNX_CH\CONNECTION"
-KEY_FILE = Path(__file__).resolve().parents[2] / "_mapi_key.txt"
+# 源码模式为项目根/_mapi_key.txt；frozen 模式为 exe 同级 data/_mapi_key.txt
+KEY_FILE = runtime_paths.key_file()
 KEY_SOURCE_EXPLICIT = "explicit"
 KEY_SOURCE_ENVIRONMENT = "environment"
 KEY_SOURCE_REGISTRY = "registry"

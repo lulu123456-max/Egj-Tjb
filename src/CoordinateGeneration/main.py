@@ -3,18 +3,22 @@
 
 import os
 import sys
+import time
 from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+from src import runtime_paths  # noqa: E402
 from src.CoordinateGeneration.qt_runtime import configure_qt_environment  # noqa: E402
 from src.CoordinateGeneration.ui_theme import apply_theme  # noqa: E402
 
 configure_qt_environment()
 
-from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal  # noqa: E402
+from PyQt5.QtCore import (  # noqa: E402
+    QCoreApplication, QEventLoop, Qt, QThread, QTimer, pyqtSignal,
+)
 from PyQt5.QtGui import QFont, QIcon  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
     QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel,
@@ -107,9 +111,12 @@ class JointWindow(QWidget):
         self._m4_busy = False
         self._controller = M4AutoRunner(self)
         self._controller.failed.connect(self._on_m4_failed)
+        self._controller.cancelled.connect(self._on_m4_cancelled)
         self._controller.busy_changed.connect(self._on_busy_changed)
         self._auto = None
         self._auto_pending_start = None
+        self._m4_cancelled_task: str | None = None
+        self._close_when_idle = False
         self._mock_worker = None
         self._model_path: Path | None = None
         self._model_ready = False
@@ -379,6 +386,7 @@ class JointWindow(QWidget):
         if worker is self._prepare_worker:
             self._prepare_worker = None
         self._refresh_model_controls()
+        self._maybe_close_when_idle()
 
     def _refresh_model_controls(self):
         preparing = self._preparing_model()
@@ -485,6 +493,7 @@ class JointWindow(QWidget):
     def _on_mock_finished(self, worker: _MockSideWorker):
         if worker is self._mock_worker:
             self._mock_worker = None
+        self._maybe_close_when_idle()
 
     def _submit_generation(self, task_id: str, exchange_dir) -> bool:
         """按当前模式提交一代 A 侧计算：真实 MIDAS 或本地 mock。"""
@@ -731,7 +740,7 @@ class JointWindow(QWidget):
             exchange_dir=exchange_dir,
             fitness_config=self.grid_tab._collect_fitness_config(),
             permanent_piers=self.grid_tab.grid.permanent_piers_dict(),
-            output_dir=Path("exports"),
+            output_dir=runtime_paths.exports_dir(),
             submit=self._auto_submit,
             fitness_rel_tol=self.grid_tab._collect_ga_params().get(
                 "fitness_rel_tol", 0.01),
@@ -766,6 +775,11 @@ class JointWindow(QWidget):
     def _flush_pending_task(self):
         if not self._pending_task:
             self._pending_retry.stop()
+            return
+        if self._auto is not None and not self._auto.is_running():
+            # 自动优化已暂停 / 停止 / 结束：作废排队中的下一代，避免误启动
+            self._pending_retry.stop()
+            self._pending_task = None
             return
         if self._controller.busy:
             return
@@ -823,17 +837,58 @@ class JointWindow(QWidget):
             return
         if checked:
             self._auto.pause()
+            self._cancel_inflight_m4_for_pause()
             self.monitor_tab.freeze_polling()
         else:
             self._auto.resume()
             self.monitor_tab.resume_polling()
+            self._resubmit_cancelled_m4()
+
+    def _cancel_inflight_m4_for_pause(self):
+        """暂停时取消在途 M4：已完成 case 留在检查点，恢复后按同一 task 续算。"""
+        if self.cb_mock_a.isChecked() or self._auto is None:
+            return
+        has_pending = self._pending_task is not None
+        if not (self._controller.busy or has_pending):
+            return
+        task_id = self._auto.current_task_id
+        self._pending_task = None
+        self._pending_retry.stop()
+        self._m4_cancelled_task = str(task_id) if task_id else None
+        if self._controller.busy:
+            self._controller.cancel()
+
+    def _resubmit_cancelled_m4(self):
+        """从暂停恢复时，把暂停期间被取消的当前代 M4 重新提交（断点续算）。"""
+        if self._auto is None or self.cb_mock_a.isChecked():
+            self._m4_cancelled_task = None
+            return
+        task_id = self._auto.current_task_id
+        if not task_id or self._m4_cancelled_task != str(task_id):
+            return
+        self._m4_cancelled_task = None
+        exchange_dir = Path(self._auto.exchange_dir)
+        if (exchange_dir / response_filename(task_id)).is_file():
+            # 取消前该代响应已完整落盘：恢复轮询即可，无需重算
+            return
+        if self._controller.busy:
+            # 取消的 M4 线程尚未退完：排队，退出后自动补交本代
+            self._pending_task = (str(task_id), str(exchange_dir))
+            self._pending_retry.start()
+            return
+        self._start_m4(str(task_id), str(exchange_dir))
 
     def _on_auto_stop_clicked(self):
         if self._auto is not None:
             self._auto.stop()
         self._auto_timeout.stop()
+        self._pending_retry.stop()
         self._pending_task = None
+        self._m4_cancelled_task = None
         self._m4_retry_pending = False
+        if not self.cb_mock_a.isChecked():
+            # 立即取消在途 M4（本批专用 MIDAS 实例会被关闭），不等整代算完
+            self._controller.cancel()
         self.monitor_tab.freeze_polling()
 
     def _on_auto_generation_done(self, summary: dict):
@@ -861,12 +916,14 @@ class JointWindow(QWidget):
                 scheme.get("fitness", float("inf"))))
         lines.append("推荐方案已写入：{}".format(payload["recommendation_path"]))
         QMessageBox.information(self, "自动优化完成", "\n".join(lines))
+        self._maybe_close_when_idle()
 
     def _on_auto_failed(self, message: str):
         self._auto_timeout.stop()
         self.monitor_tab.freeze_polling()
         log_event("自动优化失败：{}".format(message))
         QMessageBox.warning(self, "自动优化已停止", message)
+        self._maybe_close_when_idle()
 
     def _on_busy_changed(self, busy: bool):
         self._m4_busy = bool(busy)
@@ -875,6 +932,10 @@ class JointWindow(QWidget):
         self.grid_tab.b_ga_init.setEnabled(not (busy or auto_running))
         if not busy:
             self._flush_pending_task()
+        self._maybe_close_when_idle()
+
+    def _on_m4_cancelled(self, message: str):
+        log_event(f"M4 计算已取消：{message}")
 
     def _on_m4_failed(self, message: str):
         log_event(f"M4 计算失败：{message}")
@@ -883,22 +944,90 @@ class JointWindow(QWidget):
             message,
         )
 
-    def closeEvent(self, event):
-        preparing = (
-            self._prepare_worker is not None and self._prepare_worker.isRunning()
-        )
+    # ---------------- 后台任务与关闭窗口 ----------------
+    def _background_busy(self) -> bool:
+        preparing = self._preparing_model()
         auto_running = self._auto is not None and self._auto.is_running()
         mock_running = (
             self._mock_worker is not None and self._mock_worker.isRunning()
         )
-        if self._controller.busy or preparing or auto_running or mock_running:
-            QMessageBox.warning(
-                self, "后台任务进行中",
-                "请等待当前 MIDAS 准备或 M4 计算结束后再关闭窗口；"
-                "如需中止自动优化，请先点击「停止自动优化」。",
-            )
-            event.ignore()
-            return
+        return bool(self._controller.busy or preparing or auto_running
+                    or mock_running)
+
+    def _maybe_close_when_idle(self):
+        """用户在关闭询问里选了「等待完成后关闭」时，后台空闲后自动关窗。"""
+        if self._close_when_idle and not self._background_busy():
+            self._close_when_idle = False
+            self.close()
+
+    def _ask_close_with_background(self) -> str:
+        """后台忙时的关闭询问：返回 terminate / wait / cancel。"""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("后台任务进行中")
+        box.setText("当前有后台任务正在进行（MIDAS 准备 / M4 模型计算 / 自动优化）。")
+        box.setInformativeText(
+            "「终止计算并退出」会关闭本批专用 MIDAS 实例并停止自动优化；"
+            "已完成的 M4 结果保留在检查点中，下次可续算。")
+        terminate_button = box.addButton("终止计算并退出", QMessageBox.DestructiveRole)
+        wait_button = box.addButton("等待完成后关闭", QMessageBox.RejectRole)
+        cancel_button = box.addButton("取消", QMessageBox.NoRole)
+        box.setDefaultButton(cancel_button)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked is terminate_button:
+            return "terminate"
+        if clicked is wait_button:
+            return "wait"
+        return "cancel"
+
+    def _terminate_background(self):
+        """停止自动优化 → 取消在途 M4 → 等待线程退出（给 GUI 事件循环喘息）。"""
+        self._close_when_idle = False
+        self._auto_timeout.stop()
+        self._pending_retry.stop()
+        self._pending_task = None
+        self._m4_cancelled_task = None
+        self._m4_retry_pending = False
+        if self._auto is not None:
+            self._auto.stop()
+        self.monitor_tab.freeze_polling()
+        if not self.cb_mock_a.isChecked():
+            self._controller.cancel()
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if not self._controller.busy and not (
+                self._mock_worker is not None and self._mock_worker.isRunning()
+            ):
+                break
+            QCoreApplication.processEvents(
+                QEventLoop.ExcludeUserInputEvents, 50)
+            if self._controller.busy:
+                self._controller.wait(100)
+            mock = self._mock_worker
+            if mock is not None and mock.isRunning():
+                mock.wait(100)
+
+    def closeEvent(self, event):
+        if self._background_busy():
+            choice = self._ask_close_with_background()
+            if choice == "terminate":
+                self._terminate_background()
+                if self._background_busy():
+                    QMessageBox.information(
+                        self, "正在终止计算",
+                        "已请求停止后台计算，但线程尚未退出；请稍候再关闭窗口。",
+                    )
+                    event.ignore()
+                    return
+            elif choice == "wait":
+                self._close_when_idle = True
+                event.ignore()
+                return
+            else:
+                event.ignore()
+                return
+        self._close_when_idle = False
         self._model_poll_timer.stop()
         self.monitor_tab._poller.shutdown()
         try:
@@ -911,16 +1040,17 @@ class JointWindow(QWidget):
 
 def _app_icon():
     """加载多尺寸软件图标（俯视图：矩形桥面 + 永久墩/临时墩圆点）。"""
-    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+    base = runtime_paths.resource_path("src", "CoordinateGeneration", "assets")
     icon = QIcon()
     for size in (16, 32, 48, 64, 128, 256):
-        path = os.path.join(base, "app_icon_{}.png".format(size))
-        if os.path.exists(path):
-            icon.addFile(path)
+        path = base / "app_icon_{}.png".format(size)
+        if path.is_file():
+            icon.addFile(str(path))
     return icon
 
 
 def main():
+    runtime_paths.ensure_data_dirs()
     app = QApplication(sys.argv)
     app.setApplicationName("顶推临时支墩设计优化软件")
     app.setWindowIcon(_app_icon())

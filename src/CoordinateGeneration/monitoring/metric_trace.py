@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from src import runtime_paths
+
 TRACE_VERSION = "1.0"
 TRACE_PREFIX = "MetricTrace_"
 TRACE_SUFFIX = ".jsonl"
@@ -96,7 +98,7 @@ def trace_path_for_case(exchange_dir: str | Path | None, batch_id: str,
     ``case_base = G{:04d}(gen)`` 与 ``task_id_for_gen(gen) = batch-G{:03d}`` 严格对应；
     gen=0 对应 INIT 代（任务号无 -G000 后缀），同时兼容 ``-G000`` 写法。
     """
-    directory = Path(exchange_dir) if exchange_dir else Path("runs/exchange")
+    directory = Path(exchange_dir) if exchange_dir else runtime_paths.exchange_dir()
     gen = generation_from_case_id(case_id)
     if gen is None or not batch_id:
         return None

@@ -7,6 +7,8 @@ import math
 import os
 from pathlib import Path
 
+from src import runtime_paths
+
 from PyQt5.QtCore import Qt, QRect, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QPainter, QPen
 from PyQt5.QtWidgets import (
@@ -304,7 +306,7 @@ class MonitorTab(QWidget):
         self._cases: list[CaseSnapshot] = []
         self._batch_tasks: dict[str, str] = {}
         self._exchange_dir: Path | None = None
-        self._output_dir = Path(output_dir) if output_dir else Path("exports")
+        self._output_dir = Path(output_dir) if output_dir else runtime_paths.exports_dir()
         # 当前展示的推荐方案 payload 与所属批次（用于导出方案坐标及批次切换）
         self._reco_payload: dict | None = None
         self._reco_batch: str | None = None
@@ -981,7 +983,8 @@ class MonitorTab(QWidget):
             return
         path, selected = QFileDialog.getSaveFileName(
             self, "导出进度报告",
-            "exports/progress_report_{}.json".format(self._snapshot.task_id),
+            str(runtime_paths.exports_dir() /
+                "progress_report_{}.json".format(self._snapshot.task_id)),
             "JSON 文件 (*.json);;CSV 文件 (*.csv)",
         )
         if not path:

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ._runtime import runtime_paths
 from .exchange import ParsedRequest
 from .launch_geometry import ModelLaunchProfile, SupportYResolver
 from .launch_stage_plan import plan_launch_stages
@@ -106,6 +107,7 @@ def build_population_viewer_payload(
 
 def render_population_viewer_html(payload: dict[str, Any]) -> str:
     """Render the offline, single-page population viewer."""
-    template = (Path(__file__).with_name(TEMPLATE_NAME)).read_text(encoding="utf-8")
+    template = runtime_paths.resource_path(
+        "src", "midas_opt", TEMPLATE_NAME).read_text(encoding="utf-8")
     data = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     return template.replace("__POPULATION_VIEWER_DATA__", data)
