@@ -8,6 +8,7 @@
 - 行优先存储：idx = j * ncols + i。
 """
 
+import bisect
 import json
 import math
 import random
@@ -143,6 +144,182 @@ def anchor_candidate_xs(anchors, counts):
     return xs
 
 
+def uniform_spacing_ratios(counts):
+    """按段基因 ``counts`` 生成等分间距比例 ``ratios``。
+
+    返回值按段分组，第 ``i`` 段是长度 ``k_i`` 的元组，元素恒为 ``1/k_i``。
+    与 :func:`anchor_candidate_xs` 完全等价：``ratios`` 的最后一个元素表示
+    末个临时墩到该段右锚点的闭合间隔，故长度取 ``k_i`` 而非 ``k_i - 1``。
+    """
+    out = []
+    for k in counts:
+        k = max(1, int(k))
+        out.append(tuple(1.0 / k for _ in range(k)))
+    return tuple(out)
+
+
+def spacing_ratios_from_xs(xs, anchors, tol=1e-6):
+    """由临时墩 x 序列无损反推各锚点段的间距比例 ``ratios``。
+
+    第 ``i`` 段以 ``[lo] + 段内墩位 + [hi]`` 为分点，比例取相邻分点间距
+    与段宽之比，长度恰为 ``k_i``（段内临时墩数 + 1）。与
+    :func:`decode_anchor_counts` 口径一致，可精确还原非等间距布局。
+    """
+    xs = sorted(float(x) for x in xs)
+    ratios = []
+    for lo, hi in zip(anchors, anchors[1:]):
+        lo, hi = float(lo), float(hi)
+        pts = [x for x in xs if lo + tol < x < hi - tol]
+        bounds = [lo] + pts + [hi]
+        w = hi - lo
+        if w <= 0:
+            ratios.append((1.0,))
+            continue
+        ratios.append(tuple(
+            (bounds[j + 1] - bounds[j]) / w
+            for j in range(len(bounds) - 1)))
+    return tuple(ratios)
+
+
+def anchor_candidate_xs_from_ratios(anchors, counts, ratios):
+    """按段基因 ``counts`` 与间距比例 ``ratios`` 生成临时墩 x 序列。
+
+    编码公式（双层编码的解码层）：``x = lo_i + w_i * cumsum(r_i)[:-1]``，
+    即第 ``i`` 段内部第 ``j`` 个临时墩位于该段归一化累计比例处。
+    ``ratios[i]`` 长度应为 ``counts[i]``，且 ``Σ ratios[i] = 1``。
+    """
+    xs = []
+    for i, ((lo, hi), k) in enumerate(
+            zip(zip(anchors, anchors[1:]), counts)):
+        lo, hi = float(lo), float(hi)
+        k = max(1, int(k))
+        if k <= 1:
+            continue
+        r = ratios[i] if i < len(ratios) else None
+        w = hi - lo
+        c = 0.0
+        for j in range(k - 1):
+            c += float(r[j]) if (r is not None and j < len(r)) else 1.0 / k
+            xs.append(lo + w * c)
+    return xs
+
+
+def normalize_ratios(raw, k, width, min_spacing, gap_ratio_max,
+                     max_gap=None):
+    """把任意正向量投影成合法的段内间距比例（向等分二分收缩）。
+
+    保证：`Σr = 1`、`r_j >= min_spacing/width`、`r_j <= max_gap/width`、
+    `max(r)/min(r) <= gap_ratio_max`。投影路径为
+    ``uniform + (v - uniform) * m``，用二分求最大的可行 ``m``，因此
+    在保留原始偏斜形态的同时尽可能靠近等分（安全阀）。
+    段宽不足或等分本身已违规时退化为等分比例，由上层修复继续处理。
+    """
+    k = max(1, int(k))
+    width = float(width)
+    uniform = 1.0 / k
+    gap_ratio_max = max(1.0, float(gap_ratio_max))
+    if width <= 0:
+        return tuple(uniform for _ in range(k))
+    r_min = float(min_spacing) / width
+    r_max = (min(1.0, float(max_gap) / width)
+             if max_gap is not None else 1.0)
+    vals = [max(0.0, float(v)) for v in (raw or [])]
+    if len(vals) != k:
+        vals = (vals + [uniform] * k)[:k]
+    total = sum(vals)
+    v = [x / total for x in vals] if total > 0 else [uniform] * k
+
+    def _ok(z):
+        mn, mx = min(z), max(z)
+        if mn < r_min - 1e-9 or mx > r_max + 1e-9:
+            return False
+        if mn > 0 and mx / mn > gap_ratio_max + 1e-9:
+            return False
+        return abs(sum(z) - 1.0) < 1e-6
+
+    if not _ok([uniform] * k):
+        return tuple(uniform for _ in range(k))
+    lo, hi = 0.0, 1.0
+    for _ in range(48):
+        m = (lo + hi) / 2.0
+        z = [uniform + (v[j] - uniform) * m for j in range(k)]
+        if _ok(z):
+            lo = m
+        else:
+            hi = m
+    return tuple(uniform + (v[j] - uniform) * lo for j in range(k))
+
+
+def _point_cdf(ratios):
+    """把比例向量转成分段线性 CDF 函数 F(t)（t∈[0,1]）。"""
+    cum = [0.0]
+    for v in ratios:
+        cum.append(cum[-1] + float(v))
+    total = cum[-1]
+    if total > 0:
+        cum = [c / total for c in cum]
+    k = len(ratios)
+
+    def _F(x):
+        if x <= 0.0:
+            return 0.0
+        if x >= 1.0:
+            return 1.0
+        j = 0
+        while j < k - 1 and cum[j + 1] < x:
+            j += 1
+        t0, t1 = cum[j], cum[j + 1]
+        f0, f1 = j / k, (j + 1) / k
+        if t1 - t0 <= 1e-12:
+            return f1
+        return f0 + (f1 - f0) * (x - t0) / (t1 - t0)
+
+    return _F
+
+
+def cdf_child_ratios(r_a, r_b, k, lam=0.5):
+    """CDF 分位插值：把不同长度（不同 k）的两组间距比例混合成 ``k`` 份。
+
+    先由双亲比例构造分布函数 ``F_A``/``F_B``，按 ``lam`` 混合后取均匀分位
+    ``j/k`` 的逆函数值作为分点，差分得到子代比例。用于段等分数改变时
+    保持父本的疏密形态（不同 k 的间距层交叉 / 形态传播）。
+    """
+    k = max(1, int(k))
+    lam = min(1.0, max(0.0, float(lam)))
+    fa, fb = _point_cdf(r_a or ()), _point_cdf(r_b or ())
+    if not r_a and not r_b:
+        return tuple(1.0 / k for _ in range(k))
+    if not r_a:
+        fa = fb
+    if not r_b:
+        fb = fa
+    pts = [0.0]
+    for j in range(1, k):
+        p = j / k
+        lo, hi = 0.0, 1.0
+        for _ in range(36):
+            m = (lo + hi) / 2.0
+            if lam * fa(m) + (1.0 - lam) * fb(m) < p:
+                lo = m
+            else:
+                hi = m
+        pts.append((lo + hi) / 2.0)
+    pts.append(1.0)
+    return tuple(max(1e-9, pts[j + 1] - pts[j]) for j in range(k))
+
+
+def gap_stats(xs, anchors):
+    """全线相邻支承间距统计（在 :func:`support_spacing_stats` 上补 ``ratio``）。
+
+    ``ratio = max/min``，用于「最大/最小支承间距比上限」安全阀；
+    ``max`` 用于「绝对最大悬臂跨硬上限」。无间距时 ``ratio`` 为 1.0。
+    """
+    stat = support_spacing_stats(xs, anchors)
+    ratio = (stat["max"] / stat["min"]
+             if stat["min"] > 1e-9 else 1.0)
+    return dict(stat, ratio=ratio)
+
+
 def anchor_allocations(anchors, min_spacing, n_min, n_max,
                        d_step=0.05, max_candidates=12):
     """在列数范围 ``[n_min, n_max]`` 内自动寻优目标间距，返回分配候选。
@@ -276,6 +453,236 @@ def anchor_segment_table(grid, anchors, y_amp, min_spacing,
     return table
 
 
+def variable_segment_positions(grid, anchors, y_amp, min_spacing,
+                               permanent_piers=None, tol=1e-4, step=None):
+    """非等间距模式：逐段收集两排可布置临时墩的候选 x 采样点。
+
+    候选点必须同时满足：
+    1. 位于锚点段内部、落在场地栅格可行区域内（两排 ``±y_amp`` 均不落禁区）；
+    2. 与任一永久墩的欧氏距离不小于 ``min_spacing``。
+
+    返回与锚点段等长的列表，每项为升序 x 采样点列表。采样点只用于非等分
+    布置的链式搜索，不改变原有的禁布判定（墩位合法性仍以实际坐标复核）。
+    """
+    a = abs(float(y_amp))
+    ms = float(min_spacing)
+    permanents = normalize_permanent_piers(permanent_piers or [])
+    gs = float(grid.grid_size)
+    if step is None:
+        step = min(max(gs / 5.0, 0.05), 0.2)
+    step = max(float(step), 1e-6)
+    out = []
+    for lo, hi in zip(anchors, anchors[1:]):
+        lo, hi = float(lo), float(hi)
+        pts = []
+        if hi - lo > 2 * tol:
+            i0 = int(math.floor((lo - grid.x0) / gs))
+            i1 = int(math.floor((hi - grid.x0) / gs))
+            for col in range(max(0, i0), min(grid.ncols - 1, i1) + 1):
+                cell_l = grid.x0 + col * gs
+                start = max(cell_l, lo + tol)
+                end = min(cell_l + gs, hi - tol)
+                span = end - start
+                if span <= 1e-12:
+                    continue
+                y_ok = True
+                for y in (a, -a):
+                    row = int(math.floor((y - grid.y0) / gs))
+                    if grid.is_forbidden(col, row):
+                        y_ok = False
+                        break
+                if not y_ok:
+                    continue
+                n = max(1, int(math.ceil(span / step)))
+                for q in range(n):
+                    x = start + (q + 0.5) * span / n
+                    if permanents:
+                        ok = True
+                        for y in (a, -a):
+                            for px, py in permanents:
+                                if math.hypot(x - px, y - py) + tol < ms:
+                                    ok = False
+                                    break
+                            if not ok:
+                                break
+                        if not ok:
+                            continue
+                    pts.append(x)
+            # 补充等分点：当段宽恰好等于 k*min_spacing 时，等分布置是
+            # 唯一满足最小间距的边界可行解，纯栅格采样点可能恰好错过它。
+            w = hi - lo
+            k_max = max(1, int(math.floor(w / ms + 1e-9)))
+            for k in range(2, k_max + 1):
+                for j in range(1, k):
+                    x = lo + j * w / k
+                    if not (lo + tol < x < hi - tol):
+                        continue
+                    ok = True
+                    for y in (a, -a):
+                        if grid.is_world_forbidden(x, y):
+                            ok = False
+                            break
+                    if ok and permanents:
+                        for y in (a, -a):
+                            for px, py in permanents:
+                                if math.hypot(x - px, y - py) + tol < ms:
+                                    ok = False
+                                    break
+                            if not ok:
+                                break
+                    if ok:
+                        pts.append(x)
+            pts = sorted(set(round(v, 12) for v in pts))
+        out.append(pts)
+    return out
+
+
+def _forward_reachable(positions, lo, low_gap, high_gap, max_steps,
+                       tol=1e-9, left_bound=True):
+    """链式 DP：返回前 t 个临时墩（t=1..max_steps）的可达布尔表列表。"""
+    pos = positions
+    n = len(pos)
+    if n == 0 or max_steps <= 0:
+        return []
+    prev = [False] * n
+    for i, p in enumerate(pos):
+        if not left_bound:
+            prev[i] = True
+        else:
+            d = p - lo
+            if d > high_gap + tol:
+                break
+            if d >= low_gap - tol:
+                prev[i] = True
+    if not any(prev):
+        return []
+    steps = [prev]
+    for _t in range(2, max_steps + 1):
+        prefix = [0] * (n + 1)
+        for i, flag in enumerate(prev):
+            prefix[i + 1] = prefix[i] + (1 if flag else 0)
+        cur = [False] * n
+        any_cur = False
+        for i in range(n):
+            left = bisect.bisect_left(
+                pos, pos[i] - high_gap - tol, 0, i)
+            right = bisect.bisect_right(
+                pos, pos[i] - low_gap + tol, 0, i)
+            if right > left and prefix[right] - prefix[left] > 0:
+                cur[i] = True
+                any_cur = True
+        if not any_cur:
+            break
+        steps.append(cur)
+        prev = cur
+    return steps
+
+
+def _endpoint_index(last, positions, hi, low_gap, high_gap,
+                    tol=1e-9, right_bound=True):
+    """链式 DP 末段：找满足 ``hi - x ∈ [low_gap, high_gap]`` 的最后一个点。"""
+    for i in range(len(positions) - 1, -1, -1):
+        if not last[i]:
+            continue
+        if not right_bound:
+            return i
+        d = hi - positions[i]
+        if low_gap - tol <= d <= high_gap + tol:
+            return i
+    return None
+
+
+def find_gap_chain(positions, lo, hi, k, low_gap, high_gap, tol=1e-9,
+                   left_bound=True, right_bound=True):
+    """在升序候选点中寻找 ``m = k - 1`` 个点，使段内支撑间距均在
+    ``[low_gap, high_gap]`` 内（含首末锚点到最近临时墩的缺口）。
+
+    返回找到的 x 坐标列表（升序，长度 ``k - 1``）；不可行返回 ``None``。
+    该 DP 允许任意非等分布置，而不是只检查等分点。
+    """
+    m = int(k) - 1
+    if m <= 0:
+        if not (left_bound and right_bound):
+            return []
+        if low_gap - tol <= hi - lo <= high_gap + tol:
+            return []
+        return None
+    if len(positions) < m:
+        return None
+    steps = _forward_reachable(
+        positions, lo, low_gap, high_gap, m, tol, left_bound=left_bound)
+    if len(steps) < m:
+        return None
+    last = steps[m - 1]
+    end = _endpoint_index(
+        last, positions, hi, low_gap, high_gap, tol,
+        right_bound=right_bound)
+    if end is None:
+        return None
+    indices = [end]
+    cur = end
+    for t in range(m - 2, -1, -1):
+        reachable = steps[t]
+        p_cur = positions[cur]
+        found = None
+        for j in range(cur - 1, -1, -1):
+            d = p_cur - positions[j]
+            if d > high_gap + tol:
+                break
+            if d >= low_gap - tol and reachable[j]:
+                found = j
+                break
+        if found is None:
+            return None
+        indices.append(found)
+        cur = found
+    indices.reverse()
+    return [positions[j] for j in indices]
+
+
+def variable_segment_table(grid, anchors, y_amp, min_spacing,
+                           max_gap, permanent_piers=None, tol=1e-4,
+                           positions=None):
+    """非等间距模式的段级可行表 ``table[i][k] -> bool``。
+
+    对每段的候选可布点做链式 DP：只要存在 ``k - 1`` 个可布点（两排均不落
+    禁区且满足永久墩避让），且段内各相邻支承间距（含首末锚点到最近临时墩
+    的缺口）均不超过 ``max_gap``、不小于 ``min_spacing``，即判
+    ``table[i][k] = True``。``k = 1``（该段不布临时墩）保持 True，由全局
+    间距比/最大跨约束在求解器中判定是否允许。
+    """
+    anchors = [float(a) for a in anchors]
+    if positions is None:
+        positions = variable_segment_positions(
+            grid, anchors, y_amp, min_spacing, permanent_piers, tol=tol)
+    ms = float(min_spacing)
+    mg = float(max_gap)
+    table = []
+    n_seg = len(anchors) - 1
+    for i, (lo, hi) in enumerate(zip(anchors, anchors[1:])):
+        w = hi - lo
+        k_max = max(1, int(math.floor(w / ms + 1e-9)))
+        row = {1: True}
+        pos = positions[i]
+        if k_max >= 2 and len(pos) >= 1:
+            max_steps = k_max - 1
+            left_bound = i > 0
+            right_bound = i < n_seg - 1
+            steps = _forward_reachable(
+                pos, lo, ms, mg, max_steps, tol=1e-9,
+                left_bound=left_bound)
+            for k in range(2, k_max + 1):
+                t = k - 1
+                if t <= len(steps):
+                    row[k] = _endpoint_index(
+                        steps[t - 1], pos, hi, ms, mg, tol=1e-9,
+                        right_bound=right_bound) is not None
+                else:
+                    row[k] = False
+        table.append(row)
+    return table
+
+
 def segment_has_alt(table):
     """逐段返回是否存在可行的 ``k >= 2``（该段能否布设临时墩）。
 
@@ -356,7 +763,8 @@ def _stratified_truncate(cands, limit):
 
 def anchor_feasible_allocations(anchors, table, n_min, n_max,
                                 spacing_tol=None, max_candidates=200,
-                                tol=1e-4, max_vectors=50000):
+                                tol=1e-4, max_vectors=50000,
+                                count_filter=None):
     """混合生成全部合法 ``counts`` 向量（扫描法为主 + 全枚举补充）。
 
     1. 全枚举 DFS 得到满足 ``table[i][k_i]`` 且总列数
@@ -405,6 +813,9 @@ def anchor_feasible_allocations(anchors, table, n_min, n_max,
     count_seen = 0
 
     def _eval(counts, scan=False):
+        if count_filter is not None and not count_filter(
+                tuple(int(k) for k in counts)):
+            return None
         xs = anchor_candidate_xs(anchors, counts)
         stat = support_spacing_stats(xs, anchors)
         spacings = [widths[i] / counts[i] if counts[i] > 0 else 0.0

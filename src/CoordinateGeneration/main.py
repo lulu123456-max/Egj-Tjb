@@ -838,6 +838,9 @@ class JointWindow(QWidget):
         self.b_auto_stop.setEnabled(running or state == STATE_PAUSED)
         self.grid_tab.b_ga_init.setEnabled(
             not (self._m4_busy or running or state == STATE_PAUSED))
+        # 运行中锁定布置方式与约束参数，避免中途切换造成检查点基因错位
+        self.grid_tab.set_optimization_locked(
+            running or state == STATE_PAUSED)
         self._update_auto_progress(state)
 
     def _update_auto_progress(self, state=None):

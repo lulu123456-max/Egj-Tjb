@@ -494,6 +494,8 @@ class TestSpacingTolUI(unittest.TestCase):
             out = str(Path(tmp) / "GA_InitialPopulation.json")
             with patch.object(grid_widget.QFileDialog, "getSaveFileName",
                               return_value=(out, "")), \
+                    patch.object(grid_widget.QMessageBox, "question",
+                                 return_value=grid_widget.QMessageBox.No), \
                     patch.object(grid_widget.QMessageBox, "information",
                                  side_effect=lambda *a, **kw:
                                  messages.append(a[2] if len(a) > 2

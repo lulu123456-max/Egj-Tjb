@@ -192,6 +192,32 @@ QSpinBox:disabled, QDoubleSpinBox:disabled, QLineEdit:disabled, QComboBox:disabl
     background-color: #F0F2F5;
     color: #9AA5B1;
 }
+/* 非等间距参数拉条（参考紧凑样式：标签 + 水平拉条 + 右侧数值） */
+QWidget#variable_slider_row { background-color: transparent; }
+QSlider { background-color: transparent; }
+QSlider::groove:horizontal {
+    height: 4px;
+    background-color: #C8D2DC;
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background-color: #1E4E79;
+    border-radius: 2px;
+}
+QSlider::add-page:horizontal {
+    background-color: #D8DEE6;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    width: 16px;
+    margin: -6px 0;
+    border: none;
+    border-radius: 8px;
+    background-color: #1E4E79;
+}
+QSlider::handle:horizontal:hover { background-color: #163C5E; }
+QSlider::handle:horizontal:disabled { background-color: #A9BCCE; }
+QSlider::sub-page:horizontal:disabled { background-color: #A9BCCE; }
 QTabWidget::pane {
     background-color: #FFFFFF;
     border: 1px solid #D8DEE6;
