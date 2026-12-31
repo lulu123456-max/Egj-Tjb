@@ -7,9 +7,20 @@
   即 ``ga['y_amp']``，默认界面 15.8），由 :class:`Individual` 的 ``a`` 承载。
   为兼容旧调用，未传 ``y_amp`` 时仍保留旧的幅值随机/变异行为。
 - **纳入编码的是临时墩 x 坐标与墩个数**：
-  * ``xs``：沿顶推方向等间距的 x 坐标序列，序列长度 ``n_x`` 即 x 列数；
+  * ``xs``：沿顶推方向的 x 坐标序列，序列长度 ``n_x`` 即 x 列数；
   * 临时墩数目（第二目标）``pier_count = 2 * n_x``，个数变化通过
     ``n_x ± 1`` 的列数变异实现（见 :meth:`GeneticSolver._mutate_count`）。
+
+布置模式（``layout_mode``）
+---------------------------
+- ``uniform``（默认，等间距）：``xs`` 由段基因 ``counts`` 唯一决定，
+  有永久墩时以永久墩 x 列为锚点分段等分，无永久墩时全局等分；
+- ``variable``（非等间距）：双层编码 ``counts + ratios``，``counts``
+  决定各锚点段内临时墩列数，``ratios`` 决定段内支承间距比例，解码为
+  ``x = lo_i + w_i * cumsum(r_i)[:-1]``；间距层需满足 ``Σr=1``、
+  ``r_j >= min_spacing/w_i``、全线 ``max/min <= gap_ratio_max`` 与
+  ``max_gap`` 三项安全阀。交叉/变异/修复/检查点均按模式分派，
+  等分模式行为与改动前完全一致。
 - 每列 x 对应两排墩：``[(x, -a), (x, a) for x in xs]``，与
   ``GridModel.combination_candidate_points`` 的生成规则完全一致。
 
@@ -31,9 +42,10 @@
 --------------------------
 1. 所有墩位不得落在禁布栅格 / 越出场地；
 2. y 坐标恰好为一对相反数 ``-a``、``+a``；
-3. x 坐标满足等间距结构：无永久墩时全局等间距（相邻差相等，容差内）；
-   有永久墩时以永久墩 x 列为锚点分段等间距，段间在永久墩处允许跳空；
-   列数在 ``[n_min, n_max]`` 可行集内（不足时自动降列）；
+3. x 坐标结构：等间距模式要求无永久墩时全局等间距（相邻差相等，容差内）、
+   有永久墩时以永久墩 x 列为锚点分段等间距（段间在永久墩处允许跳空）；
+   非等间距模式不校验等分，改用最小间距、最大/最小支承间距比与最大悬臂跨
+   三项安全阀。两种模式下列数均在 ``[n_min, n_max]`` 可行集内（不足时自动降列）；
 4. 任意临时墩与任一永久墩的欧氏距离不小于 ``min_spacing``（FP-B-05-02；
    永久墩不在个体编码内，由外部注入，见 :func:`check_layout` /
    :func:`permanent_pier_violations`）。
@@ -51,16 +63,25 @@ from ..grid_modeling.grid_model import (
     anchor_allocations,
     anchor_bounds,
     anchor_candidate_xs,
+    anchor_candidate_xs_from_ratios,
     anchor_feasible_allocations,
     anchor_segment_counts,
     anchor_segment_table,
     anchor_x_columns,
     available_x_intervals,
+    cdf_child_ratios,
     decode_anchor_counts,
     drop_conflicting_end_columns,
+    find_gap_chain,
+    gap_stats,
+    normalize_ratios,
     permanent_forbidden_x_bands,
     segment_has_alt,
+    spacing_ratios_from_xs,
     support_spacing_stats,
+    uniform_spacing_ratios,
+    variable_segment_positions,
+    variable_segment_table,
 )
 from .config import default_fitness_config
 from .fitness import calculate_fitness
@@ -77,23 +98,53 @@ except ImportError:  # 允许单独以脚本方式导入本模块
 
 EPS = 1e-6
 
+# 临时墩布置模式：等间距（现状）/ 非等间距（双层编码 counts + ratios）
+LAYOUT_UNIFORM = "uniform"
+LAYOUT_VARIABLE = "variable"
+LAYOUT_MODES = (LAYOUT_UNIFORM, LAYOUT_VARIABLE)
+
+# 非等间距参数默认值（与可视化 demo 口径一致，另加绝对最大悬臂跨安全阀）
+DEFAULT_GAP_RATIO_MAX = 3.0
+DEFAULT_MAX_GAP = 60.0
+DEFAULT_DIRICHLET_ALPHA = 8.0
+DEFAULT_SKEW_SIGMA = 0.15
+
+# 近似结构抑制阈值：布局综合差异小于该值时不直接接受子代，而是重抽样替换。
+# 等分模式退化为各锚点段等分数差之和，默认 2.0 与既有 gap=2 行为一致；
+# 非等间距模式再叠加间距比例 ratios 的 L1 距离，量纲不同（同 counts 的
+# L1 通常只有 0.1~0.3），故默认 0.2，否则几乎全部非等间距子代都会被判近似。
+DEFAULT_SIMILARITY_GAP = 2.0  # 兼容旧导入；等间距模式默认值
+DEFAULT_SIMILARITY_GAP_UNIFORM = 2.0
+DEFAULT_SIMILARITY_GAP_VARIABLE = 0.2
+
+
+def normalize_layout_mode(value):
+    """把界面 / 检查点里的布置模式归一到 ``uniform`` / ``variable``。"""
+    text = str(value or LAYOUT_UNIFORM).strip().lower()
+    return text if text in LAYOUT_MODES else LAYOUT_UNIFORM
+
 
 class Individual:
     """一个临时墩布置方案（个体）。
 
-    ``genes`` 是纯坐标 ``[(x, y), ...]``；内部以 ``(xs, a)`` 参数化保存，
-    其中 ``len(xs)`` 即 x 列数（墩个数的编码），保证任何时刻都满足
-    「y=±a」及等间距结构约束：无永久墩时 x 全局等间距，有永久墩时
-    以永久墩 x 列为锚点分段等间距（段间可在永久墩处跳空）。
+    ``genes`` 是纯坐标 ``[(x, y), ...]``；内部以 ``(xs, a, ratios)``
+    参数化保存，其中 ``len(xs)`` 即 x 列数（墩个数的编码）；``ratios``
+    仅在非等间距模式使用（按锚点段分组的间距比例），等分模式恒为 None。
+    任何时刻都满足「y=±a」及对应模式的 x 结构约束：等分模式为分段/全局
+    等间距，非等分模式由 ratios 投影与修复保证三项间距安全阀。
     """
 
-    __slots__ = ("_xs", "_a", "fitness", "feasible", "indicators",
+    __slots__ = ("_xs", "_a", "_ratios", "fitness", "feasible", "indicators",
                  "case_base", "index")
 
     def __init__(self, xs, a, fitness=float("inf"), feasible=True,
-                 indicators=None, case_base=None, index=None):
+                 indicators=None, case_base=None, index=None, ratios=None):
         self._xs = tuple(float(x) for x in sorted(xs))
         self._a = abs(float(a))
+        # 非等间距模式的间距层基因：按锚点段分组的 tuple(tuple(float))，
+        # 第 i 段长度 = 段等分数 k_i，Σ=1；等间距模式恒为 None（零回归）。
+        self._ratios = (tuple(tuple(float(v) for v in seg) for seg in ratios)
+                        if ratios is not None else None)
         self.fitness = float(fitness)
         self.feasible = bool(feasible)
         self.indicators = dict(indicators or {})
@@ -113,6 +164,11 @@ class Individual:
     def a(self):
         """横向幅值（两排 y = ±a，由用户 Y 值输入固定）。"""
         return self._a
+
+    @property
+    def ratios(self):
+        """非等间距模式的间距层基因（按锚点段分组），等间距模式为 None。"""
+        return self._ratios
 
     @property
     def step(self):
@@ -152,12 +208,18 @@ class Individual:
     def _set_a(self, a):
         self._a = abs(float(a))
 
+    def _set_ratios(self, ratios):
+        self._ratios = (tuple(tuple(float(v) for v in seg) for seg in ratios)
+                        if ratios is not None else None)
+
     # ---------- 序列化 ----------
     def to_dict(self):
         return {
             "genes": [list(g) for g in self.genes],
             "xs": list(self._xs),
             "a": self._a,
+            "ratios": ([list(seg) for seg in self._ratios]
+                       if self._ratios is not None else None),
             "fitness": self.fitness,
             "feasible": self.feasible,
             "indicators": self.indicators,
@@ -175,6 +237,7 @@ class Individual:
             indicators=d.get("indicators", {}),
             case_base=d.get("case_base"),
             index=d.get("index"),
+            ratios=d.get("ratios"),
         )
 
     def __repr__(self):
@@ -302,14 +365,23 @@ def permanent_pier_violations(grid, permanent_piers, tol=1e-4):
 
 
 def check_layout(genes, grid, min_spacing=None, tol=1e-4,
-                 permanent_piers=None):
+                 permanent_piers=None, allow_variable_spacing=False,
+                 gap_ratio_max=None, max_gap=None):
     """检查一套坐标是否满足硬约束。
 
     返回字典：``valid``、``y_symmetric``、``x_uniform``、``no_forbidden``、
-    ``no_permanent_conflict``、``violations``（违反原因列表）。可独立调用用于验证。
+    ``no_permanent_conflict``、``violations``（违反原因列表）、
+    ``spacing_min`` / ``spacing_max`` / ``spacing_ratio``（全线相邻支承间距
+    统计）。可独立调用用于验证。
 
     ``permanent_piers`` 非空且给出 ``min_spacing`` 时，额外校验任意临时墩与
     任一永久墩的欧氏距离不小于 ``min_spacing``（距离恰等于阈值判可行）。
+
+    ``allow_variable_spacing`` 为真（非等间距模式）时，不再把「段内等分」
+    作为硬约束，改由 ``min_spacing``（全线真实相邻支承间距）、
+    ``gap_ratio_max``（最大/最小支承间距比上限）与 ``max_gap``（绝对最大
+    悬臂跨上限）三项安全阀接替；``x_uniform`` 仍如实反映是否等分。
+    不传这三个新参数时行为与等分模式完全一致。
     """
     genes = [(float(x), float(y)) for x, y in genes]
     violations = []
@@ -344,24 +416,49 @@ def check_layout(genes, grid, min_spacing=None, tol=1e-4,
             (max(b - a for a, b in zip(g, g[1:]))
              - min(b - a for a, b in zip(g, g[1:]))) <= tol
             for g in groups if len(g) >= 2)
-        if not x_uniform:
+        if not x_uniform and not allow_variable_spacing:
             violations.append("x 在永久墩分段内间距不等")
         if seg_steps and min_spacing is not None and min(seg_steps) + tol < min_spacing:
             violations.append("x 间距 {:.3f} 小于最小间距 {:.3f}".format(
                 min(seg_steps), min_spacing))
+        # 全线相邻支承间距（临时墩 + 内部永久墩锚点）
+        supports = sorted(set(xs) | set(perm_x_cols))
+        gaps = [b - a for a, b in zip(supports, supports[1:])]
     elif len(xs) >= 2:
         steps = [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]
         x_uniform = (max(steps) - min(steps)) <= tol
-        if not x_uniform:
+        if not x_uniform and not allow_variable_spacing:
             violations.append("x 间距不等：{}".format(
                 [round(s, 4) for s in steps]))
         if min_spacing is not None and min(steps) + tol < min_spacing:
             violations.append("x 间距 {:.3f} 小于最小间距 {:.3f}".format(
                 min(steps), min_spacing))
+        gaps = list(steps)
     else:
         x_uniform = len(xs) == 1
         if not x_uniform:
             violations.append("x 列数不足")
+        gaps = []
+
+    # 非等间距模式的安全阀：以「全线真实相邻支承间距」为准
+    spacing_min = min(gaps) if gaps else 0.0
+    spacing_max = max(gaps) if gaps else 0.0
+    spacing_ratio = (spacing_max / spacing_min
+                     if spacing_min > 1e-9 else 1.0)
+    if allow_variable_spacing and gaps:
+        if min_spacing is not None and spacing_min + tol < min_spacing:
+            violations.append(
+                "相邻支承间距 {:.3f} 小于最小间距 {:.3f}".format(
+                    spacing_min, min_spacing))
+        if (gap_ratio_max is not None
+                and spacing_ratio > float(gap_ratio_max) + 1e-6):
+            violations.append(
+                "相邻支承间距比 {:.2f} 超过上限 {:.2f}".format(
+                    spacing_ratio, float(gap_ratio_max)))
+        if max_gap is not None and spacing_max > float(max_gap) + tol:
+            violations.append(
+                "最大悬臂跨 {:.3f} m 超过上限 {:.3f} m".format(
+                    spacing_max, float(max_gap)))
 
     # --- 不落禁区 / 不越界 ---
     forbidden = [(x, y) for x, y in genes if grid.is_world_forbidden(x, y)]
@@ -396,6 +493,9 @@ def check_layout(genes, grid, min_spacing=None, tol=1e-4,
         "x_uniform": x_uniform,
         "no_forbidden": no_forbidden,
         "no_permanent_conflict": no_permanent_conflict,
+        "spacing_min": spacing_min,
+        "spacing_max": spacing_max,
+        "spacing_ratio": spacing_ratio,
         "violations": violations,
     }
 
@@ -417,6 +517,12 @@ class GeneticSolver:
     - ``y_amp`` 固定的横向幅值（m）。传入后初始种群、修复、交叉、变异
       全程保持 y = ±y_amp（与 GridModel.combination_candidate_points 一致）；
       不传时保留旧行为：在场地允许范围内随机采样并变异 a。
+    - ``layout_mode`` 布置模式：``uniform``（默认，等间距，现状行为不变）/
+      ``variable``（非等间距，双层编码 ``counts + ratios``）；
+    - 非等间距专用参数：``gap_ratio_max``（最大/最小支承间距比上限，默认 3.0）、
+      ``max_gap``（绝对最大悬臂跨上限 m，默认 60）、``dirichlet_alpha``
+      （初始间距偏离等分的程度，默认 8）、``skew_sigma``（间距变异幅度，默认 0.15）。
+      切到非等间距时 ``spacing_tol`` 不再用于结构池过滤与硬校验，降级为提示值。
     """
 
     def __init__(self, grid, ga=None, fitness_config=None,
@@ -476,13 +582,38 @@ class GeneticSolver:
             grid, self.permanent_piers)
         self.permanent_piers_valid = not self.permanent_violations
 
+        # 布置模式与双层编码参数（等分模式保持全部默认行为不变）
+        self.layout_mode = normalize_layout_mode(self.ga.get("layout_mode"))
+        self.variable_spacing = self.layout_mode == LAYOUT_VARIABLE
+        self.gap_ratio_max = max(1.0, float(self.ga.get(
+            "gap_ratio_max", DEFAULT_GAP_RATIO_MAX)))
+        self.max_gap = max(self.min_spacing, float(self.ga.get(
+            "max_gap", DEFAULT_MAX_GAP)))
+        self.dirichlet_alpha = max(0.1, float(self.ga.get(
+            "dirichlet_alpha", DEFAULT_DIRICHLET_ALPHA)))
+        self.skew_sigma = min(1.0, max(0.0, float(self.ga.get(
+            "skew_sigma", DEFAULT_SKEW_SIGMA))))
+        # 近似结构差异阈值：子代与已有个体的布局综合差异小于该值时重抽样
+        # 替换；<= 0 表示关闭近似抑制。两模式距离量纲不同，默认值按模式
+        # 区分（等间距 2.0，非等间距 0.2）；显式传入值始终优先。
+        default_gap = (DEFAULT_SIMILARITY_GAP_VARIABLE
+                       if self.variable_spacing
+                       else DEFAULT_SIMILARITY_GAP_UNIFORM)
+        self.similarity_gap = max(0.0, float(self.ga.get(
+            "similarity_gap", default_gap)))
+
         # 永久墩 x 列作为固定锚点：每段按整数等分向两侧延拓临时墩。
         self.permanent_x_cols = (anchor_x_columns(self.permanent_piers)
                                  if self.permanent_piers_valid else [])
         self.anchor_xs = (anchor_bounds(self.x_lo, self.x_hi,
                                         self.permanent_x_cols)
                           if self.permanent_x_cols else None)
-        # 「临时墩间距差容许值」（m）：全线相邻支承间距极差上限
+        if self.anchor_xs is None and self.variable_spacing:
+            # 无永久墩标定：把整段场地可用域作为单一锚点段，复用同一套
+            # counts + ratios 编码（界面已提示并由用户确认是否继续）。
+            self.anchor_xs = [self.x_lo, self.x_hi]
+        # 「临时墩间距差容许值」（m）：等分模式为全线相邻支承间距极差上限；
+        # 非等间距模式仅作界面提示值，不参与结构池过滤与硬校验。
         self.spacing_tol = max(0.0, float(self.ga.get("spacing_tol", 2.0)))
         # 段基因可行池（锚点模式）：段级可行表 + 全部合法 counts 向量
         self.segment_table = None
@@ -493,6 +624,9 @@ class GeneticSolver:
         self._pool_meta = {}
         self._has_alt_cache = []
         self._has_alt_key = None
+        self._var_positions = []
+        self._var_positions_key = None
+        self._var_placement_cache = {}
         self.anchor_allocations = []
         self.best_allocation = None
         self.structure_count = 0
@@ -511,6 +645,13 @@ class GeneticSolver:
             # 混合可行池：扫描法为主 + 全枚举补充（宽段不空优先于间距容许值）
             pool = self._segment_pool()
             if not pool:
+                if self.variable_spacing:
+                    raise ValueError(
+                        "不存在可行的非等间距临时墩布置：请检查禁布区、"
+                        "永久墩避让与间距约束（最小间距 {:.2f} m、最大悬臂跨 "
+                        "{:.2f} m、最大/最小间距比 {:.2f}、列数 {}~{}）".format(
+                            self.min_spacing, self.max_gap,
+                            self.gap_ratio_max, self.n_min, self.n_max))
                 raise ValueError(
                     "有效区域不足：扣除永久墩避让范围（最小间距 {:.2f} m）后，"
                     "无法容纳任何临时墩列".format(self.min_spacing))
@@ -607,12 +748,44 @@ class GeneticSolver:
              (float(a) if a is not None else (self.a_min + self.a_max) / 2.0))
         key = round(a, 6)
         if self._pool_key != key:
-            self.segment_table = anchor_segment_table(
-                self.grid, self.anchor_xs, a, self.min_spacing,
-                self.permanent_piers)
+            self._var_placement_cache = {}
+            if self.variable_spacing:
+                # 非等间距：段可行表按真实可布采样点做链式 DP，避免等分点
+                # 被禁区挡住就把整段误判为只能置空。
+                positions = variable_segment_positions(
+                    self.grid, self.anchor_xs, a, self.min_spacing,
+                    self.permanent_piers)
+                self._var_positions = positions
+                self._var_positions_key = key
+                self.segment_table = variable_segment_table(
+                    self.grid, self.anchor_xs, a, self.min_spacing,
+                    self.max_gap, self.permanent_piers,
+                    positions=positions)
+
+                def count_filter(counts):
+                    # 等分骨架在固定段内同时最小化 max gap、最大化 min gap，
+                    # 若等分骨架都违反 gap 三项，则任意非等分比例必然违反；
+                    # 因此可先用等分骨架安全过滤 counts 结构池。
+                    xs_eq = anchor_candidate_xs(self.anchor_xs, counts)
+                    st = gap_stats(xs_eq, self.anchor_xs)
+                    return (st["min"] + 1e-4 >= self.min_spacing
+                            and st["max"] <= self.max_gap + 1e-4
+                            and st["ratio"] <= self.gap_ratio_max + 1e-6)
+            else:
+                self._var_positions = []
+                self._var_positions_key = None
+                self.segment_table = anchor_segment_table(
+                    self.grid, self.anchor_xs, a, self.min_spacing,
+                    self.permanent_piers)
+                count_filter = None
             pool, meta = anchor_feasible_allocations(
                 self.anchor_xs, self.segment_table, self.n_min, self.n_max,
-                spacing_tol=self.spacing_tol, max_candidates=200)
+                # 非等间距模式不按「间距差容许值」压窄结构池，否则 ratios
+                # 会被等分约束重新压回 11 种骨架，失去打开搜索空间的意义。
+                spacing_tol=(None if self.variable_spacing
+                             else self.spacing_tol),
+                max_candidates=200,
+                count_filter=count_filter)
             self.feasible_allocations = pool
             self.spacing_tol_relaxed = bool(meta.get("tol_relaxed"))
             self.wide_empty_relaxed = bool(meta.get("wide_empty_relaxed"))
@@ -643,8 +816,13 @@ class GeneticSolver:
             return None
         return decode_anchor_counts(ind.xs, self.anchor_xs)
 
-    def _is_valid_counts(self, counts):
-        """段级可行表 + 总列数范围 + 宽段不空 + 间距差容许值是否均满足。"""
+    def _is_valid_counts(self, counts, xs=None):
+        """段级可行表 + 总列数范围 + 宽段不空 + 间距约束是否均满足。
+
+        等分模式沿用「全线相邻支承间距极差 ≤ spacing_tol」；非等间距模式
+        改用真实 ``xs`` 的全线间距统计：最小间距、最大悬臂跨与间距比三项
+        安全阀。未给 ``xs`` 时按该 counts 的等分坐标作骨架预筛。
+        """
         if self.anchor_xs is None or self.segment_table is None:
             return False
         if len(counts) != len(self.segment_table):
@@ -661,10 +839,16 @@ class GeneticSolver:
             for i, k in enumerate(counts):
                 if int(k) <= 1 and i < len(has_alt) and has_alt[i]:
                     return False
-        if self.spacing_tol_relaxed:
+        if self.spacing_tol_relaxed and not self.variable_spacing:
             # 容许值本身无可行解：已放宽为「取极差最小的方案」，不再拦极差
             return True
-        xs = anchor_candidate_xs(self.anchor_xs, counts)
+        if xs is None:
+            xs = anchor_candidate_xs(self.anchor_xs, counts)
+        if self.variable_spacing:
+            stat = gap_stats(xs, self.anchor_xs)
+            return (stat["min"] + 1e-4 >= self.min_spacing
+                    and stat["max"] <= self.max_gap + 1e-4
+                    and stat["ratio"] <= self.gap_ratio_max + 1e-6)
         spread = support_spacing_stats(xs, self.anchor_xs)["spread"]
         return spread <= self.spacing_tol + 1e-4
 
@@ -673,6 +857,8 @@ class GeneticSolver:
         counts = tuple(int(k) for k in counts)
         if not self._is_valid_counts(counts):
             return False
+        if self.variable_spacing:
+            return self._assign_counts(ind, counts)
         ind._set_xs(anchor_candidate_xs(self.anchor_xs, counts))
         return True
 
@@ -712,14 +898,79 @@ class GeneticSolver:
                 best = (key, c)
         return best[1] if best else None
 
-    def _assign_counts(self, ind, counts, pool=None):
-        """把段基因写回个体：先按段级可行表修正，再落到 xs（失败返回 False）。"""
+    def _ratios_of(self, ind):
+        """读取个体的间距层基因；缺失或长度不匹配时由 xs 无损反推。"""
+        if self.anchor_xs is None:
+            return None
+        counts = self._counts_of(ind)
+        if (ind.ratios is not None and len(ind.ratios) == len(counts)
+                and all(len(ind.ratios[i]) == counts[i]
+                        for i in range(len(counts)))):
+            return ind.ratios
+        return spacing_ratios_from_xs(ind.xs, self.anchor_xs)
+
+    def _fit_ratios(self, ratios, counts):
+        """把间距层基因适配到新的段等分数并逐段做合法性投影。
+
+        长度变化（结构层 k±1 / 交叉）时用 CDF 分位插值保持父本疏密形态，
+        再由 :func:`normalize_ratios` 保证 ``Σr=1`` 与三项间距约束。
+        """
+        counts = tuple(int(k) for k in counts)
+        out = []
+        for i, k in enumerate(counts):
+            r = ratios[i] if (ratios is not None and i < len(ratios)) else None
+            if r is not None and len(r) == k:
+                seg = tuple(float(v) for v in r)
+            elif r is not None:
+                seg = cdf_child_ratios(r, r, k, 0.5)
+            else:
+                seg = tuple(1.0 / k for _ in range(k))
+            w = self.anchor_xs[i + 1] - self.anchor_xs[i]
+            out.append(normalize_ratios(seg, k, w, self.min_spacing,
+                                        self.gap_ratio_max, self.max_gap))
+        return tuple(out)
+
+    def _shrink_ratios(self, ratios, factor=0.85):
+        """全线整体向等分收缩（修复时消除间距比 / 悬臂跨越界）。"""
+        out = []
+        for i, r in enumerate(ratios):
+            k = len(r)
+            u = 1.0 / k
+            seg = tuple(u + (v - u) * factor for v in r)
+            w = self.anchor_xs[i + 1] - self.anchor_xs[i]
+            out.append(normalize_ratios(seg, k, w, self.min_spacing,
+                                        self.gap_ratio_max, self.max_gap))
+        return tuple(out)
+
+    def _assign_counts(self, ind, counts, pool=None, ratios=None):
+        """把段基因写回个体：先按段级可行表修正，再落到 xs（失败返回 False）。
+
+        非等间距模式同步写回间距层 ``ratios``，避免子代出现「xs 已变、
+        ratios 仍是父本长度」的基因错位。
+        """
         fixed = self._nearest_feasible_counts(
             tuple(int(k) for k in counts), pool=pool)
         if fixed is None:
             return False
-        ind._set_xs(anchor_candidate_xs(self.anchor_xs, fixed))
+        if not self.variable_spacing:
+            ind._set_xs(anchor_candidate_xs(self.anchor_xs, fixed))
+            return True
+        fitted = self._fit_ratios(
+            self._ratios_of(ind) if ratios is None else ratios, fixed)
+        ind._set_xs(anchor_candidate_xs_from_ratios(
+            self.anchor_xs, fixed, fitted))
+        ind._set_ratios(fitted)
         return True
+
+    def _layout_check(self, ind):
+        """按当前布置模式校验个体硬约束（等分模式行为完全不变）。"""
+        variable = self.variable_spacing
+        return check_layout(
+            ind.genes, self.grid, self.min_spacing,
+            permanent_piers=self.permanent_piers,
+            allow_variable_spacing=variable,
+            gap_ratio_max=self.gap_ratio_max if variable else None,
+            max_gap=self.max_gap if variable else None)
 
     # ---------------- 初始化 ----------------
     def _available_x_intervals(self, a):
@@ -860,7 +1111,11 @@ class GeneticSolver:
             cand = self._sample_allocation(n, exclude=exclude,
                                            used_structs=used_structs,
                                            use_counter=use_counter)
-            return anchor_candidate_xs(self.anchor_xs, cand["counts"])
+            counts = cand["counts"]
+            if self.variable_spacing:
+                return anchor_candidate_xs_from_ratios(
+                    self.anchor_xs, counts, self._sample_ratios(counts))
+            return anchor_candidate_xs(self.anchor_xs, counts)
         if segment is None:
             a = self.y_amp if self.fixed_yamp else a
             if a is None:
@@ -880,14 +1135,29 @@ class GeneticSolver:
         x_start = self.rng.uniform(lo, max(lo, hi - (n - 1) * step))
         return [x_start + k * step for k in range(n)]
 
+    def _sample_ratios(self, counts):
+        """Dirichlet(α) 初始化间距层，并逐段投影到合法域。"""
+        out = []
+        for i, k in enumerate(counts):
+            k = max(1, int(k))
+            w = self.anchor_xs[i + 1] - self.anchor_xs[i]
+            raw = [self.rng.gammavariate(self.dirichlet_alpha, 1.0)
+                   for _ in range(k)]
+            out.append(normalize_ratios(raw, k, w, self.min_spacing,
+                                        self.gap_ratio_max, self.max_gap))
+        return tuple(out)
+
     def _raw_individual(self, a=None, segment=None, exclude=None,
                         used_structs=None, use_counter=None):
         a = (self.y_amp if self.fixed_yamp
              else (a if a is not None else self.rng.uniform(self.a_min, self.a_max)))
-        return Individual(
-            self._sample_xs(a=a, segment=segment, exclude=exclude,
+        xs = self._sample_xs(a=a, segment=segment, exclude=exclude,
                             used_structs=used_structs,
-                            use_counter=use_counter), a)
+                            use_counter=use_counter)
+        ratios = (spacing_ratios_from_xs(xs, self.anchor_xs)
+                  if self.variable_spacing and self.anchor_xs is not None
+                  else None)
+        return Individual(xs, a, ratios=ratios)
 
     def _no_forbidden(self, genes):
         return all(not self.grid.is_world_forbidden(x, y) for x, y in genes)
@@ -917,8 +1187,7 @@ class GeneticSolver:
         if not pool:
             return False
         # 已在可行域内（含相位微移产生的段内平移，且宽段不空）则原样保留
-        layout = check_layout(ind.genes, self.grid, self.min_spacing,
-                              permanent_piers=self.permanent_piers)
+        layout = self._layout_check(ind)
         counts = self._counts_of(ind)
         if layout["valid"] and self._is_valid_counts(counts):
             return True
@@ -929,13 +1198,164 @@ class GeneticSolver:
         ind._set_xs(anchor_candidate_xs(self.anchor_xs, fixed))
         return self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes)
 
+    def _variable_search_xs(self, counts, a):
+        """按 counts 在真实可布点中搜索一组满足间距安全阀的非等分 xs。
+
+        以全线共同缺口区间 ``[L, U]`` 做链式 DP：等分骨架给出安全边界
+        （min 间距 / max 跨 / 间距比），这里再在可布采样点中寻找满足
+        ``L ≤ 相邻缺口 ≤ U`` 的任意非等分布置，因此不会被禁区挡住等分点
+        所误导。结果按 ``(a, counts)`` 缓存。返回 xs 列表或 ``None``。
+        """
+        key = (round(float(a), 6), tuple(int(k) for k in counts))
+        cache = self._var_placement_cache
+        if key in cache:
+            return cache[key]
+        result = None
+        positions = self._var_positions
+        nseg = len(counts)
+        if positions and len(positions) == nseg:
+            widths = [float(hi) - float(lo) for lo, hi in
+                      zip(self.anchor_xs, self.anchor_xs[1:])]
+            active = []
+            for i, k in enumerate(counts):
+                kk = int(k)
+                if kk >= 2:
+                    active.append(widths[i] / kk)
+                elif 0 < i < nseg - 1:
+                    active.append(widths[i])
+            if active:
+                m_all = min(active)
+                M_all = max(active)
+                low_l = max(self.min_spacing,
+                            M_all / self.gap_ratio_max)
+                high_l = min(m_all, self.max_gap)
+                if low_l <= high_l + 1e-7:
+                    n_try = 15
+                    if high_l - low_l <= 1e-9:
+                        l_values = [high_l]
+                    else:
+                        l_values = [
+                            high_l - (high_l - low_l) * j / (n_try - 1)
+                            for j in range(n_try)]
+                    for low_gap in l_values:
+                        high_gap = min(self.max_gap,
+                                       self.gap_ratio_max * low_gap)
+                        if high_gap + 1e-9 < low_gap:
+                            continue
+                        xs = []
+                        ok = True
+                        for i, k in enumerate(counts):
+                            kk = int(k)
+                            lo = float(self.anchor_xs[i])
+                            hi = float(self.anchor_xs[i + 1])
+                            left_bound = i > 0
+                            right_bound = i < nseg - 1
+                            if kk <= 1:
+                                if left_bound and right_bound:
+                                    w = hi - lo
+                                    if not (low_gap - 1e-6 <= w
+                                            <= high_gap + 1e-6):
+                                        ok = False
+                                        break
+                                continue
+                            path = find_gap_chain(
+                                positions[i], lo, hi, kk,
+                                low_gap, high_gap,
+                                left_bound=left_bound,
+                                right_bound=right_bound)
+                            if path is None:
+                                ok = False
+                                break
+                            xs.extend(path)
+                        if ok:
+                            result = xs
+                            break
+        cache[key] = result
+        return result
+
+    def _repair_variable(self, ind):
+        """非等间距模式修复：先保留父本非等分比例，再搜索可布非等分布置。
+
+        1. 用父本比例尝试投影/收缩，满足 gap 三项且无禁区/避让冲突即接受；
+        2. 若父本比例不可用，改随机重采样比例（不再一味向等分收缩）；
+        3. 最后按固定 counts 在真实可布采样点中做确定性非等分布置搜索，
+           仍不可行再改用可行池内的其他结构。返回 False 绝不交付非法个体。
+        """
+        a = (self.y_amp if self.fixed_yamp
+             else min(max(ind.a, self.a_min), self.a_max))
+        ind._set_a(a)
+        pool = self._segment_pool(a=a)
+        if not pool:
+            return False
+        counts = self._counts_of(ind)
+        fixed = self._nearest_feasible_counts(counts, pool=pool)
+        if fixed is None:
+            return False
+        ratios = self._fit_ratios(self._ratios_of(ind), fixed)
+        for _ in range(12):
+            xs = anchor_candidate_xs_from_ratios(
+                self.anchor_xs, fixed, ratios)
+            stat = gap_stats(xs, self.anchor_xs)
+            if (stat["min"] + 1e-4 >= self.min_spacing
+                    and stat["max"] <= self.max_gap + 1e-4
+                    and stat["ratio"] <= self.gap_ratio_max + 1e-6):
+                ind._set_xs(xs)
+                ind._set_ratios(ratios)
+                if self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes):
+                    return True
+                # gap 已合法、仅位置被禁区/永久墩挡住：继续向等分收缩无用，
+                # 改随机比例重采样，之后再做确定性非等分点搜索。
+                break
+            ratios = self._shrink_ratios(ratios)
+        for _ in range(12):
+            ratios = self._fit_ratios(
+                self._sample_ratios(fixed), fixed)
+            xs = anchor_candidate_xs_from_ratios(
+                self.anchor_xs, fixed, ratios)
+            stat = gap_stats(xs, self.anchor_xs)
+            if not (stat["min"] + 1e-4 >= self.min_spacing
+                    and stat["max"] <= self.max_gap + 1e-4
+                    and stat["ratio"] <= self.gap_ratio_max + 1e-6):
+                continue
+            ind._set_xs(xs)
+            ind._set_ratios(ratios)
+            if self._no_forbidden(ind.genes) and self._clearance_ok(ind.genes):
+                return True
+        # 确定性兜底：在真实可布采样点上做非等分链式搜索
+        others = []
+        for item in pool:
+            cand_counts = tuple(int(k) for k in item["counts"])
+            if cand_counts == tuple(int(k) for k in fixed):
+                continue
+            dist = sum(abs(a0 - b0) for a0, b0 in zip(cand_counts, fixed))
+            others.append((dist, abs(sum(cand_counts) - sum(fixed)),
+                           cand_counts))
+        others.sort(key=lambda t: (t[0], t[1], t[2]))
+        candidate_counts = [tuple(int(k) for k in fixed)]
+        candidate_counts.extend(c for _, _, c in others[:40])
+        for cand_counts in candidate_counts:
+            xs = self._variable_search_xs(cand_counts, a)
+            if xs is None:
+                continue
+            ratios = spacing_ratios_from_xs(xs, self.anchor_xs)
+            ind._set_xs(xs)
+            ind._set_ratios(ratios)
+            if (self._no_forbidden(ind.genes)
+                    and self._clearance_ok(ind.genes)
+                    and self._is_valid_counts(cand_counts, xs)):
+                return True
+        return False
+
     def _repair(self, ind, max_try=200):
         """把个体修复到满足全部硬约束。
 
-        - 有永久墩：以永久墩为锚点，在自动寻优的分段等分分配候选中修复；
+        - 非等间距：按双层编码修复 counts 骨架与 ratios 间距层；
+        - 等分 + 有永久墩：以永久墩为锚点，在分段等分分配候选中修复；
         - 无永久墩：按可用区间重采样等间距 xs，必要时剔除冲突端列。
         """
         if self.anchor_xs is not None:
+            if self.variable_spacing:
+                return self._repair_variable(ind)
             return self._repair_anchor(ind, max_try=max_try)
         a = (self.y_amp if self.fixed_yamp
              else min(max(ind.a, self.a_min), self.a_max))
@@ -1021,9 +1441,19 @@ class GeneticSolver:
                 ind = cand
                 break
             if ind is None:
-                ind = self._raw_individual()
-                if not self._repair(ind):
+                # 初始种群绝不能包含未通过修复的非法个体：额外尝试纯随机
+                # 候选，仍失败则明确报错，而不是悄悄把非法个体放入种群。
+                for _attempt in range(max_try):
+                    cand = self._raw_individual()
+                    if self._repair(cand):
+                        ind = cand
+                        break
                     self.repair_failures += 1
+                if ind is None:
+                    raise ValueError(
+                        "无法生成满足全部硬约束的初始种群：已尝试 {} 次"
+                        "修复仍失败，请检查禁布区、列数范围与间距约束".format(
+                            self.repair_failures))
             if anchored:
                 counts = self._counts_of(ind)
                 if counts is not None:
@@ -1095,6 +1525,26 @@ class GeneticSolver:
                             "最小间距 {:.3f} m".format(
                                 self._case_id(ind), x, y, px, py,
                                 dist, self.min_spacing))
+            if self.variable_spacing and self.anchor_xs is not None:
+                stat = gap_stats(ind.xs, self.anchor_xs)
+                if stat["max"] > self.max_gap + 1e-4:
+                    raise ValueError(
+                        "导出校验失败：case {} 最大悬臂跨 {:.3f} m 超过"
+                        "上限 {:.3f} m".format(
+                            self._case_id(ind), stat["max"],
+                            self.max_gap))
+                if stat["min"] + 1e-4 < self.min_spacing:
+                    raise ValueError(
+                        "导出校验失败：case {} 最小间距 {:.3f} m 小于"
+                        "下限 {:.3f} m".format(
+                            self._case_id(ind), stat["min"],
+                            self.min_spacing))
+                if stat["ratio"] > self.gap_ratio_max + 1e-6:
+                    raise ValueError(
+                        "导出校验失败：case {} 间距比 {:.3f} 超过上限"
+                        " {:.3f}".format(
+                            self._case_id(ind), stat["ratio"],
+                            self.gap_ratio_max))
             case_id = self._case_id(ind)
             sig = ind.signature()
             if sig in primary_by_sig:
@@ -1179,7 +1629,7 @@ class GeneticSolver:
         return Individual(
             ind.xs, ind.a, fitness=ind.fitness, feasible=ind.feasible,
             indicators=dict(ind.indicators), case_base=ind.case_base,
-            index=ind.index)
+            index=ind.index, ratios=ind.ratios)
 
     def _update_archive(self, indices=None):
         """把已评价个体并入跨代非支配档案（去重 + 仅保留第一非支配层）。"""
@@ -1302,16 +1752,40 @@ class GeneticSolver:
                    for a, b in zip(k1, k2))
         return c1, c2
 
+    def _ratio_crossover(self, r_a, r_b, counts):
+        """间距层交叉：同 k 线性插值、不同 k 用 CDF 分位插值。"""
+        lam = self.rng.uniform(0.3, 0.7)
+        out = []
+        for i, k in enumerate(counts):
+            k = max(1, int(k))
+            a = r_a[i] if (r_a is not None and i < len(r_a)) else None
+            b = r_b[i] if (r_b is not None and i < len(r_b)) else None
+            if a and b and len(a) == k and len(b) == k:
+                seg = tuple(lam * a[j] + (1.0 - lam) * b[j]
+                            for j in range(k))
+            elif a and b:
+                seg = cdf_child_ratios(a, b, k, lam)
+            elif a or b:
+                seg = cdf_child_ratios(a or b, a or b, k, 0.5)
+            else:
+                seg = tuple(1.0 / k for _ in range(k))
+            w = self.anchor_xs[i + 1] - self.anchor_xs[i]
+            out.append(normalize_ratios(seg, k, w, self.min_spacing,
+                                        self.gap_ratio_max, self.max_gap))
+        return tuple(out)
+
     def _crossover(self, p1, p2):
         """交叉：有永久墩时按段基因重组；无永久墩保持参数交换。
 
         段级交叉（FP-B-04 后续算子）三种方式按 0.6 / 0.2 / 0.2 选择：
         均匀交叉（逐段继承父代优点）、两点交叉（保留连续块）、
         算术插值（取双亲目标间距的折中）；子代组合后查段级可行表
-        修正，仍不可行则回退到较优父本副本。
+        修正，仍不可行则回退到较优父本副本。非等间距模式下结构层
+        （counts）与间距层（ratios）解耦：结构层沿用三种段级交叉，
+        间距层同 k 线性插值 / 不同 k CDF 分位插值。
         """
-        c1 = Individual(p1.xs, p1.a)
-        c2 = Individual(p2.xs, p2.a)
+        c1 = Individual(p1.xs, p1.a, ratios=p1.ratios)
+        c2 = Individual(p2.xs, p2.a, ratios=p2.ratios)
         if self.anchor_xs is not None:
             if self.rng.random() <= self.pc:
                 pool = self._segment_pool()
@@ -1327,8 +1801,12 @@ class GeneticSolver:
                 fallback = (p1 if (p1.fitness, p1.pier_count)
                             <= (p2.fitness, p2.pier_count) else p2)
                 for child, cc in ((c1, cc1), (c2, cc2)):
-                    if not self._assign_counts(child, cc, pool):
+                    ratios = (self._ratio_crossover(p1.ratios, p2.ratios, cc)
+                              if self.variable_spacing else None)
+                    if not self._assign_counts(child, cc, pool,
+                                               ratios=ratios):
                         child._set_xs(fallback.xs)
+                        child._set_ratios(fallback.ratios)
                         if not self.fixed_yamp:
                             child._set_a(fallback.a)
             return c1, c2
@@ -1513,17 +1991,98 @@ class GeneticSolver:
             ind._set_xs(new_xs)
             return
 
-    def _mutate_segment(self, ind):
-        """锚点模式段级变异：按探索率退火分配四个互斥分支。
+    def _mutate_ratios(self, ind):
+        """间距层变异：质量转移 / 间隔交换 / 收缩放大 / 形态传播。
 
-        - 全局重采样：概率 ``p_global`` 随代数 0.20 → 0.05 退火；
-        - 其余按权重分配：段 ``k±1``（``p_count``）、邻段重采样（0.25）、
-          段内相位微移（0.20）。
+        变异幅度 ``sigma = skew_sigma * 退火系数``（随代数从 1 线性降到 0.35），
+        与可视化 demo 的四类算子口径一致；变异后逐段投影回合法域并同步 xs。
         """
-        if self.rng.random() > self.pm:
+        if not self.variable_spacing or self.anchor_xs is None:
+            return
+        counts = self._counts_of(ind)
+        ratios = [list(seg) for seg in self._ratios_of(ind)]
+        viable = [i for i, seg in enumerate(ratios) if len(seg) >= 2]
+        if not viable:
+            return
+        sigma = self.skew_sigma * max(
+            0.35, 1.0 - float(self.gen) / max(1, self.max_gen))
+        i = self.rng.choice(viable)
+        r = ratios[i]
+        k = len(r)
+        op = self.rng.random()
+        propagate_to = None
+        if op < 0.35:                      # 质量转移：相邻间隔之间挪动一小份
+            j = self.rng.randrange(k - 1)
+            eps = (0.15 + 0.6 * self.rng.random()) * min(1.0, sigma * 4)
+            move = r[j] * eps
+            r[j] -= move
+            r[j + 1] += move
+        elif op < 0.60:                    # 间隔交换：把疏密形态重排
+            p = self.rng.randrange(k)
+            q = self.rng.randrange(k)
+            r[p], r[q] = r[q], r[p]
+        elif op < 0.85:                    # 收缩 / 放大：向等分或新形态混合
+            lam = 0.3 + 0.6 * self.rng.random()
+            if self.rng.random() < 0.5:
+                target = [1.0 / k] * k
+            else:
+                target = [self.rng.gammavariate(
+                    max(2.0, self.dirichlet_alpha / 2.0), 1.0)
+                    for _ in range(k)]
+                total = sum(target)
+                target = ([v / total for v in target] if total > 0
+                          else [1.0 / k] * k)
+            r = [(1.0 - lam) * r[j] + lam * target[j] for j in range(k)]
+        else:                              # 形态传播到相邻段
+            j = max(0, min(len(ratios) - 1,
+                           i + self.rng.choice((-1, 1))))
+            if j != i:
+                ratios[j] = list(cdf_child_ratios(
+                    r, r, len(ratios[j]), 0.5))
+                propagate_to = j
+        # 轻微扰动，避免过早停滞在少数形态
+        r = [max(1e-4, v * (1.0 + sigma * 0.5 * self.rng.gauss(0.0, 1.0)))
+             for v in r]
+        total = sum(r)
+        ratios[i] = [v / total for v in r] if total > 0 else [1.0 / k] * k
+        for seg_index in (i, propagate_to):
+            if seg_index is None:
+                continue
+            k2 = len(ratios[seg_index])
+            w = (self.anchor_xs[seg_index + 1]
+                 - self.anchor_xs[seg_index])
+            ratios[seg_index] = list(normalize_ratios(
+                ratios[seg_index], k2, w, self.min_spacing,
+                self.gap_ratio_max, self.max_gap))
+        fitted = self._fit_ratios(
+            tuple(tuple(seg) for seg in ratios), counts)
+        ind._set_ratios(fitted)
+        ind._set_xs(anchor_candidate_xs_from_ratios(
+            self.anchor_xs, counts, fitted))
+
+    def _mutate_segment(self, ind):
+        """锚点模式段级变异：按探索率退火分配互斥分支。
+
+        等分模式：全局重采样（``p_global`` 随代数 0.20 → 0.05 退火）+
+        段 ``k±1``（``p_count``）/ 邻段重采样（0.25）/ 段内相位微移（0.20）。
+
+        非等间距模式：段内相位微移基于等分假设，改由
+        :meth:`_mutate_ratios` 的四类间距变异替代；结构层分支结果由
+        ``_assign_counts`` 自动把 ratios 适配到新等分数。
+        """
+        do_structure = self.rng.random() <= self.pm
+        # 非等间距模式下间距层独立以 pm 触发：即使结构层本次不触发，
+        # 仍可只改变段内疏密（两层的联合触发概率为 pm*pm，而非嵌套门控）
+        do_ratios = (self.variable_spacing
+                     and self.rng.random() <= self.pm)
+        if not do_structure:
+            if do_ratios:
+                self._mutate_ratios(ind)
             return
         pool = self._segment_pool(a=ind.a)
         if not pool:
+            if do_ratios:
+                self._mutate_ratios(ind)
             return
         if (not self.fixed_yamp and self.a_max > self.a_min
                 and self.rng.random() <= 0.3):
@@ -1536,6 +2095,21 @@ class GeneticSolver:
         p_global = self._exploration_prob()
         w_count = max(0.05, self.p_count)
         w_neighbor = 0.25
+        if self.variable_spacing:
+            total_w = w_count + w_neighbor
+            roll = self.rng.random()
+            if roll < p_global:
+                self._mutate_global(ind, pool)
+            else:
+                local = (roll - p_global) / max(1e-9, 1.0 - p_global)
+                if local < w_count / total_w:
+                    self._mutate_count_segment(ind, pool)
+                else:
+                    self._mutate_neighbor_segments(ind, pool)
+            # 间距层独立触发，使结构不变时也能持续探索新的疏密形态
+            if do_ratios:
+                self._mutate_ratios(ind)
+            return
         w_phase = 0.20
         total_w = w_count + w_neighbor + w_phase
         roll = self.rng.random()
@@ -1614,44 +2188,103 @@ class GeneticSolver:
         self.front_history.append(record)
         return record
 
-    def _suppress_similar(self, child, existing, max_retry=2, gap=2):
-        """抑制近似子代：与已生成个体结构相同或近似时换成差异更大的结构。
+    @staticmethod
+    def _ratio_distance(a, b):
+        """两个间距层基因的 L1 距离（按段拼接成扁平比例向量）。
 
-        - 结构完全相同（差异度 0）必须换掉；
-        - 仅相差一个等分（差异度 1）视为近似方案：只要可行池内存在差异
-          明显的组合就替换；池内本身都近似时不做处理，避免无效重试。
+        非等间距模式下「同 counts 不同疏密」不应被判为同一种结构，
+        否则新增的搜索空间会被相似抑制与档案去重重新抹平。
+        """
+        if a is None or b is None:
+            return 0.0
+        fa = [v for seg in a for v in seg]
+        fb = [v for seg in b for v in seg]
+        n = min(len(fa), len(fb))
+        return (sum(abs(fa[i] - fb[i]) for i in range(n))
+                + abs(len(fa) - len(fb)))
+
+    def _layout_distance(self, a, b):
+        """两个个体的「布局综合差异度」，用于近似结构抑制阈值判定。
+
+        等分模式：结构签名差异（各锚点段等分数差绝对值之和）；
+        非等间距模式：结构差异 + 间距比例 ratios 的 L1 距离，使「同段数、
+        不同疏密」的方案也能被阈值量化，而不是一律判为同一种结构。
+        签名类型不一致（锚点 / 非锚点、段数不同）时返回 inf。
+        """
+        dist = self._struct_distance(self._struct_key(a), self._struct_key(b))
+        if self.variable_spacing and math.isfinite(dist):
+            dist += self._ratio_distance(a.ratios, b.ratios)
+        return dist
+
+    def _suppress_similar(self, child, existing, max_retry=6, gap=None):
+        """剔除近似子代：布局综合差异小于阈值时换成差异更大的结构。
+
+        ``gap`` 默认取界面/求解器参数 ``similarity_gap``（<= 0 关闭抑制）：
+        与 ``existing`` 中任一个体的 :meth:`_layout_distance` 小于该值即判为
+        近似，重新抽样段基因；非等间距模式另做一次间距变异以拉开疏密差异，
+        最多重试 ``max_retry`` 次。
+
+        重抽样仍无法达标时不返回 ``None`` 让 :meth:`step` 丢弃子代（否则
+        种群补位会复制已评价父本、产生重复个体），而是返回重试中经过修复、
+        与已有方案综合差异最大的候选（初始子代本身合法，作为兜底）。
+        等间距模式在可行池本身无差异结构候选时直接返回原合法子代，保持小
+        可行池的既有行为。
         """
         if self.anchor_xs is None:
+            return child
+        gap = self.similarity_gap if gap is None else max(0.0, float(gap))
+        if gap <= 0:
             return child
         pool = self._segment_pool()
         if not pool:
             return child
-        diverse_pool = self._has_diverse_pool(gap)
-        for _ in range(max_retry + 1):
-            key = self._struct_key(child)
-            same = False
-            near = False
-            for other in existing:
-                dist = self._struct_distance(key, self._struct_key(other))
-                if dist <= 0:
-                    same = True
-                    break
-                if dist < gap:
-                    near = True
-            if not same and not (near and diverse_pool):
-                return child
+        if not self.variable_spacing and not self._has_diverse_pool(gap):
+            return child
+
+        def _score(ind):
+            return min((self._layout_distance(ind, other)
+                        for other in existing), default=float("inf"))
+
+        if _score(child) >= gap - 1e-9:
+            return child
+        best = self._clone(child)
+        best_score = _score(best)
+        for _ in range(max_retry):
             cur = self._counts_of(child)
             exclude = {tuple(cur)} if cur is not None else None
             used = [self._struct_key(item) for item in existing]
-            used.append(key)
-            pick = self._sample_allocation(exclude=exclude, used_structs=used,
-                                           pool=pool)
+            used.append(self._struct_key(child))
+            # 优先在「与已有结构差异已达标」的段基因候选中重抽样；
+            # 非等间距模式池内无此类候选时退回全集并允许同 counts，靠
+            # ratios 变异继续拉开疏密差异。
+            viable = [c for c in pool
+                      if all(self._struct_distance(
+                          ("cnt",) + tuple(c["counts"]), s) >= gap - 1e-9
+                          for s in used)]
+            exclude_arg = (None if (self.variable_spacing and not viable)
+                           else exclude)
+            pick = self._sample_allocation(
+                exclude=exclude_arg, used_structs=used,
+                pool=(viable or pool), gap=max(1.0, gap))
             if pick is None:
-                return child
-            child._set_xs(anchor_candidate_xs(self.anchor_xs, pick["counts"]))
+                break
+            if self.variable_spacing:
+                if not self._assign_counts(child, pick["counts"], pool):
+                    break
+                if self.rng.random() <= 0.5:
+                    self._mutate_ratios(child)
+            else:
+                child._set_xs(anchor_candidate_xs(
+                    self.anchor_xs, pick["counts"]))
             if not self._repair(child):
+                break
+            candidate_score = _score(child)
+            if candidate_score >= gap - 1e-9:
                 return child
-        return child
+            if candidate_score > best_score + 1e-12:
+                best = self._clone(child)
+                best_score = candidate_score
+        return best
 
     def step(self):
         """进化一代：非支配排序 + 锦标赛选择 → 交叉 → 变异 → 约束修复。
@@ -1706,7 +2339,8 @@ class GeneticSolver:
                 indicators=dict(src.indicators),
                 # 精英是已评价个体的副本，不是即将提交的新 case；保留原始
                 # case_id 才能让最终方案的逐事件轨迹找到对应求解结果。
-                case_base=src.case_base, index=src.index))
+                case_base=src.case_base, index=src.index,
+                ratios=src.ratios))
 
         if self.elite >= 2:
             _keep_elite(min(range(len(pool)), key=lambda k: (
@@ -1734,12 +2368,17 @@ class GeneticSolver:
                     # 修复失败：回退到较优父本副本，绝不放入违规个体
                     fallback = (p1 if (p1.fitness, p1.pier_count)
                                 <= (p2.fitness, p2.pier_count) else p2)
-                    child = Individual(fallback.xs, fallback.a)
+                    child = Individual(fallback.xs, fallback.a,
+                                       ratios=fallback.ratios)
                     if not self._repair(child):
                         continue
                 else:
-                    # 抑制近似子代：避免同一批子代里出现大量类似方案
+                    # 抑制近似子代：布局综合差异小于 similarity_gap 即剔除
+                    # 并重抽样；重试耗尽时丢弃该子代、继续生成下一轮，
+                    # 避免回退父本副本反而造成同一结构反复出现。
                     child = self._suppress_similar(child, next_pop)
+                    if child is None:
+                        continue
                 child.fitness = float("inf")
                 child.feasible = True
                 next_pop.append(child)   # 适应度 inf，待外部分析
@@ -1751,7 +2390,8 @@ class GeneticSolver:
             while len(next_pop) < self.pop_size and sources:
                 src = sources[idx % len(sources)]
                 idx += 1
-                next_pop.append(Individual(src.xs, src.a))
+                next_pop.append(Individual(src.xs, src.a,
+                                           ratios=src.ratios))
 
         for i, ind in enumerate(next_pop):
             # 精英复制体保留已评价编号；只有待评价的新个体才分配下一代编号。
@@ -1783,14 +2423,43 @@ class GeneticSolver:
         }
 
     def restore(self, ck):
+        saved_ga = ck.get("ga") or {}
+        has_saved_mode = ("layout_mode" in saved_ga
+                          and saved_ga.get("layout_mode") is not None)
+        saved_mode = normalize_layout_mode(saved_ga.get("layout_mode"))
+        if saved_mode != self.layout_mode:
+            if not has_saved_mode:
+                raise ValueError(
+                    "旧检查点未记录布置模式，按等间距检查点处理，仅支持等间距"
+                    "模式续算；当前为非等间距模式，不能续算，请新建批次或"
+                    "改回等间距模式")
+            raise ValueError(
+                "检查点布置模式（{}）与当前设置（{}）不一致，不能续算；"
+                "请新建批次或改回原布置模式".format(
+                    "等间距" if saved_mode == LAYOUT_UNIFORM else "非等间距",
+                    "等间距" if self.layout_mode == LAYOUT_UNIFORM else "非等间距"))
         self.pop = [Individual.from_dict(d) for d in ck["pop"]]
         self.gen = int(ck.get("gen", 0))
         self.best_history = list(ck.get("best_history", []))
         self.front_history = list(ck.get("front_history", []))
         self.archive = [Individual.from_dict(d) for d in ck.get("archive", [])]
+        # 同一布置模式的旧格式检查点有 layout_mode 但个体无 ratios 字段：
+        # 非等间距模式按坐标无损反推；真正的旧版检查点（无 layout_mode）
+        # 只允许等间距续算，见上方模式校验。
+        if self.variable_spacing and self.anchor_xs is not None:
+            for ind in list(self.pop) + list(self.archive):
+                counts = self._counts_of(ind)
+                if (ind.ratios is None or len(ind.ratios) != len(counts)
+                        or any(len(ind.ratios[i]) != counts[i]
+                               for i in range(len(counts)))):
+                    ind._set_ratios(spacing_ratios_from_xs(
+                        ind.xs, self.anchor_xs))
         # 仅修复真正违规的个体：checkpoint 中已合法的坐标必须原样恢复
         for ind in self.pop:
-            if not (self._no_forbidden(ind.genes)
-                    and self._clearance_ok(ind.genes)):
+            ok = (self._no_forbidden(ind.genes)
+                  and self._clearance_ok(ind.genes))
+            if ok and self.variable_spacing:
+                ok = self._layout_check(ind)["valid"]
+            if not ok:
                 self._repair(ind)
         self._rebuild_case_index()

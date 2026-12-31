@@ -264,10 +264,15 @@ class TestNoSimilarLayouts(unittest.TestCase):
     def test_suppress_similar_replaces_identical_structure(self):
         """子代与已有个体结构完全相同时应换成差异更大的结构。"""
         solver, _ = _make_solver(pop_size=8, seed=42)
-        child = solver.pop[0]
+        # 真实流程中子代是新个体；用副本避免与参照个体共用同一对象引用
+        child = solver._clone(solver.pop[0])
         original = solver._struct_key(child)
         out = solver._suppress_similar(child, [solver.pop[0]])
+        self.assertIsNotNone(out)
         self.assertNotEqual(solver._struct_key(out), original)
+        self.assertGreaterEqual(
+            solver._layout_distance(out, solver.pop[0]),
+            solver.similarity_gap - 1e-9)
 
     def test_step_keeps_structural_diversity(self):
         """连续进化后，同一结构不应在种群中被反复生成。"""
@@ -389,6 +394,8 @@ class TestHybridNoEmptyWideSegments(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(grid_widget.QMessageBox, "warning",
                               return_value=QMessageBox.No) as warn, \
+                    patch.object(grid_widget.QMessageBox, "question",
+                                 return_value=QMessageBox.No), \
                     patch.object(grid_widget, "export_analysis_request") as exp, \
                     patch.object(grid_widget, "default_exchange_dir",
                                  return_value=Path(tmp)):
@@ -402,7 +409,7 @@ class TestHybridNoEmptyWideSegments(unittest.TestCase):
 
 
 class TestCandidateButtonHybridPool(unittest.TestCase):
-    """「生成候选点位」按钮应与遗传算法共用同一套混合可行池与提示。"""
+    """「生成候选点位」实现应与遗传算法共用同一套混合可行池与提示。"""
 
     @classmethod
     def setUpClass(cls):
@@ -451,7 +458,7 @@ class TestCandidateButtonHybridPool(unittest.TestCase):
             variants.add(info["segment_counts"])
         self.assertGreater(len(variants), 3)
 
-    def test_ui_button_shows_hybrid_pool_hint(self):
+    def test_candidate_points_show_hybrid_pool_hint(self):
         from src.CoordinateGeneration.grid_modeling import grid_widget
         from src.CoordinateGeneration.grid_modeling.affine import AffineTransformer
 
@@ -470,7 +477,7 @@ class TestCandidateButtonHybridPool(unittest.TestCase):
         try:
             tab.sp_nmax.setValue(12)
             tab.sp_spacing_tol.setValue(8.0)
-            tab.b_random.click()
+            tab.random_points()
             text = tab.lbl_info.text()
             self.assertIn("可行布墩结构", text)
             self.assertIn("分段等距主选", text)

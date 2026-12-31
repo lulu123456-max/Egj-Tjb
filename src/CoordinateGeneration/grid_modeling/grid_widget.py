@@ -25,9 +25,11 @@ from PyQt5.QtGui import (
     QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PyQt5.QtWidgets import (
-    QButtonGroup, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-    QGroupBox, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout,
-    QInputDialog, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QDoubleSpinBox,
+    QFileDialog, QFormLayout, QFrame, QGroupBox, QGraphicsDropShadowEffect,
+    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QPushButton,
+    QSlider, QVBoxLayout, QWidget,
     QGraphicsScene, QGraphicsView, QGraphicsRectItem, QGraphicsPathItem,
     QGraphicsPixmapItem, QGraphicsEllipseItem, QSpinBox, QStackedWidget,
 )
@@ -40,9 +42,12 @@ from ..monitoring.progress_model import default_exchange_dir
 from ..optimization.config import default_fitness_config
 from ..optimization.ga import GeneticSolver, permanent_pier_violations
 from .affine import AffineTransformer
-from .grid_model import GridModel
+from .grid_model import GridModel, gap_stats
 
 MODE_NONE, MODE_SELECT, MODE_CALIB, MODE_MARK, MODE_ERASE, MODE_PERMANENT = range(6)
+
+# 等间距可行方案数低于该值时，才提示用户是否改用非等间距布置
+VARIABLE_LAYOUT_THRESHOLD = 20
 
 # 永久墩（蓝紫菱形）与临时候选点（红圆）差异化配色，供图例与绘制共用
 PERMANENT_COLOR = QColor(138, 43, 226)
@@ -51,6 +56,101 @@ CANDIDATE_COLOR = QColor(200, 0, 0)
 CANDIDATE_FILL = QColor(200, 0, 0, 150)
 # 右键删除永久墩时的命中半径（图像像素），避免要求毫米级精确点击
 PERMANENT_PICK_PX = 12.0
+
+# 非等间距参数推荐组合：由代理试算（100m 名义桥 / 200m 大跨径桥，多种子
+# 10 代）比较收敛速度与布局覆盖后给出，数值顺序与界面参数顺序一致。
+VARIABLE_PRESET_KEYS = (
+    "gap_ratio_max", "max_gap", "dirichlet_alpha", "skew_sigma",
+    "similarity_gap",
+)
+VARIABLE_LAYOUT_PRESETS = (
+    {
+        "name": "自定义",
+        "values": None,
+        "hint": "手动拖动下方拉条或输入数值。",
+    },
+    {
+        "name": "均衡推荐（默认）",
+        "values": {
+            "gap_ratio_max": 3.0, "max_gap": 60.0,
+            "dirichlet_alpha": 8.0, "skew_sigma": 0.15,
+            "similarity_gap": 0.2,
+        },
+        "hint": "比值 3.0 / 跨 60 m / α 8 / σ 0.15 / 阈值 0.2："
+                "兼顾前期收敛速度与方案多样性，适合大多数情况。",
+    },
+    {
+        "name": "效率优先",
+        "values": {
+            "gap_ratio_max": 2.0, "max_gap": 50.0,
+            "dirichlet_alpha": 16.0, "skew_sigma": 0.05,
+            "similarity_gap": 0.2,
+        },
+        "hint": "比值 2.0 / 跨 50 m / α 16 / σ 0.05 / 阈值 0.2："
+                "收紧可行域并聚焦等分附近，前期收敛更快，适合快速得到可用方案。",
+    },
+    {
+        "name": "方案多样性优先",
+        "values": {
+            "gap_ratio_max": 4.0, "max_gap": 80.0,
+            "dirichlet_alpha": 2.0, "skew_sigma": 0.35,
+            "similarity_gap": 1.2,
+        },
+        "hint": "比值 4.0 / 跨 80 m / α 2 / σ 0.35 / 阈值 1.2："
+                "扩大间距探索范围并加强近似方案抑制，覆盖更广但收敛更慢。",
+    },
+    {
+        "name": "稳健保守",
+        "values": {
+            "gap_ratio_max": 2.0, "max_gap": 45.0,
+            "dirichlet_alpha": 16.0, "skew_sigma": 0.08,
+            "similarity_gap": 0.4,
+        },
+        "hint": "比值 2.0 / 跨 45 m / α 16 / σ 0.08 / 阈值 0.4："
+                "更严格控制最大跨度与均匀性、采用小步扰动，适合对悬臂跨敏感的场景。",
+    },
+)
+
+
+def _make_slider_param_row(value, lo, hi, decimals, suffix="", tooltip=""):
+    """创建“拉条 + 数值框”组合控件，返回 (行容器, 滑条, 数值框)。
+
+    数值框保留原有 ``value()`` / ``setValue()`` 接口，供参数读取与测试复用；
+    拉条与数值框双向同步，滑条步距为 ``10^-decimals``。
+    """
+    decimals = int(decimals)
+    scale = 10 ** decimals
+    box = QDoubleSpinBox()
+    box.setDecimals(decimals)
+    box.setRange(float(lo), float(hi))
+    box.setSingleStep(1.0 / scale)
+    box.setValue(float(value))
+    if suffix:
+        box.setSuffix(suffix)
+    box.setButtonSymbols(QAbstractSpinBox.NoButtons)
+    box.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    box.setFixedWidth(74)
+    box.setToolTip(tooltip)
+
+    slider = QSlider(Qt.Horizontal)
+    slider.setRange(int(round(lo * scale)), int(round(hi * scale)))
+    slider.setSingleStep(1)
+    slider.setPageStep(max(1, int(round((hi - lo) * scale / 10.0))))
+    slider.setValue(int(round(float(value) * scale)))
+    slider.setMinimumWidth(90)
+    slider.setToolTip(tooltip)
+
+    slider.valueChanged.connect(lambda v: box.setValue(v / float(scale)))
+    box.valueChanged.connect(lambda v: slider.setValue(int(round(v * scale))))
+
+    row = QWidget()
+    row.setObjectName("variable_slider_row")
+    row_layout = QHBoxLayout(row)
+    row_layout.setContentsMargins(0, 0, 0, 0)
+    row_layout.setSpacing(8)
+    row_layout.addWidget(slider, 1)
+    row_layout.addWidget(box, 0)
+    return row, slider, box
 
 
 class GridGraphicsView(QGraphicsView):
@@ -143,6 +243,17 @@ class GridTab(QWidget):
         self.permanent_items = []    # 永久墩图元（差异化显示）
         self._candidate_variant_index = 0  # 重复点击生成候选点位时的方案轮换游标
         self._candidate_config_key_cache = None  # 上一次生成点位的配置指纹
+        self._validation_population = []   # 「初始种群校验」缓存的种群个体
+        self._validation_solver = None
+        self._validation_index = 0
+        self._validation_config_key = None
+        # 默认自动判断：每次按当前配置默认等间距评估，仅在可行方案少于
+        # 阈值并经用户确认后采用非等间距；用户也可在非运行状态下手动切换。
+        self._layout_mode = "uniform"
+        self._layout_override = None
+        self._optimization_locked = False
+        self._layout_decision_key = None
+        self._layout_decision_mode = None
 
         self._setup_ui()
 
@@ -172,7 +283,7 @@ class GridTab(QWidget):
         for index, text in enumerate((
                 "① 加载施工图纸", "② 框选研究区域", "③ 控制点标定",
                 "④ 生成栅格", "⑤ 禁布 / 永久墩标记",
-                "⑥ 生成候选点位", "⑦ 开始自动优化")):
+                "⑥ 初始种群校验", "⑦ 开始自动优化")):
             button = QPushButton(text)
             button.setObjectName("btn_step")
             button.setCheckable(True)
@@ -208,6 +319,40 @@ class GridTab(QWidget):
             caption.setObjectName("lbl_constraint")
             constraint_layout.addWidget(caption)
             constraint_layout.addWidget(widget)
+
+        self.lbl_layout_mode = QLabel("自动判断（默认等间距）")
+        self.lbl_layout_mode.setWordWrap(True)
+        self.lbl_layout_mode.setToolTip(
+            "默认按等间距评估；当等间距可行方案少于 {} 种时，"
+            "会提示是否改用非等间距布置并确认非等间距参数".format(
+                VARIABLE_LAYOUT_THRESHOLD))
+        layout_mode_checks = QWidget()
+        layout_mode_checks_layout = QHBoxLayout(layout_mode_checks)
+        layout_mode_checks_layout.setContentsMargins(0, 0, 0, 0)
+        layout_mode_checks_layout.setSpacing(8)
+        self.chk_layout_uniform = QCheckBox("等间距")
+        self.chk_layout_uniform.setChecked(True)
+        self.chk_layout_variable = QCheckBox("非等间距")
+        self.chk_layout_uniform.setToolTip(
+            "勾选表示当前采用等间距布置；点击另一项切换，取消勾选恢复自动判断"
+            "（默认等间距）。自动优化运行中或暂停时锁定，停止后可切换")
+        self.chk_layout_variable.setToolTip(
+            "勾选表示当前采用非等间距布置；点击另一项切换，取消勾选恢复自动判断"
+            "（默认等间距）。自动优化运行中或暂停时锁定，停止后可切换")
+        layout_mode_checks_layout.addWidget(self.chk_layout_uniform)
+        layout_mode_checks_layout.addWidget(self.chk_layout_variable)
+        layout_mode_checks_layout.addStretch(1)
+        self.chk_layout_uniform.toggled.connect(
+            lambda checked: self._on_layout_mode_toggled("uniform", checked))
+        self.chk_layout_variable.toggled.connect(
+            lambda checked: self._on_layout_mode_toggled("variable", checked))
+        layout_mode_box = QWidget()
+        layout_mode_layout = QVBoxLayout(layout_mode_box)
+        layout_mode_layout.setContentsMargins(0, 0, 0, 0)
+        layout_mode_layout.setSpacing(2)
+        layout_mode_layout.addWidget(self.lbl_layout_mode)
+        layout_mode_layout.addWidget(layout_mode_checks)
+        add_constraint("临时墩布置方式", layout_mode_box)
 
         self.sp_nmin = QSpinBox()
         self.sp_nmin.setRange(1, 50)
@@ -292,7 +437,7 @@ class GridTab(QWidget):
         self._step_titles = (
             "① 加载施工图纸", "② 框选研究区域", "③ 控制点标定",
             "④ 生成栅格", "⑤ 禁布 / 永久墩标记",
-            "⑥ 生成候选点位", "⑦ 开始自动优化")
+            "⑥ 初始种群校验", "⑦ 开始自动优化")
         self._active_step = 0
         self._step_card = QFrame(canvas)
         self._step_card.setObjectName("step_card")
@@ -459,15 +604,23 @@ class GridTab(QWidget):
         mark_page.addLayout(mark_grid)
 
         candidate_page = page_layouts[5]
-        self.b_random = QPushButton("生成候选点位（分段等距×2行）")
+        self.b_random = QPushButton("初始种群校验")
         self.b_random.setObjectName("btn_card_action")
-        self.b_random.clicked.connect(self.random_points)
+        self.b_random.setToolTip(
+            "默认按等间距生成初始种群并在图纸上校验；当等间距可行方案"
+            "少于 {} 种时会提示是否采用非等间距并确认参数；"
+            "重复点击可轮换查看种群中的不同方案".format(
+                VARIABLE_LAYOUT_THRESHOLD))
+        self.b_random.clicked.connect(self.validate_initial_population)
         self.b_load_grid = QPushButton("载入栅格约束 JSON")
         self.b_load_grid.clicked.connect(self.import_grid)
         for button in (self.b_random, self.b_load_grid):
             candidate_page.addWidget(button)
         add_hint(candidate_page,
-                 "按「临时墩间距差容许值」与列数范围生成候选点位，重复点击可轮换方案。")
+                 "默认按等间距生成初始种群并画在图纸上；若等间距可行方案"
+                 "少于 {} 种，会提示是否改用非等间距布置并确认参数。"
+                 "重复点击可轮换查看不同个体。".format(
+                     VARIABLE_LAYOUT_THRESHOLD))
 
         optimize_page = page_layouts[6]
         add_hint(optimize_page,
@@ -514,9 +667,11 @@ class GridTab(QWidget):
         advanced_layout.setSpacing(10)
         dialog_layout.addLayout(advanced_layout, 1)
 
-        # ---- 遗传算法参数 ----
+        # ---- 遗传算法参数（下方内嵌非等间距参数组，不增加窗口宽度）----
         ga_group = QGroupBox("遗传算法参数")
-        ga_cols = QHBoxLayout(ga_group)
+        ga_outer = QVBoxLayout(ga_group)
+        ga_cols = QHBoxLayout()
+        ga_outer.addLayout(ga_cols, 1)
         ga_form = QFormLayout()
         ga_form_right = QFormLayout()
         ga_cols.addLayout(ga_form, 1)
@@ -578,6 +733,84 @@ class GridTab(QWidget):
         self.sp_seed.setToolTip("-1 表示不固定随机种子（每次不同）")
         ga_form_right.addRow(adv_label("随机种子"), self.sp_seed)
 
+        similarity_tip = (
+            "近似结构抑制阈值：子代与已有方案的布局综合差异小于该值时重新"
+            "抽样替换。等间距模式为各段等分数差之和（默认 2.0）；非等间距"
+            "模式再叠加间距比例 L1 距离（默认 0.2）。切换布置方式时重置为"
+            "对应默认值，仍可手动修改；越大越严格，0 表示关闭近似抑制")
+        sim_row = QHBoxLayout()
+        sim_row.setContentsMargins(0, 0, 0, 0)
+        sim_row.addWidget(adv_label("近似结构差异阈值"))
+        sim_row_widget, self.sl_similarity_gap, self.sp_similarity_gap = (
+            _make_slider_param_row(
+                2.0, 0.0, 10.0, 1, tooltip=similarity_tip))
+        sim_row.addWidget(sim_row_widget, 1)
+        ga_outer.addLayout(sim_row)
+
+        # ---- 非等间距参数组（等间距模式下整体禁用）----
+        var_group = QGroupBox("非等间距参数（方案数不足并确认采用后生效）")
+        var_outer = QVBoxLayout(var_group)
+        preset_row = QHBoxLayout()
+        preset_row.setContentsMargins(0, 0, 0, 0)
+        preset_row.addWidget(adv_label("推荐参数组合"))
+        self.cb_variable_preset = QComboBox()
+        for preset in VARIABLE_LAYOUT_PRESETS:
+            self.cb_variable_preset.addItem(preset["name"])
+        self.cb_variable_preset.setToolTip(
+            "选择推荐参数组合会自动同步下方 5 个参数；也可手动调整任一参数"
+            "（组合将显示为“自定义”）。推荐组合来自代理收敛与覆盖试算，"
+            "实际工程仍应先校核最大跨度与间距比安全限值")
+        preset_row.addWidget(self.cb_variable_preset, 1)
+        var_outer.addLayout(preset_row)
+        self.lbl_variable_preset_hint = QLabel()
+        self.lbl_variable_preset_hint.setObjectName("lbl_step_hint")
+        self.lbl_variable_preset_hint.setWordWrap(True)
+        var_outer.addWidget(self.lbl_variable_preset_hint)
+        var_form = QFormLayout()
+        var_outer.addLayout(var_form)
+
+        ratio_row, self.sl_gap_ratio_max, self.sp_gap_ratio_max = (
+            _make_slider_param_row(
+                3.0, 1.5, 5.0, 1,
+                tooltip="全线最大/最小相邻支承间距比上限（安全阀）；"
+                        "越小越接近等分"))
+        var_form.addRow(adv_label("最大/最小间距比上限"), ratio_row)
+
+        gap_row, self.sl_max_gap, self.sp_max_gap = (
+            _make_slider_param_row(
+                60.0, 20.0, 120.0, 1, suffix=" m",
+                tooltip="绝对最大悬臂跨硬上限，超过即判不可行"))
+        var_form.addRow(adv_label("最大悬臂跨上限"), gap_row)
+
+        alpha_row, self.sl_dirichlet_alpha, self.sp_dirichlet_alpha = (
+            _make_slider_param_row(
+                8.0, 1.0, 40.0, 1,
+                tooltip="初始间距比例的 Dirichlet 集中度；越大越接近等分"))
+        var_form.addRow(adv_label("初始集中度 α"), alpha_row)
+
+        sigma_row, self.sl_skew_sigma, self.sp_skew_sigma = (
+            _make_slider_param_row(
+                0.15, 0.02, 0.5, 2,
+                tooltip="间距变异幅度，随代数线性退火到 35%"))
+        var_form.addRow(adv_label("间距变异幅度 σ"), sigma_row)
+
+        self._variable_param_boxes = {
+            "gap_ratio_max": self.sp_gap_ratio_max,
+            "max_gap": self.sp_max_gap,
+            "dirichlet_alpha": self.sp_dirichlet_alpha,
+            "skew_sigma": self.sp_skew_sigma,
+            "similarity_gap": self.sp_similarity_gap,
+        }
+        self._applying_variable_preset = False
+        for box in self._variable_param_boxes.values():
+            box.valueChanged.connect(self._on_variable_param_edited)
+        self.cb_variable_preset.currentIndexChanged.connect(
+            self._on_variable_preset_changed)
+        self._refresh_variable_preset_selection()
+
+        ga_outer.addWidget(var_group)
+        self._variable_param_group = var_group
+        var_group.setEnabled(False)
         advanced_layout.addWidget(ga_group, 1)
 
         # ---- 适应度函数参数（六项力学指标限值/权重 + 超限惩罚系数）----
@@ -838,6 +1071,434 @@ class GridTab(QWidget):
 
     def status(self, message):
         self.lbl_info.setText(message)
+
+    # ---------------- 布置方式（等间距 / 非等间距） ----------------
+    def layout_mode(self):
+        """当前本次流程采用的布置方式：``uniform`` / ``variable``。"""
+        return getattr(self, "_layout_mode", "uniform")
+
+    def _set_layout_mode(self, mode, reset_defaults=False):
+        """切换当前流程的布置方式并同步状态提示与参数控件。"""
+        mode = "variable" if mode == "variable" else "uniform"
+        changed = mode != self.layout_mode()
+        self._layout_mode = mode
+        variable = mode == "variable"
+        self._variable_param_group.setEnabled(variable)
+        self.sp_spacing_tol.setEnabled(not variable)
+        self.sp_spacing_tol.setToolTip(
+            "非等间距模式下该值仅作状态栏提示，不参与结构池过滤与硬校验；"
+            "硬约束由「最大/最小间距比上限」与「最大悬臂跨上限」接替"
+            if variable else
+            "临时墩间距差容许值：有永久墩时，全线相邻支承间距（临时墩与"
+            "永久墩锚点）的极差上限，默认 2.0 m；「生成候选点位」、初始种群"
+            "与自动优化共用此值筛选间距均匀的方案，无可行方案时自动放宽并提示")
+        if variable:
+            self.sp_similarity_gap.setToolTip(
+                "非等间距模式布局综合差异阈值：段等分数差之和 + 间距比例 "
+                "L1 距离；默认 0.2，越大越严格，0 表示关闭近似抑制")
+        else:
+            self.sp_similarity_gap.setToolTip(
+                "等间距模式布局差异阈值：各段等分数差之和；默认 2.0，"
+                "越大越严格，0 表示关闭近似抑制")
+        if reset_defaults:
+            # 确认切换模式时同步该模式的默认阈值（用户仍可手动修改）
+            self.sp_similarity_gap.setValue(0.2 if variable else 2.0)
+            self._refresh_variable_preset_selection()
+        if changed:
+            self._validation_population = []
+            self._validation_solver = None
+            self._validation_index = 0
+            self._validation_config_key = None
+        self._sync_layout_checks()
+        self._update_layout_mode_text()
+
+    def _match_variable_preset(self):
+        """返回当前 5 个参数完全匹配的推荐组合下标，无匹配返回 0。"""
+        boxes = getattr(self, "_variable_param_boxes", None)
+        if not boxes:
+            return 0
+        for index, preset in enumerate(VARIABLE_LAYOUT_PRESETS):
+            values = preset["values"]
+            if not values:
+                continue
+            if all(abs(boxes[key].value() - float(values[key])) < 1e-6
+                   for key in VARIABLE_PRESET_KEYS):
+                return index
+        return 0
+
+    def _sync_variable_preset_hint(self, index=None):
+        label = getattr(self, "lbl_variable_preset_hint", None)
+        if label is None:
+            return
+        if index is None:
+            index = self.cb_variable_preset.currentIndex()
+        index = max(0, min(index, len(VARIABLE_LAYOUT_PRESETS) - 1))
+        label.setText(VARIABLE_LAYOUT_PRESETS[index]["hint"])
+
+    def _refresh_variable_preset_selection(self):
+        """按当前参数值重新匹配推荐组合（程序化赋值后调用）。"""
+        combo = getattr(self, "cb_variable_preset", None)
+        if combo is None:
+            return
+        self._applying_variable_preset = True
+        try:
+            combo.setCurrentIndex(self._match_variable_preset())
+        finally:
+            self._applying_variable_preset = False
+        self._sync_variable_preset_hint()
+
+    def _apply_variable_preset(self, index):
+        if index <= 0 or index >= len(VARIABLE_LAYOUT_PRESETS):
+            return
+        values = VARIABLE_LAYOUT_PRESETS[index]["values"]
+        self._applying_variable_preset = True
+        try:
+            for key in VARIABLE_PRESET_KEYS:
+                self._variable_param_boxes[key].setValue(float(values[key]))
+        finally:
+            self._applying_variable_preset = False
+
+    def _on_variable_preset_changed(self, index):
+        if self._applying_variable_preset:
+            return
+        if 0 < index < len(VARIABLE_LAYOUT_PRESETS):
+            self._apply_variable_preset(index)
+            self.status(
+                "已应用非等间距推荐参数组合：{}".format(
+                    VARIABLE_LAYOUT_PRESETS[index]["name"]))
+        self._sync_variable_preset_hint(index)
+
+    def _on_variable_param_edited(self, *_):
+        if self._applying_variable_preset:
+            return
+        combo = getattr(self, "cb_variable_preset", None)
+        if combo is None:
+            return
+        if combo.currentIndex() != 0:
+            self._applying_variable_preset = True
+            try:
+                combo.setCurrentIndex(0)
+            finally:
+                self._applying_variable_preset = False
+        self._sync_variable_preset_hint(0)
+
+    def _update_layout_mode_text(self):
+        """刷新左栏当前布置方式状态（等间距 / 非等间距及来源）。"""
+        variable = self.layout_mode() == "variable"
+        mode_text = "非等间距" if variable else "等间距"
+        override = getattr(self, "_layout_override", None)
+        if override in ("uniform", "variable"):
+            source = "手动"
+        elif (getattr(self, "_layout_decision_mode", None)
+              in ("uniform", "variable")
+              and self._layout_decision_mode == self.layout_mode()):
+            source = "自动"
+        elif (self._layout_mode == "uniform"
+              and getattr(self, "_layout_decision_mode", None) is None
+              and getattr(self, "_layout_decision_key", None) is None):
+            self.lbl_layout_mode.setText("自动判断（默认等间距）")
+            return
+        else:
+            source = "自动"
+        self.lbl_layout_mode.setText("当前：{}（{}）".format(
+            mode_text, source))
+
+    def _sync_layout_checks(self):
+        """让两个勾选框与当前实际布置方式保持一致（不触发切换逻辑）。"""
+        uniform = self.layout_mode() == "uniform"
+        for box, want in ((self.chk_layout_uniform, uniform),
+                          (self.chk_layout_variable, not uniform)):
+            if box.isChecked() == want:
+                continue
+            blocked = box.blockSignals(True)
+            try:
+                box.setChecked(want)
+            finally:
+                box.blockSignals(blocked)
+
+    def _on_layout_mode_toggled(self, mode, checked):
+        """勾选等间距/非等间距切换；取消勾选恢复自动判断（默认等间距）。"""
+        if getattr(self, "_optimization_locked", False):
+            self._sync_layout_checks()
+            return
+        if mode not in ("uniform", "variable"):
+            return
+        self._layout_decision_key = None
+        self._layout_decision_mode = None
+        if checked:
+            self._layout_override = mode
+            self._set_layout_mode(mode, reset_defaults=True)
+            if mode == "variable":
+                self.status(
+                    "已手动切换为非等间距布置，后续初始种群校验与自动优化"
+                    "按非等间距执行，可调整左侧非等间距参数")
+            else:
+                self.status(
+                    "已手动切换为等间距布置，后续初始种群校验与自动优化"
+                    "按等间距执行")
+        else:
+            self._layout_override = None
+            was_variable = self.layout_mode() == "variable"
+            self._set_layout_mode("uniform", reset_defaults=was_variable)
+            self.status(
+                "已恢复自动判断：下次校验或自动优化时按等间距重新评估方案数")
+
+    def _ask_variable_layout(self, scheme_count):
+        """等间距可行方案不足阈值时询问是否改用非等间距。"""
+        text = (
+            "当前等间距可行方案数约为 {} 种（少于 {} 种）。\n\n"
+            "是否改用非等间距布置以扩大搜索空间？\n"
+            "选择「是」后将弹出非等间距参数确认窗口；"
+            "选择「否」则按等间距执行。".format(
+                scheme_count, VARIABLE_LAYOUT_THRESHOLD))
+        if self.grid is not None and not self.grid.permanent_piers:
+            text += (
+                "\n\n注意：当前工程尚未标定永久墩，非等间距将把整段可用 x "
+                "区间作为单一锚点段处理（不产生永久墩分段结构）。")
+        answer = QMessageBox.question(
+            self, "方案数较少，是否采用非等间距布置？", text,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        return answer == QMessageBox.Yes
+
+    def _prompt_variable_layout_params(self, scheme_count):
+        """弹窗输入并确认非等间距参数；取消返回 None。"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("非等间距参数设置")
+        dialog.setModal(True)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+        info = QLabel(
+            "当前等间距可行方案数约为 {} 种（少于 {} 种），"
+            "已选择采用非等间距布置。请确认以下参数后继续：".format(
+                scheme_count, VARIABLE_LAYOUT_THRESHOLD))
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        if self.grid is not None and not self.grid.permanent_piers:
+            note = QLabel(
+                "当前未标定永久墩：非等间距将把整段可用 x 区间作为"
+                "单一锚点段处理。")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+        preset_row = QHBoxLayout()
+        preset_row.setContentsMargins(0, 0, 0, 0)
+        preset_row.addWidget(QLabel("推荐参数组合"))
+        preset_combo = QComboBox()
+        for preset in VARIABLE_LAYOUT_PRESETS:
+            preset_combo.addItem(preset["name"])
+        preset_combo.setToolTip(
+            "选择推荐组合会自动同步下方 5 个参数；手动调整任一参数后"
+            "组合显示为“自定义”。推荐组合来自代理收敛与覆盖试算，"
+            "实际工程仍应先校核最大跨度与间距比安全限值")
+        preset_row.addWidget(preset_combo, 1)
+        layout.addLayout(preset_row)
+        preset_hint = QLabel()
+        preset_hint.setObjectName("lbl_step_hint")
+        preset_hint.setWordWrap(True)
+        layout.addWidget(preset_hint)
+        form = QFormLayout()
+        form.setSpacing(8)
+        layout.addLayout(form)
+
+        def add_slider(title, value, lo, hi, decimals,
+                       suffix="", tooltip=""):
+            row, _slider, box = _make_slider_param_row(
+                value, lo, hi, decimals, suffix=suffix, tooltip=tooltip)
+            form.addRow(title, row)
+            return box
+
+        ratio_box = add_slider(
+            "最大/最小间距比上限",
+            self.sp_gap_ratio_max.value(), 1.5, 5.0, 1,
+            tooltip="全线最大/最小相邻支承间距比上限（安全阀）；越小越接近等分")
+        gap_box = add_slider(
+            "最大悬臂跨上限",
+            self.sp_max_gap.value(), 20.0, 120.0, 1, " m",
+            tooltip="绝对最大悬臂跨硬上限，超过即判不可行")
+        alpha_box = add_slider(
+            "初始集中度 α",
+            self.sp_dirichlet_alpha.value(), 1.0, 40.0, 1,
+            tooltip="初始间距比例的 Dirichlet 集中度；越大越接近等分")
+        sigma_box = add_slider(
+            "间距变异幅度 σ",
+            self.sp_skew_sigma.value(), 0.02, 0.5, 2,
+            tooltip="间距变异幅度，随代数线性退火到 35%")
+        # 进入非等间距时相似阈值已按模式重置为 0.2 默认值
+        similarity_box = add_slider(
+            "近似结构差异阈值",
+            self.sp_similarity_gap.value(), 0.0, 10.0, 1,
+            tooltip="非等间距模式布局综合差异阈值；默认 0.2，"
+                    "越大越严格，0 表示关闭近似抑制")
+        boxes = {
+            "gap_ratio_max": ratio_box,
+            "max_gap": gap_box,
+            "dirichlet_alpha": alpha_box,
+            "skew_sigma": sigma_box,
+            "similarity_gap": similarity_box,
+        }
+        applying = [False]
+
+        def apply_preset(index):
+            preset = VARIABLE_LAYOUT_PRESETS[index]
+            values = preset["values"]
+            applying[0] = True
+            try:
+                if values:
+                    for key in VARIABLE_PRESET_KEYS:
+                        boxes[key].setValue(float(values[key]))
+            finally:
+                applying[0] = False
+            preset_hint.setText(preset["hint"])
+
+        def on_preset_changed(index):
+            if applying[0]:
+                return
+            apply_preset(index)
+
+        def on_param_edited(*_):
+            if applying[0]:
+                return
+            if preset_combo.currentIndex() != 0:
+                applying[0] = True
+                try:
+                    preset_combo.setCurrentIndex(0)
+                finally:
+                    applying[0] = False
+            preset_hint.setText(VARIABLE_LAYOUT_PRESETS[0]["hint"])
+
+        for box in boxes.values():
+            box.valueChanged.connect(on_param_edited)
+        preset_combo.currentIndexChanged.connect(on_preset_changed)
+        matched = 0
+        for index, preset in enumerate(VARIABLE_LAYOUT_PRESETS):
+            values = preset["values"]
+            if values and all(
+                    abs(boxes[key].value() - float(values[key])) < 1e-6
+                    for key in VARIABLE_PRESET_KEYS):
+                matched = index
+                break
+        applying[0] = True
+        try:
+            preset_combo.setCurrentIndex(matched)
+        finally:
+            applying[0] = False
+        preset_hint.setText(VARIABLE_LAYOUT_PRESETS[matched]["hint"])
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=dialog)
+        ok_button = buttons.button(QDialogButtonBox.Ok)
+        if ok_button is not None:
+            ok_button.setText("确认并继续")
+        cancel_button = buttons.button(QDialogButtonBox.Cancel)
+        if cancel_button is not None:
+            cancel_button.setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec_() != QDialog.Accepted:
+            return None
+        return {
+            "gap_ratio_max": ratio_box.value(),
+            "max_gap": gap_box.value(),
+            "dirichlet_alpha": alpha_box.value(),
+            "skew_sigma": sigma_box.value(),
+            "similarity_gap": similarity_box.value(),
+        }
+
+    def _resolve_layout_mode_for_action(self):
+        """按当前配置默认等间距评估方案数，必要时询问并确认非等间距。
+
+        返回本次流程采用的 ``"uniform"`` / ``"variable"``；
+        若用户取消或无法评估返回 None（调用方应终止本次动作）。
+        用户手动切换过布置方式时直接沿用该选择；否则按配置缓存自动决策，
+        避免校验与开始优化之间重复弹窗。
+        """
+        override = getattr(self, "_layout_override", None)
+        if override in ("uniform", "variable"):
+            if self.layout_mode() != override:
+                self._set_layout_mode(override, reset_defaults=False)
+            return override
+        config_key = self._candidate_config_key()
+        cached_mode = getattr(self, "_layout_decision_mode", None)
+        if (config_key is not None
+                and self._layout_decision_key == config_key
+                and cached_mode in ("uniform", "variable")):
+            self._set_layout_mode(cached_mode, reset_defaults=False)
+            return cached_mode
+
+        self._layout_decision_key = None
+        self._layout_decision_mode = None
+        was_variable = self.layout_mode() == "variable"
+        self._set_layout_mode("uniform", reset_defaults=was_variable)
+        probe_params = self._collect_ga_params()
+        probe_params["layout_mode"] = "uniform"
+        try:
+            probe = GeneticSolver(
+                self.grid, ga=probe_params,
+                fitness_config=self._collect_fitness_config())
+        except ValueError as error:
+            QMessageBox.warning(self, "无法评估方案数", str(error))
+            return None
+        if not probe.permanent_piers_valid:
+            QMessageBox.warning(
+                self, "永久墩位置不合法",
+                "存在不合法的永久墩，整批不可行，无法评估方案数：\n"
+                + "\n".join(probe.permanent_violations))
+            return None
+        scheme_count = int(getattr(probe, "structure_count", 0) or 0)
+        if scheme_count >= VARIABLE_LAYOUT_THRESHOLD:
+            self._layout_decision_key = config_key
+            self._layout_decision_mode = "uniform"
+            self._update_layout_mode_text()
+            return "uniform"
+        if not self._ask_variable_layout(scheme_count):
+            self._layout_decision_key = config_key
+            self._layout_decision_mode = "uniform"
+            self._update_layout_mode_text()
+            self.status(
+                "当前等间距可行方案约 {} 种，已选择按等间距执行".format(
+                    scheme_count))
+            return "uniform"
+        self._set_layout_mode("variable", reset_defaults=True)
+        values = self._prompt_variable_layout_params(scheme_count)
+        if values is None:
+            self._set_layout_mode("uniform", reset_defaults=True)
+            self.status("已取消非等间距参数确认，未执行本次操作")
+            return None
+        self.sp_gap_ratio_max.setValue(values["gap_ratio_max"])
+        self.sp_max_gap.setValue(values["max_gap"])
+        self.sp_dirichlet_alpha.setValue(values["dirichlet_alpha"])
+        self.sp_skew_sigma.setValue(values["skew_sigma"])
+        self.sp_similarity_gap.setValue(values["similarity_gap"])
+        self._refresh_variable_preset_selection()
+        self._layout_decision_key = config_key
+        self._layout_decision_mode = "variable"
+        self._update_layout_mode_text()
+        return "variable"
+
+    def set_optimization_locked(self, locked):
+        """自动优化运行中/暂停时锁定布置方式与约束参数；停止后解锁可切换。"""
+        self._optimization_locked = bool(locked)
+        variable = self.layout_mode() == "variable"
+        for widget in (self.sp_nmin, self.sp_nmax, self.sp_spacing_tol,
+                       self.sp_gap_ratio_max, self.sp_max_gap,
+                       self.sp_dirichlet_alpha, self.sp_skew_sigma,
+                       self.sp_similarity_gap):
+            widget.setEnabled(not locked)
+        if not locked:
+            self.sp_spacing_tol.setEnabled(not variable)
+        self._variable_param_group.setEnabled(not locked and variable)
+        self.chk_layout_uniform.setEnabled(not locked)
+        self.chk_layout_variable.setEnabled(not locked)
+        if locked:
+            tip = "自动优化运行中或暂停时锁定布置方式，停止自动优化后可切换"
+        else:
+            tip = (
+                "勾选表示当前布置方式；点击另一项切换，取消勾选恢复自动判断"
+                "（默认等间距）。等间距可行方案少于 {} 种时会提示是否改用"
+                "非等间距".format(VARIABLE_LAYOUT_THRESHOLD))
+            self._sync_layout_checks()
+        self.chk_layout_uniform.setToolTip(tip)
+        self.chk_layout_variable.setToolTip(tip)
 
     def _confirm_relaxation(self, title, warnings):
         """可行池自动降级时显式弹窗确认，用户选「否」返回 False。
@@ -1501,16 +2162,10 @@ class GridTab(QWidget):
         xs, ys = self._combination_summary(points)
         x_index = {value: index + 1 for index, value in enumerate(xs)}
         for index, (x, y) in enumerate(points, start=1):
-            image_point = self.affine.to_image(x, y)
-            item = QGraphicsEllipseItem(
-                image_point[0] - 6, image_point[1] - 6, 12, 12)
-            item.setPen(QPen(QColor(200, 0, 0), 2))
-            item.setBrush(QBrush(QColor(200, 0, 0, 150)))
-            item.setToolTip(
+            self._add_temporary_point_item(
+                x, y,
                 "P{}: X={:.2f}(第{}列), Y={:.2f}".format(
                     index, x, x_index[round(float(x), 6)], y))
-            self.scene.addItem(item)
-            self.candidate_items.append(item)
 
         variant_count = info.get("variant_count", 0)
         if variant_count > 1:
@@ -1544,6 +2199,116 @@ class GridTab(QWidget):
                     len(points), len(xs), len(ys),
                     xs[1] - xs[0] if len(xs) > 1 else 0.0)
             )
+
+    # ---------------- 初始种群校验（⑥） ----------------
+    def _validation_key(self, ga_params):
+        """校验种群的配置指纹：任一影响编码的参数变化后重新生成种群。"""
+        return (self._candidate_config_key(),
+                tuple(sorted((k, str(v)) for k, v in ga_params.items())))
+
+    def _draw_validation_individual(self, ind):
+        """把种群中的一个个体画到图纸上（红色圆点，与临时候选点一致）。"""
+        self._clear_candidate_items()
+        self.candidate_points = list(ind.genes)
+        xs = sorted({round(x, 6) for x, _ in self.candidate_points})
+        x_index = {value: index + 1 for index, value in enumerate(xs)}
+        for x, y in self.candidate_points:
+            self._add_temporary_point_item(
+                x, y, "X={:.2f}(第{}列), Y={:.2f}".format(
+                    x, x_index[round(float(x), 6)], y))
+
+    def _add_temporary_point_item(self, x, y, tooltip=""):
+        """在图纸上添加一个临时候选墩圆点（全流程统一使用红色）。"""
+        if self.affine is None:
+            return None
+        image_point = self.affine.to_image(x, y)
+        item = QGraphicsEllipseItem(
+            image_point[0] - 6, image_point[1] - 6, 12, 12)
+        item.setPen(QPen(CANDIDATE_COLOR, 2))
+        item.setBrush(QBrush(CANDIDATE_FILL))
+        if tooltip:
+            item.setToolTip(tooltip)
+        self.scene.addItem(item)
+        self.candidate_items.append(item)
+        return item
+
+    def validate_initial_population(self):
+        """按当前布置方式生成初始种群，并在图纸上逐个校验显示。
+
+        等间距模式得到分段等分种群，非等间距模式得到按 Dirichlet 间距比例
+        采样的种群；两种模式共用同一个遗传算法求解器的初始化与修复链路，
+        只是不导出任何文件、不启动自动优化。重复点击轮换查看不同个体。
+        """
+        if not self.grid:
+            QMessageBox.warning(self, "提示", "请先生成栅格（含 2 点标定与禁区标记）")
+            return
+        ga_params = self._collect_ga_params()
+        if ga_params["n_min"] > ga_params["n_max"]:
+            QMessageBox.warning(self, "参数错误", "最少临时墩列数不能大于最多临时墩列数")
+            return
+        key = self._validation_key(ga_params)
+        if key != self._validation_config_key:
+            self._validation_config_key = key
+            self._validation_population = []
+            self._validation_solver = None
+            self._validation_index = 0
+        if not self._validation_population:
+            # 默认等间距评估方案数；不足阈值时询问是否改用非等间距
+            if self._resolve_layout_mode_for_action() is None:
+                return
+            ga_params = self._collect_ga_params()
+            key = self._validation_key(ga_params)
+            if key != self._validation_config_key:
+                self._validation_config_key = key
+                self._validation_population = []
+                self._validation_solver = None
+                self._validation_index = 0
+            try:
+                solver = GeneticSolver(
+                    self.grid, ga=ga_params,
+                    fitness_config=self._collect_fitness_config())
+            except ValueError as error:
+                QMessageBox.warning(self, "无法生成初始种群", str(error))
+                return
+            if not solver.permanent_piers_valid:
+                QMessageBox.warning(
+                    self, "永久墩位置不合法",
+                    "存在不合法的永久墩，整批不可行，无法生成初始种群：\n"
+                    + "\n".join(solver.permanent_violations))
+                return
+            warnings = list(getattr(solver, "pool_warnings", []))
+            if warnings and not self._confirm_relaxation(
+                    "可行布墩约束已自动放宽", warnings):
+                self.status("已取消初始种群校验：请调整禁布区域、最小间距或间距容差")
+                return
+            self._validation_solver = solver
+            self._validation_population = list(solver.pop)
+        total = len(self._validation_population)
+        ind = self._validation_population[self._validation_index % total]
+        self._draw_validation_individual(ind)
+        self._validation_index = (self._validation_index + 1) % total
+        solver = self._validation_solver
+        if solver.anchor_xs:
+            stat = gap_stats(ind.xs, solver.anchor_xs)
+        else:
+            gaps = [b - a for a, b in zip(ind.xs, ind.xs[1:])]
+            stat = {"min": min(gaps) if gaps else 0.0,
+                    "max": max(gaps) if gaps else 0.0,
+                    "ratio": (max(gaps) / min(gaps)
+                              if gaps and min(gaps) > 0 else 1.0)}
+        variable = solver.variable_spacing
+        self.status(
+            "{}{}校验：第 {}/{} 个初始种群个体（{} 个临时墩，{} 列 × 2 排，"
+            "Y 固定 ±{:.2f}；支承间距 {:.2f}~{:.2f} m，间距比 {:.2f}{}，"
+            "可行结构 {} 种）；重复点击可轮换查看不同个体".format(
+                "初始种群", "非等间距" if variable else "等间距",
+                (self._validation_index - 1) % total + 1, total,
+                ind.pier_count, ind.n_x, ind.a,
+                stat["min"], stat["max"], stat["ratio"],
+                "（上限 {:.2f}）".format(solver.gap_ratio_max)
+                if variable else "（容许极差 {:.2f} m）".format(
+                    getattr(solver, "spacing_tol", 0.0)),
+                getattr(solver, "structure_count", 0)))
 
     # ---------------- 适应度参数 ----------------
     def _on_weight_changed(self, *_args):
@@ -1589,6 +2354,14 @@ class GridTab(QWidget):
             "n_max": self.sp_nmax.value(),
             "min_spacing": self.sp_min_spacing.value(),
             "spacing_tol": self.sp_spacing_tol.value(),
+            # 布置方式与双层编码参数（等间距模式下求解器忽略后四项）
+            "layout_mode": self.layout_mode(),
+            "gap_ratio_max": self.sp_gap_ratio_max.value(),
+            "max_gap": self.sp_max_gap.value(),
+            "dirichlet_alpha": self.sp_dirichlet_alpha.value(),
+            "skew_sigma": self.sp_skew_sigma.value(),
+            # 近似结构抑制阈值（两种布置模式共用）
+            "similarity_gap": self.sp_similarity_gap.value(),
             "fitness_rel_tol": self.sp_fitness_tol.value() / 100.0,
             # 与“生成候选点位”共用同一个 Y 幅值输入
             "y_amp": self.sp_y_amp.value(),
@@ -1607,6 +2380,10 @@ class GridTab(QWidget):
         if ga_params["n_min"] > ga_params["n_max"]:
             QMessageBox.warning(self, "参数错误", "最少临时墩列数不能大于最多临时墩列数")
             return
+        # 默认等间距评估方案数；不足阈值时询问是否改用非等间距
+        if self._resolve_layout_mode_for_action() is None:
+            return
+        ga_params = self._collect_ga_params()
 
         try:
             solver = GeneticSolver(
@@ -1681,19 +2458,20 @@ class GridTab(QWidget):
         ys = sorted({round(y, 6) for _, y in self.candidate_points})
         x_index = {value: index + 1 for index, value in enumerate(xs)}
         for x, y in self.candidate_points:
-            if self.affine:
-                image_point = self.affine.to_image(x, y)
-                item = QGraphicsEllipseItem(
-                    image_point[0] - 6, image_point[1] - 6, 12, 12)
-                item.setPen(QPen(QColor(0, 160, 120), 2))
-                item.setBrush(QBrush(QColor(0, 160, 120, 150)))
-                item.setToolTip(
-                    "X={:.2f}(第{}列), Y={:.2f}".format(
-                        x, x_index[round(float(x), 6)], y))
-                self.scene.addItem(item)
-                self.candidate_items.append(item)
+            self._add_temporary_point_item(
+                x, y,
+                "X={:.2f}(第{}列), Y={:.2f}".format(
+                    x, x_index[round(float(x), 6)], y))
 
-        if solver.anchor_xs is not None:
+        if solver.variable_spacing:
+            stat = gap_stats(solver.pop[0].xs, solver.anchor_xs)
+            spacing_text = (
+                "非等间距，首方案支承间距 {:.2f}~{:.2f} m（间距比 {:.2f}，"
+                "上限 {:.2f}；悬臂跨上限 {:.1f} m，可行结构 {} 种）".format(
+                    stat["min"], stat["max"], stat["ratio"],
+                    solver.gap_ratio_max, solver.max_gap,
+                    getattr(solver, "structure_count", 0)))
+        elif solver.anchor_xs is not None:
             active = [s for s, k in zip(solver.best_allocation["spacings"],
                                         solver.best_allocation["counts"]) if k > 1]
             spacing_text = (
@@ -1753,16 +2531,10 @@ class GridTab(QWidget):
         x_index = {value: idx + 1 for idx, value in enumerate(xs)}
         for pier in temporary:
             x, y = float(pier["x"]), float(pier["y"])
-            image_point = self.affine.to_image(x, y)
-            item = QGraphicsEllipseItem(
-                image_point[0] - 6, image_point[1] - 6, 12, 12)
-            item.setPen(QPen(QColor(0, 160, 120), 2))
-            item.setBrush(QBrush(QColor(0, 160, 120, 150)))
-            item.setToolTip(
+            self._add_temporary_point_item(
+                x, y,
                 "推荐方案 X={:.2f}(第{}列), Y={:.2f}".format(
                     x, x_index.get(round(x, 6), 0), y))
-            self.scene.addItem(item)
-            self.candidate_items.append(item)
         self.candidate_points = [(float(p["x"]), float(p["y"]))
                                  for p in temporary]
         self.status("已在图上高亮推荐方案：{}（{} 个临时墩，适应度 {:.4f}）".format(

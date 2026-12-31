@@ -128,8 +128,12 @@ def choose_recommendations(front, best=None, min_pier=None, *, candidates=None,
 
 
 def scheme_dict(label, ind, reason, permanent_piers=(), anchor_xs=None):
-    """把单个推荐个体转成 JSON 友好的方案字典（含坐标与间距极差）。"""
-    from ..grid_modeling.grid_model import support_spacing_stats
+    """把单个推荐个体转成 JSON 友好的方案字典（含坐标与间距统计）。
+
+    非等间距方案额外带 ``ratios``（段内间距比例）与 ``spacing_min`` /
+    ``spacing_max`` / ``spacing_ratio``，便于 A 侧与监控页留痕复核。
+    """
+    from ..grid_modeling.grid_model import gap_stats
 
     piers = [
         {"x": round(x, 6), "y": round(y, 6), "pier_type": "temporary"}
@@ -138,10 +142,15 @@ def scheme_dict(label, ind, reason, permanent_piers=(), anchor_xs=None):
     for perm_index, perm in enumerate(permanent_piers, start=1):
         piers.append(dict(perm, pier_id="F{:02d}".format(perm_index)))
     if anchor_xs:
-        spread = support_spacing_stats(ind.xs, anchor_xs)["spread"]
+        stat = gap_stats(ind.xs, anchor_xs)
     else:
         gaps = [b - a for a, b in zip(ind.xs, ind.xs[1:])]
-        spread = (max(gaps) - min(gaps)) if gaps else 0.0
+        stat = {"min": min(gaps) if gaps else 0.0,
+                "max": max(gaps) if gaps else 0.0,
+                "ratio": (max(gaps) / min(gaps)
+                          if gaps and min(gaps) > 0 else 1.0)}
+        stat["spread"] = stat["max"] - stat["min"]
+    ratios = getattr(ind, "ratios", None)
     case_base = getattr(ind, "case_base", None) or "G0000"
     index = getattr(ind, "index", None) or 1
     return {
@@ -150,11 +159,16 @@ def scheme_dict(label, ind, reason, permanent_piers=(), anchor_xs=None):
         "case_id": "{}_I{:03d}".format(case_base, index),
         "xs": [round(x, 6) for x in ind.xs],
         "a": round(ind.a, 6),
+        "ratios": ([list(seg) for seg in ratios]
+                   if ratios is not None else None),
         "piers": piers,
         "pier_count": ind.pier_count,
         "fitness": round(ind.fitness, 6),
         "indicators": dict(ind.indicators),
-        "spacing_spread": round(spread, 6),
+        "spacing_spread": round(stat["spread"], 6),
+        "spacing_min": round(stat["min"], 6),
+        "spacing_max": round(stat["max"], 6),
+        "spacing_ratio": round(stat["ratio"], 6),
     }
 
 
@@ -515,6 +529,22 @@ class OptimizationController(QObject):
             "stop_reason": reason,
             "fitness_rel_tol": self.fitness_rel_tol,
             "spacing_tol": getattr(self.solver, "spacing_tol", None),
+            # 近似结构抑制阈值（两种布置模式共用）
+            "similarity_gap": getattr(self.solver, "similarity_gap", None),
+            # 布置方式留痕：等分模式保持 uniform，非等分模式记录四项安全阀 / 算子参数
+            "layout_mode": getattr(self.solver, "layout_mode", "uniform"),
+            "gap_ratio_max": (getattr(self.solver, "gap_ratio_max", None)
+                              if getattr(self.solver, "variable_spacing", False)
+                              else None),
+            "max_gap": (getattr(self.solver, "max_gap", None)
+                        if getattr(self.solver, "variable_spacing", False)
+                        else None),
+            "dirichlet_alpha": (getattr(self.solver, "dirichlet_alpha", None)
+                                if getattr(self.solver, "variable_spacing", False)
+                                else None),
+            "skew_sigma": (getattr(self.solver, "skew_sigma", None)
+                           if getattr(self.solver, "variable_spacing", False)
+                           else None),
             "pool_warnings": list(getattr(self.solver, "pool_warnings", [])),
             "relaxation": {
                 "n_min_adjusted": bool(

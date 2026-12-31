@@ -533,7 +533,7 @@ class TestGridTabCandidateRotation(unittest.TestCase):
             tab.sp_spacing_tol.setValue(8.0)
             # 界面「最多临时墩列数」应同时约束候选点位按钮
             tab.sp_nmax.setValue(3)
-            tab.b_random.click()
+            tab.random_points()
             xs_limited = sorted({round(x, 6) for x, _ in tab.candidate_points})
             self.assertLessEqual(len(xs_limited), 3)
             self.assertTrue(any(30.0 < x < 60.0 for x in xs_limited))
@@ -541,7 +541,7 @@ class TestGridTabCandidateRotation(unittest.TestCase):
 
             variants = []
             for _ in range(3):
-                tab.b_random.click()
+                tab.random_points()
                 xs = tuple(sorted({round(x, 6) for x, _ in tab.candidate_points}))
                 variants.append(xs)
             self.assertEqual(len(set(variants)), 3)
@@ -561,7 +561,7 @@ class TestGridTabCandidateRotation(unittest.TestCase):
                 spacing_tol=tab.sp_spacing_tol.value(),
                 out=dbg,
                 variant_index=expected_idx)
-            tab.b_random.click()
+            tab.random_points()
             xs_after = tuple(sorted({round(x, 6) for x, _ in tab.candidate_points}))
             self.assertTrue(
                 bool(expected_pts),
@@ -579,7 +579,7 @@ class TestGridTabCandidateRotation(unittest.TestCase):
             warnings = []
             grid_widget.QMessageBox.warning = staticmethod(
                 lambda *a, **k: warnings.append(a))
-            tab.b_random.click()
+            tab.random_points()
             new_info = {}
             new_pts = grid.combination_candidate_points(
                 y_amp=tab.sp_y_amp.value(),
