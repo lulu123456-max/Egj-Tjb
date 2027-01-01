@@ -25,6 +25,8 @@ from .exchange import (
     write_json,
 )
 from .launch_eval import (
+    DEFAULT_ANALYSIS_STALL_TIMEOUT_S,
+    DEFAULT_ANALYSIS_TIMEOUT_S,
     LaunchEvalError,
     LaunchEvaluator,
     RequestRunResult,
@@ -44,7 +46,7 @@ from .launch_state import (
     request_fingerprint,
     safe_component,
 )
-from .mapi_client import ClientAbsent, MapiClient
+from .mapi_client import ClientAbsent, MapiClient, MapiProgressTimeout
 from .mapi_model import HttpMapiGateway
 from .metric_trace import append_trace_line, reset_trace_file
 from .midas_session import MidasSession, log_event
@@ -175,7 +177,7 @@ def _is_worker_connection_loss(
 
     if error is None and (result is None or result.ok):
         return False
-    if isinstance(error, ClientAbsent):
+    if isinstance(error, (ClientAbsent, MapiProgressTimeout)):
         return True
     text = _worker_failure_text(error, result).lower()
     return any(marker in text for marker in _CLIENT_LOSS_MARKERS)
@@ -190,16 +192,19 @@ def _new_evaluator(
     case_root: str | Path | None = None,
     save_models: bool,
     analysis_timeout_s: float,
+    analysis_stall_timeout_s: float,
     table_timeout_s: float,
+    event_log: Callable[[str], None] | None = None,
 ) -> LaunchEvaluator:
     return LaunchEvaluator(
-        HttpMapiGateway(MapiClient(config)),
+        HttpMapiGateway(MapiClient(config, event_log=event_log)),
         base_model,
         profile=profile,
         run_dir=run_dir,
         case_root=case_root,
         save_models=save_models,
         analysis_timeout_s=analysis_timeout_s,
+        analysis_stall_timeout_s=analysis_stall_timeout_s,
         table_timeout_s=table_timeout_s,
     )
 
@@ -211,7 +216,8 @@ def launch_dedicated_evaluators(
     profile: ModelLaunchProfile | None = None,
     run_dir: str | Path = "runs/launch_eval",
     save_models: bool = True,
-    analysis_timeout_s: float = 3600.0,
+    analysis_timeout_s: float = DEFAULT_ANALYSIS_TIMEOUT_S,
+    analysis_stall_timeout_s: float = DEFAULT_ANALYSIS_STALL_TIMEOUT_S,
     table_timeout_s: float = 600.0,
     start_attempts: int = DEFAULT_START_ATTEMPTS,
     log: Callable[[str], None] | None = None,
@@ -264,7 +270,11 @@ def launch_dedicated_evaluators(
                     case_root=case_root,
                     save_models=save_models,
                     analysis_timeout_s=analysis_timeout_s,
+                    analysis_stall_timeout_s=analysis_stall_timeout_s,
                     table_timeout_s=table_timeout_s,
+                    event_log=lambda message, _index=index: _emit(
+                        log, f"[实例{_index}] {message}"
+                    ),
                 )
                 started = time.perf_counter()
                 # MIDAS 的 /config/ver 已可用时，工程界面可能还没完全就绪；
@@ -539,10 +549,15 @@ def run_parallel_analysis_request(
                         restart_number = worker_restart_counts[worker_index]
                     current = None
                     detail = _worker_failure_text(error, result)
+                    problem = (
+                        "长时间没有输出进展"
+                        if isinstance(error, MapiProgressTimeout)
+                        else "连接断开"
+                    )
                     _emit(
                         log,
                         f"[实例{worker_index}] {case_id} 检测到 MIDAS "
-                        f"连接断开：{detail}；方案已重新排队",
+                        f"{problem}：{detail}；方案已重新排队",
                     )
                     if restart_number > max_worker_restarts:
                         _emit(
@@ -565,7 +580,10 @@ def run_parallel_analysis_request(
                 final_result: EvalResult | None = None
                 should_callback = False
                 with condition:
-                    retryable = error is not None or (
+                    retryable = (
+                        error is not None
+                        and not isinstance(error, MapiProgressTimeout)
+                    ) or (
                         result is not None
                         and not result.ok
                         and bool(result.diagnostics.get("recoverable"))
@@ -601,7 +619,11 @@ def run_parallel_analysis_request(
                             else _failed_exception_result(parsed, current, error)
                         )
                     else:
-                        final_result = result
+                        final_result = (
+                            result
+                            if result is not None
+                            else _failed_exception_result(parsed, current, error)
+                        )
 
                     finish_locked(current, final_result, worker_index)
                     should_callback = on_progress is not None
@@ -714,7 +736,8 @@ def run_request_with_dedicated_workers(
     exchange_dir: str | Path = "runs/exchange",
     run_dir: str | Path = "runs/launch_eval",
     save_models: bool = True,
-    analysis_timeout_s: float = 3600.0,
+    analysis_timeout_s: float = DEFAULT_ANALYSIS_TIMEOUT_S,
+    analysis_stall_timeout_s: float = DEFAULT_ANALYSIS_STALL_TIMEOUT_S,
     table_timeout_s: float = 600.0,
     start_attempts: int = DEFAULT_START_ATTEMPTS,
     case_attempts: int = DEFAULT_CASE_ATTEMPTS,
@@ -820,7 +843,7 @@ def run_request_with_dedicated_workers(
             )
 
     # 取消监视：置位后立刻关闭本批专用实例，打断在途 analyse/post_table 等
-    # 阻塞调用，让 worker 线程能在秒级退出（否则单案最长等 3600s）。
+    # 阻塞调用，让 worker 线程能在秒级退出（否则会等满单次分析超时）。
     stop_watching = threading.Event()
     watcher: threading.Thread | None = None
     if cancel_event is not None:
@@ -857,6 +880,7 @@ def run_request_with_dedicated_workers(
                 case_root=case_root,
                 save_models=save_models,
                 analysis_timeout_s=analysis_timeout_s,
+                analysis_stall_timeout_s=analysis_stall_timeout_s,
                 table_timeout_s=table_timeout_s,
                 start_attempts=start_attempts,
                 log=log,
@@ -953,6 +977,7 @@ def run_request_with_dedicated_workers(
                 case_root=case_root,
                 save_models=save_models,
                 analysis_timeout_s=analysis_timeout_s,
+                analysis_stall_timeout_s=analysis_stall_timeout_s,
                 table_timeout_s=table_timeout_s,
                 start_attempts=start_attempts,
                 log=log,

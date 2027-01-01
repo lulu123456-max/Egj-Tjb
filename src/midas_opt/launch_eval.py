@@ -43,7 +43,7 @@ from .launch_state import (
     request_fingerprint,
     safe_component,
 )
-from .mapi_client import ClientAbsent, MapiError
+from .mapi_client import ClientAbsent, MapiError, MapiProgressTimeout
 from .mapi_model import (
     MapiGateway,
     MapiModelError,
@@ -72,6 +72,11 @@ SOLVER_NAME = "MIDAS Civil NX"
 ANALYSIS_RESULT_RETRY_S = 5.0
 ANALYSIS_RESULT_WAIT_S = 300.0
 ANALYSIS_MARKER_SCHEMA = "m4_case_analysis_v1"
+DEFAULT_ANALYSIS_TIMEOUT_S = 4 * 3600.0
+DEFAULT_ANALYSIS_STALL_TIMEOUT_S = 30 * 60.0
+_ANALYSIS_PROGRESS_FILES = (
+    "model.OUT", "model.CA6", "model.CA1", "model.TD1",
+)
 CLIENT_LOSS_MARKERS = (
     "client does not exist",
     "client disconnected",
@@ -107,7 +112,11 @@ class LaunchEvalError(RuntimeError):
 class MapiEvaluationGateway(MapiGateway, Protocol):
     """M3 重建网关之外，M4 还需要分析和导表能力。"""
 
-    def analyse(self, timeout: float | None = None) -> Any: ...
+    def analyse(
+        self, timeout: float | None = None, *,
+        progress_probe: Callable[[], Any] | None = None,
+        stall_timeout_s: float | None = None,
+    ) -> Any: ...
 
     def post_table(self, argument: dict[str, Any], *,
                    timeout: float | None = None) -> Any: ...
@@ -131,6 +140,23 @@ class RequestRunResult:
 def _safe_component(value: str) -> str:
     cleaned = _SAFE_PATH_CHARS.sub("_", str(value)).strip().rstrip(".")
     return cleaned or "case"
+
+
+def _analysis_progress_probe(model_path: Path) -> Callable[[], tuple[Any, ...]]:
+    """返回 MIDAS 分析输出快照；文件大小或修改时间变化即视为有进展。"""
+    case_dir = model_path.parent
+
+    def probe() -> tuple[Any, ...]:
+        snapshot: list[tuple[str, int, int]] = []
+        for name in _ANALYSIS_PROGRESS_FILES:
+            try:
+                stat = (case_dir / name).stat()
+            except OSError:
+                continue
+            snapshot.append((name, int(stat.st_size), int(stat.st_mtime_ns)))
+        return tuple(snapshot)
+
+    return probe
 
 
 def _as_elements(value: Any) -> list[int]:
@@ -202,6 +228,9 @@ def _task_error_for(exc: BaseException) -> dict[str, Any]:
     if isinstance(exc, ClientAbsent):
         code = "MODEL_REBUILD_FAILED"
         recoverable = True
+    elif isinstance(exc, MapiProgressTimeout):
+        code = "SOLVER_FAILED"
+        recoverable = True
     elif isinstance(exc, LaunchEvalError):
         code = raw_code if isinstance(raw_code, str) else "UNKNOWN_ERROR"
         recoverable = exc.recoverable
@@ -257,7 +286,8 @@ class LaunchEvaluator:
         run_dir: str | Path = "runs/launch_eval",
         case_root: str | Path | None = None,
         save_models: bool = True,
-        analysis_timeout_s: float = 3600.0,
+        analysis_timeout_s: float = DEFAULT_ANALYSIS_TIMEOUT_S,
+        analysis_stall_timeout_s: float = DEFAULT_ANALYSIS_STALL_TIMEOUT_S,
         table_timeout_s: float = 600.0,
         solver: str = SOLVER_NAME,
     ) -> None:
@@ -276,6 +306,7 @@ class LaunchEvaluator:
         self._base_fingerprint: str | None = None
         self.save_models = bool(save_models)
         self.analysis_timeout_s = float(analysis_timeout_s)
+        self.analysis_stall_timeout_s = float(analysis_stall_timeout_s)
         self.table_timeout_s = float(table_timeout_s)
         self.solver = str(solver)
 
@@ -396,7 +427,11 @@ class LaunchEvaluator:
 
         # 分析前必须先保存模型（save_models 默认打开）；避免 MIDAS 弹保存框。
         try:
-            response = self.gateway.analyse(timeout=self.analysis_timeout_s)
+            response = self.gateway.analyse(
+                timeout=self.analysis_timeout_s,
+                progress_probe=_analysis_progress_probe(model_path),
+                stall_timeout_s=self.analysis_stall_timeout_s,
+            )
             failure = _analysis_failure_text(response)
             if failure:
                 return _failed_result(
@@ -410,7 +445,7 @@ class LaunchEvaluator:
                 request, case, model_path, tuple(result.stage_names), solver,
                 trace_meta=trace_meta,
             )
-        except ClientAbsent:
+        except (ClientAbsent, MapiProgressTimeout):
             raise
         except MapiError as exc:
             return _failed_result(
@@ -997,7 +1032,7 @@ def run_analysis_request(
                     "success" if result.ok else "failed",
                     result.elapsed_s,
                 )
-            except ClientAbsent as exc:
+            except (ClientAbsent, MapiProgressTimeout) as exc:
                 task_error = _task_error_for(exc)
                 mark(case.case_id, "failed", 0.0)
                 results[case.case_id] = _failed_result(
@@ -1060,6 +1095,8 @@ def run_analysis_request(
 
 __all__ = [
     "BRANCHES",
+    "DEFAULT_ANALYSIS_STALL_TIMEOUT_S",
+    "DEFAULT_ANALYSIS_TIMEOUT_S",
     "LaunchEvalError",
     "LaunchEvaluator",
     "MapiEvaluationGateway",

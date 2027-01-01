@@ -10,12 +10,14 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from .config import MapiConfig
 
 logger = logging.getLogger(__name__)
+DEFAULT_HEARTBEAT_INTERVAL_S = 30.0
 
 # 已验证可用的端点
 ENDPOINTS = {
@@ -41,6 +43,22 @@ DB_CODES = {
 
 CLIENT_ABSENT = "client does not exist"
 
+_OPERATION_LABELS = {
+    "/doc/Anal": "MIDAS 分析求解",
+    "/POST/TABLE": "结果表提取",
+    "/doc/open": "打开 MIDAS 模型",
+    "/doc/saveas": "保存 MIDAS 模型",
+}
+
+
+def _operation_label(command: str) -> str:
+    label = _OPERATION_LABELS.get(command)
+    if label:
+        return "{}（{}）".format(label, command)
+    if command.startswith("/db/"):
+        return "MIDAS 模型数据（{}）".format(command)
+    return command
+
 
 class MapiError(RuntimeError):
     """MAPI 调用失败。retryable 表示换一次机会可能成功。"""
@@ -53,6 +71,13 @@ class MapiError(RuntimeError):
 
 class ClientAbsent(MapiError):
     """云端没有连上的客户端：没开模型、没点 Connect，或 Key 不匹配。"""
+
+
+class MapiProgressTimeout(MapiError):
+    """等待期间长时间没有输出进展，或达到最长等待上限。"""
+
+    def __init__(self, message: str):
+        super().__init__(message, status=-1, retryable=False)
 
 
 class Transport(Protocol):
@@ -78,32 +103,218 @@ class RequestsTransport:
 
 
 class MapiClient:
-    def __init__(self, config: MapiConfig, transport: Transport | None = None):
+    def __init__(
+        self,
+        config: MapiConfig,
+        transport: Transport | None = None,
+        *,
+        heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
+        event_log: Callable[[str], None] | None = None,
+    ):
         self.config = config
         self._transport = transport or RequestsTransport()
+        self.heartbeat_interval_s = max(0.0, float(heartbeat_interval_s))
+        self._event_log = event_log
+
+    def _report(self, message: str, *, warning: bool = False) -> None:
+        """把等待/重试写进日志，并可选送到界面日志；回调失败不影响请求。"""
+        if warning:
+            logger.warning(message)
+        else:
+            logger.info(message)
+        sink = self._event_log
+        if sink is None:
+            return
+        try:
+            sink(message)
+        except Exception:  # noqa: BLE001 - 观测日志不能影响 MAPI 请求
+            pass
+
+    def _request_with_heartbeat(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: Any | None,
+        timeout: float,
+        *,
+        command: str,
+        attempt: int,
+        attempts: int,
+        started: float,
+        progress_probe: Callable[[], Any] | None = None,
+        stall_timeout_s: float | None = None,
+    ) -> tuple[int, Any]:
+        """请求期间定期上报心跳；有进度探针时按输出是否变化判定停滞。"""
+        interval = self.heartbeat_interval_s
+        done = threading.Event()
+        outcome: dict[str, Any] = {}
+        label = _operation_label(command)
+        probe = progress_probe if callable(progress_probe) else None
+        stall_s = (
+            max(0.0, float(stall_timeout_s or 0.0)) if probe is not None else 0.0
+        )
+        # 看门狗按 timeout 截止；底层 socket 多留两个心跳周期，避免两者
+        # 同时到点时先抛网络超时并触发一次不必要的重发。
+        wire_timeout = timeout + max(5.0, 2 * interval) if probe is not None else timeout
+
+        def invoke() -> None:
+            try:
+                outcome["result"] = self._transport.request(
+                    method, url, headers, body, wire_timeout
+                )
+            except BaseException as exc:  # noqa: BLE001 - 原样送回调用线程
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        request_thread = threading.Thread(
+            target=invoke, name="mapi-http-request", daemon=True
+        )
+        request_thread.start()
+
+        def snapshot() -> Any | None:
+            if probe is None:
+                return None
+            try:
+                return probe()
+            except Exception:  # noqa: BLE001 - 进度探测失败不能打断请求
+                return None
+
+        last_snapshot = snapshot()
+        last_progress_at = started
+        poll_s: float | None = (
+            interval if interval > 0 else (1.0 if probe is not None else None)
+        )
+        while True:
+            if poll_s is None:
+                done.wait()
+                break
+            if done.wait(poll_s):
+                break
+            now = time.perf_counter()
+            elapsed = now - started
+            current = snapshot()
+            progressed = False
+            if current:
+                if last_snapshot is None or current != last_snapshot:
+                    progressed = True
+                    last_progress_at = now
+                last_snapshot = current
+
+            if probe is not None:
+                idle = now - last_progress_at
+                if stall_s > 0 and idle >= stall_s:
+                    message = (
+                        "MAPI 等待中止：{} 第 {}/{} 次请求在开始后 {:.0f} 秒内"
+                        "连续 {:.0f} 秒未见 MIDAS 输出变化，判定无进展"
+                        "（已等待 {:.0f} 秒）".format(
+                            label, attempt, attempts, elapsed, idle, elapsed
+                        )
+                    )
+                    self._report(message, warning=True)
+                    raise MapiProgressTimeout(message)
+
+            if elapsed >= timeout:
+                message = (
+                    "MAPI 等待中止：{} 第 {}/{} 次请求达到最长等待上限"
+                    " {:g} 秒；最近一次输出更新距开始 {:.0f} 秒".format(
+                        label, attempt, attempts, timeout,
+                        last_progress_at - started,
+                    )
+                )
+                self._report(message, warning=True)
+                raise MapiProgressTimeout(message)
+
+            if interval > 0:
+                progress_text = ""
+                if probe is not None:
+                    idle = now - last_progress_at
+                    if progressed:
+                        progress_text = "；检测到 MIDAS 输出更新，仍在推进"
+                    elif current:
+                        progress_text = (
+                            "；输出已连续 {:.0f} 秒无变化"
+                            "（无进展上限 {:g} 秒）".format(idle, stall_s)
+                        )
+                    else:
+                        progress_text = "；尚未检测到 MIDAS 输出文件"
+                self._report(
+                    "MAPI 等待中：{} 第 {}/{} 次请求，已等待 {:.0f} 秒"
+                    "（最长 {:g} 秒）{}".format(
+                        label, attempt, attempts, elapsed, timeout,
+                        progress_text,
+                    )
+                )
+        request_thread.join(timeout=1.0)
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["result"]
 
     # ---------------- 基础调用 ----------------
     def call(self, method: str, command: str, body: Any | None = None,
-             *, timeout: float | None = None) -> Any:
+             *, timeout: float | None = None,
+             progress_probe: Callable[[], Any] | None = None,
+             stall_timeout_s: float | None = None) -> Any:
         url = self.config.base_url + command
         headers = {"Content-Type": "application/json", "MAPI-Key": self.config.key}
         timeout = timeout or self.config.timeout_s
         last_error: MapiError | None = None
+        attempts = max(1, int(self.config.retries) + 1)
+        label = _operation_label(command)
+        call_started = time.perf_counter()
 
-        for attempt in range(self.config.retries + 1):
+        for attempt in range(1, attempts + 1):
             started = time.perf_counter()
             try:
-                status, payload = self._transport.request(method, url, headers, body, timeout)
+                status, payload = self._request_with_heartbeat(
+                    method, url, headers, body, timeout,
+                    command=command, attempt=attempt, attempts=attempts,
+                    started=started,
+                    progress_probe=progress_probe,
+                    stall_timeout_s=stall_timeout_s,
+                )
+            except MapiProgressTimeout:
+                raise
             except Exception as exc:  # 网络层
+                elapsed = time.perf_counter() - started
                 last_error = MapiError(f"{type(exc).__name__}: {exc}", retryable=True)
-                logger.warning("MAPI %s %s 网络失败(第%d次): %s", method, command, attempt + 1, exc)
-                time.sleep(min(2 ** attempt, 8))
+                wait_s = min(2 ** (attempt - 1), 8)
+                if attempt < attempts:
+                    self._report(
+                        "MAPI 重试：{} 第 {}/{} 次失败，用时 {:.1f} 秒："
+                        "{}: {}；{} 秒后重试".format(
+                            label, attempt, attempts, elapsed,
+                            type(exc).__name__, exc, wait_s,
+                        ),
+                        warning=True,
+                    )
+                    time.sleep(wait_s)
+                else:
+                    self._report(
+                        "MAPI 最终失败：{} 共尝试 {}/{} 次，累计 {:.1f} 秒："
+                        "{}: {}".format(
+                            label, attempt, attempts,
+                            time.perf_counter() - call_started,
+                            type(exc).__name__, exc,
+                        ),
+                        warning=True,
+                    )
+                    raise last_error
                 continue
 
             elapsed = time.perf_counter() - started
             logger.debug("MAPI %s %s -> %s (%.2fs)", method, command, status, elapsed)
 
             if status == 200:
+                if attempt > 1:
+                    self._report(
+                        "MAPI 重试成功：{} 第 {}/{} 次请求成功，用时 {:.1f} 秒，"
+                        "累计 {:.1f} 秒".format(
+                            label, attempt, attempts, elapsed,
+                            time.perf_counter() - call_started,
+                        )
+                    )
                 return payload
             if self._is_client_absent(status, payload):
                 raise ClientAbsent(
@@ -113,7 +324,25 @@ class MapiClient:
                 )
             if status >= 500 or status == 429:
                 last_error = MapiError(f"HTTP {status}: {payload}", status=status, retryable=True)
-                time.sleep(min(2 ** attempt, 8))
+                wait_s = min(2 ** (attempt - 1), 8)
+                if attempt < attempts:
+                    self._report(
+                        "MAPI 重试：{} 第 {}/{} 次返回 HTTP {}，用时 {:.1f} 秒；"
+                        "{} 秒后重试".format(
+                            label, attempt, attempts, status, elapsed, wait_s
+                        ),
+                        warning=True,
+                    )
+                    time.sleep(wait_s)
+                else:
+                    self._report(
+                        "MAPI 最终失败：{} 共尝试 {}/{} 次，最后返回 HTTP {}：{}；"
+                        "累计 {:.1f} 秒".format(
+                            label, attempt, attempts, status, payload,
+                            time.perf_counter() - call_started,
+                        ),
+                        warning=True,
+                    )
                 continue
             raise MapiError(f"HTTP {status}: {payload}", status=status, retryable=False)
 
@@ -130,8 +359,17 @@ class MapiClient:
     def open_model(self, path: str) -> Any:
         return self.call("Post", ENDPOINTS["open"], {"Argument": str(path)})
 
-    def analyse(self, timeout: float | None = None) -> Any:
-        return self.call("Post", ENDPOINTS["analyse"], {}, timeout=timeout)
+    def analyse(
+        self,
+        timeout: float | None = None,
+        *,
+        progress_probe: Callable[[], Any] | None = None,
+        stall_timeout_s: float | None = None,
+    ) -> Any:
+        return self.call(
+            "Post", ENDPOINTS["analyse"], {}, timeout=timeout,
+            progress_probe=progress_probe, stall_timeout_s=stall_timeout_s,
+        )
 
     def save_as(self, path: str) -> Any:
         return self.call("Post", ENDPOINTS["save_as"], {"Argument": str(path)})

@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import math
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -21,7 +24,12 @@ from src.midas_opt.fea import (  # noqa: E402
     SHEAR_STRESS_COMPONENTS,
     aggregate_max_abs,
 )
-from src.midas_opt.mapi_client import ClientAbsent, MapiClient, MapiError  # noqa: E402
+from src.midas_opt.mapi_client import (  # noqa: E402
+    ClientAbsent,
+    MapiClient,
+    MapiError,
+    MapiProgressTimeout,
+)
 from src.midas_opt.model_intake import GroupInfo, Inventory, derive_candidates  # noqa: E402
 from src.midas_opt.simplify import plan_simplification  # noqa: E402
 from src.midas_opt.stage_plan import select_stages  # noqa: E402
@@ -73,6 +81,237 @@ class TestMapiClient(unittest.TestCase):
     def test_retry_then_success(self):
         client = _client([(503, {}), (200, {"ok": 1})], retries=2)
         self.assertEqual(client.get_db("STAG"), {"ok": 1})
+
+    def test_long_request_emits_wait_heartbeat(self):
+        entered = threading.Event()
+        release = threading.Event()
+        logs: list[str] = []
+
+        class BlockingTransport:
+            def request(self, method, url, headers, body, timeout):
+                entered.set()
+                release.wait(2.0)
+                return 200, {"ok": 1}
+
+        client = MapiClient(
+            MapiConfig(key="k" * 40, retries=0),
+            transport=BlockingTransport(),
+            heartbeat_interval_s=0.02,
+            event_log=logs.append,
+        )
+        result: dict[str, object] = {}
+        worker = threading.Thread(
+            target=lambda: result.setdefault("payload", client.get_db("STAG"))
+        )
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1.0))
+            deadline = time.monotonic() + 1.0
+            while not logs and time.monotonic() < deadline:
+                time.sleep(0.005)
+        finally:
+            release.set()
+            worker.join(2.0)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result["payload"], {"ok": 1})
+        self.assertTrue(
+            any(
+                "MAPI 等待中" in message
+                and "/db/STAG" in message
+                and "第 1/1 次请求" in message
+                for message in logs
+            ),
+            logs,
+        )
+
+    def test_network_retry_and_recovery_are_visible(self):
+        logs: list[str] = []
+        transport = FakeTransport([
+            TimeoutError("Read timed out"), (200, {"ok": 1}),
+        ])
+        client = MapiClient(
+            MapiConfig(key="k" * 40, retries=2),
+            transport=transport,
+            event_log=logs.append,
+        )
+        with patch("src.midas_opt.mapi_client.time.sleep") as sleep:
+            payload = client.analyse(timeout=600)
+
+        self.assertEqual(payload, {"ok": 1})
+        self.assertEqual(len(transport.calls), 2)
+        sleep.assert_called_once_with(1)
+        retry_log = next(
+            message for message in logs if message.startswith("MAPI 重试：")
+        )
+        self.assertIn("MIDAS 分析求解（/doc/Anal）", retry_log)
+        self.assertIn("第 1/3 次失败", retry_log)
+        self.assertIn("Read timed out", retry_log)
+        self.assertIn("1 秒后重试", retry_log)
+        self.assertTrue(
+            any(
+                message.startswith("MAPI 重试成功：")
+                and "第 2/3 次请求成功" in message
+                for message in logs
+            ),
+            logs,
+        )
+
+    def test_output_progress_keeps_analysis_waiting_beyond_stall_window(self):
+        entered = threading.Event()
+        release = threading.Event()
+        logs: list[str] = []
+        counter = {"value": 0}
+
+        class BlockingTransport:
+            def request(self, method, url, headers, body, timeout):
+                entered.set()
+                release.wait(3.0)
+                return 200, {"message": "complete"}
+
+        def probe():
+            counter["value"] += 1
+            return (("model.OUT", counter["value"], counter["value"]),)
+
+        client = MapiClient(
+            MapiConfig(key="k" * 40),
+            transport=BlockingTransport(),
+            heartbeat_interval_s=0.02,
+            event_log=logs.append,
+        )
+        result: dict[str, object] = {}
+
+        def run():
+            try:
+                result["payload"] = client.analyse(
+                    timeout=5.0, progress_probe=probe, stall_timeout_s=0.08,
+                )
+            except BaseException as exc:  # noqa: BLE001 - 保留给断言
+                result["error"] = exc
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1.0))
+            time.sleep(0.25)  # 超过 3 倍无进展阈值，但输出文件一直在变化
+        finally:
+            release.set()
+            worker.join(2.0)
+
+        self.assertNotIn("error", result, result.get("error"))
+        self.assertEqual(result["payload"], {"message": "complete"})
+        self.assertTrue(
+            any("检测到 MIDAS 输出更新，仍在推进" in message for message in logs),
+            logs,
+        )
+
+    def test_missing_output_progress_aborts_request_without_http_retry(self):
+        entered = threading.Event()
+        release = threading.Event()
+        logs: list[str] = []
+
+        class BlockingTransport:
+            def __init__(self):
+                self.calls = 0
+
+            def request(self, method, url, headers, body, timeout):
+                self.calls += 1
+                entered.set()
+                release.wait(3.0)
+                return 200, {"message": "late response"}
+
+        transport = BlockingTransport()
+        client = MapiClient(
+            MapiConfig(key="k" * 40, retries=2),
+            transport=transport,
+            heartbeat_interval_s=0.02,
+            event_log=logs.append,
+        )
+        started = time.monotonic()
+        try:
+            with self.assertRaises(MapiProgressTimeout) as ctx:
+                client.analyse(
+                    timeout=5.0,
+                    progress_probe=lambda: (("model.OUT", 10, 1),),
+                    stall_timeout_s=0.08,
+                )
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(transport.calls, 1)
+        self.assertFalse(ctx.exception.retryable)
+        self.assertIn("判定无进展", str(ctx.exception))
+        self.assertTrue(
+            any("MAPI 等待中止" in message for message in logs), logs
+        )
+
+    def test_maximum_wait_aborts_even_while_output_keeps_changing(self):
+        release = threading.Event()
+        logs: list[str] = []
+        counter = {"value": 0}
+
+        class BlockingTransport:
+            def __init__(self):
+                self.calls = 0
+
+            def request(self, method, url, headers, body, timeout):
+                self.calls += 1
+                release.wait(3.0)
+                return 200, {}
+
+        def probe():
+            counter["value"] += 1
+            return (("model.OUT", counter["value"], counter["value"]),)
+
+        transport = BlockingTransport()
+        client = MapiClient(
+            MapiConfig(key="k" * 40, retries=2),
+            transport=transport,
+            heartbeat_interval_s=0.02,
+            event_log=logs.append,
+        )
+        started = time.monotonic()
+        try:
+            with self.assertRaises(MapiProgressTimeout) as ctx:
+                client.analyse(
+                    timeout=0.12, progress_probe=probe, stall_timeout_s=1.0,
+                )
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(transport.calls, 1)
+        self.assertIn("最长等待上限", str(ctx.exception))
+        self.assertTrue(
+            any("达到最长等待上限" in message for message in logs), logs
+        )
+
+    def test_final_network_failure_is_visible_after_all_retries(self):
+        logs: list[str] = []
+        transport = FakeTransport([
+            TimeoutError("Read timed out"),
+            TimeoutError("Read timed out"),
+            TimeoutError("Read timed out"),
+        ])
+        client = MapiClient(
+            MapiConfig(key="k" * 40, retries=2),
+            transport=transport,
+            event_log=logs.append,
+        )
+        with patch("src.midas_opt.mapi_client.time.sleep") as sleep:
+            with self.assertRaises(MapiError) as ctx:
+                client.analyse(timeout=600)
+
+        self.assertTrue(ctx.exception.retryable)
+        self.assertEqual(len(transport.calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+        final_log = logs[-1]
+        self.assertIn("MAPI 最终失败", final_log)
+        self.assertIn("共尝试 3/3 次", final_log)
+        self.assertIn("Read timed out", final_log)
 
 
 class TestAggregate(unittest.TestCase):

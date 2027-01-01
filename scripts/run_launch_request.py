@@ -28,6 +28,8 @@ from midas_opt.exchange import (  # noqa: E402
     parse_analysis_request,
 )
 from midas_opt.launch_eval import (  # noqa: E402
+    DEFAULT_ANALYSIS_STALL_TIMEOUT_S,
+    DEFAULT_ANALYSIS_TIMEOUT_S,
     LaunchEvalError,
 )
 from midas_opt.launch_geometry import LaunchModelError, ModelLaunchProfile  # noqa: E402
@@ -70,8 +72,13 @@ def main(argv: list[str] | None = None) -> int:
         help="逐案模型与复查文件目录，默认 runs/launch_eval",
     )
     parser.add_argument(
-        "--analysis-timeout", type=float, default=3600.0,
-        help="每案 MIDAS /doc/Anal 超时时间（秒）",
+        "--analysis-timeout", type=float, default=DEFAULT_ANALYSIS_TIMEOUT_S,
+        help="每案 MIDAS /doc/Anal 最长等待上限（秒），默认 14400",
+    )
+    parser.add_argument(
+        "--analysis-stall-timeout", type=float,
+        default=DEFAULT_ANALYSIS_STALL_TIMEOUT_S,
+        help="每案 MIDAS /doc/Anal 连续无输出进展的判定时间（秒），默认 1800",
     )
     parser.add_argument(
         "--table-timeout", type=float, default=600.0,
@@ -143,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             run_dir=args.run_dir,
             save_models=args.save_models,
             analysis_timeout_s=args.analysis_timeout,
+            analysis_stall_timeout_s=args.analysis_stall_timeout,
             table_timeout_s=args.table_timeout,
             start_attempts=args.start_attempts,
             case_attempts=args.case_attempts,

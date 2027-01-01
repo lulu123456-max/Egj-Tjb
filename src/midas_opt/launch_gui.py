@@ -16,6 +16,8 @@ from .exchange import (
     response_filename,
 )
 from .launch_eval import (
+    DEFAULT_ANALYSIS_STALL_TIMEOUT_S,
+    DEFAULT_ANALYSIS_TIMEOUT_S,
     LaunchEvalError,
     RequestRunResult,
 )
@@ -86,7 +88,8 @@ def execute_m4_task(
     *,
     run_dir: str | Path | None = None,
     save_models: bool = True,
-    analysis_timeout_s: float = 3600.0,
+    analysis_timeout_s: float = DEFAULT_ANALYSIS_TIMEOUT_S,
+    analysis_stall_timeout_s: float = DEFAULT_ANALYSIS_STALL_TIMEOUT_S,
     table_timeout_s: float = 600.0,
     workers: int | None = None,
     start_attempts: int = 2,
@@ -155,6 +158,7 @@ def execute_m4_task(
         run_dir=_absolute_path(run_dir) if run_dir else DEFAULT_RUN_DIR,
         save_models=save_models,
         analysis_timeout_s=analysis_timeout_s,
+        analysis_stall_timeout_s=analysis_stall_timeout_s,
         table_timeout_s=table_timeout_s,
         start_attempts=start_attempts,
         case_attempts=case_attempts,
