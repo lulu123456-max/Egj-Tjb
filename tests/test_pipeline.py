@@ -247,6 +247,50 @@ class TestMapiClient(unittest.TestCase):
             any("MAPI 等待中止" in message for message in logs), logs
         )
 
+    def test_completed_output_abandons_silent_analysis_request(self):
+        release = threading.Event()
+        logs: list[str] = []
+        calls = {"count": 0}
+
+        class BlockingTransport:
+            def request(self, method, url, headers, body, timeout):
+                calls["count"] += 1
+                release.wait(3.0)
+                return 200, {"message": "late response"}
+
+        client = MapiClient(
+            MapiConfig(key="k" * 40, retries=2),
+            transport=BlockingTransport(),
+            heartbeat_interval_s=0.02,
+            event_log=logs.append,
+        )
+        started = time.monotonic()
+        try:
+            payload = client.analyse(
+                timeout=5.0,
+                progress_probe=lambda: (("model.OUT", 10, 1),),
+                stall_timeout_s=5.0,
+                completion_probe=lambda: True,
+                completion_settle_s=0.03,
+            )
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(calls["count"], 1)
+        self.assertEqual(payload["message"], "MIDAS CIVIL NX command complete")
+        self.assertTrue(payload["completion_inferred_from_output"])
+        self.assertTrue(
+            any(
+                "MAPI 完成判定" in message
+                and "/doc/Anal" in message
+                and "仍没有响应" in message
+                for message in logs
+            ),
+            logs,
+        )
+
     def test_maximum_wait_aborts_even_while_output_keeps_changing(self):
         release = threading.Event()
         logs: list[str] = []

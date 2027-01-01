@@ -31,6 +31,7 @@ from src.midas_opt.exchange import (  # noqa: E402
     response_filename,
 )
 from src.midas_opt.launch_eval import (  # noqa: E402
+    _analysis_completion_probe,
     _analysis_progress_probe,
     LaunchEvalError,
     LaunchEvaluator,
@@ -124,6 +125,8 @@ class FakeAnalysisGateway:
         self.analyse_timeout_s = None
         self.analyse_stall_timeout_s = None
         self.analyse_progress_probe = None
+        self.analyse_completion_probe = None
+        self.analyse_completion_settle_s = None
         self.table_calls: list[dict] = []
         self.opened: list[str] = []
         self.current = {
@@ -135,11 +138,14 @@ class FakeAnalysisGateway:
     def get_db(self, code: str) -> dict:
         return {code: copy.deepcopy(self.current.get(code, {}))}
 
-    def analyse(self, timeout=None, *, progress_probe=None, stall_timeout_s=None):
+    def analyse(self, timeout=None, *, progress_probe=None, stall_timeout_s=None,
+                completion_probe=None, completion_settle_s=0.0):
         self.analyse_calls += 1
         self.analyse_timeout_s = timeout
         self.analyse_progress_probe = progress_probe
         self.analyse_stall_timeout_s = stall_timeout_s
+        self.analyse_completion_probe = completion_probe
+        self.analyse_completion_settle_s = completion_settle_s
         if self.analyse_error is not None:
             raise self.analyse_error
         return self.analysis_payload
@@ -295,6 +301,7 @@ class TestLaunchEvaluator(unittest.TestCase):
         evaluator = self._evaluator(FakeAnalysisGateway())
         self.assertEqual(evaluator.analysis_timeout_s, 14400.0)
         self.assertEqual(evaluator.analysis_stall_timeout_s, 1800.0)
+        self.assertEqual(evaluator.analysis_completion_settle_s, 20.0)
 
     def test_progress_probe_detects_output_growth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -313,6 +320,45 @@ class TestLaunchEvaluator(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.assertTrue(second and second[0][0] == "model.OUT")
         self.assertEqual(second[0][1], 20)
+
+    def test_completion_probe_requires_new_finished_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = Path(tmp) / "case"
+            case_dir.mkdir()
+            model_path = case_dir / "model.mcb"
+            model_path.write_bytes(b"model")
+            progress = _analysis_progress_probe(model_path)
+            probe = _analysis_completion_probe(model_path, progress())
+
+            output = case_dir / "model.OUT"
+            output.write_text(
+                "analysis finished\nTOTAL ELAPSED TIME ..... 36.70\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(probe())  # CA6 尚未生成
+            ca6 = case_dir / "model.CA6"
+            ca6.write_bytes(b"result")
+            self.assertTrue(probe())
+
+            stale = _analysis_completion_probe(model_path, progress())
+            self.assertFalse(stale())  # 与请求前相同，可能是上一案残留
+            output.write_text("analysis still running\n", encoding="utf-8")
+            self.assertFalse(probe())  # 新一轮输出还没写完成标记
+
+    def test_completion_probe_is_passed_to_analysis(self) -> None:
+        gateway = FakeAnalysisGateway(
+            analyse_error=MapiProgressTimeout("MIDAS 连续无输出")
+        )
+        evaluator = self._evaluator(gateway)
+        request = _request(("C1",))
+        with patch(
+            "src.midas_opt.launch_eval.rebuild_launch_model_via_api",
+            return_value=SimpleNamespace(stage_names=STAGE_NAMES),
+        ):
+            with self.assertRaises(MapiProgressTimeout):
+                evaluator.evaluate_case(request, request.cases[0])
+        self.assertTrue(callable(gateway.analyse_completion_probe))
+        self.assertEqual(gateway.analyse_completion_settle_s, 20.0)
 
     def test_progress_timeout_propagates_to_batch(self) -> None:
         gateway = FakeAnalysisGateway(

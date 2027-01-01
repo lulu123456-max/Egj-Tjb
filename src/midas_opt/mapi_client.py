@@ -80,6 +80,10 @@ class MapiProgressTimeout(MapiError):
         super().__init__(message, status=-1, retryable=False)
 
 
+class MapiCompletedWithoutResponse(Exception):
+    """分析输出已显示完成，但云端没有把 /doc/Anal 的响应送回来。"""
+
+
 class Transport(Protocol):
     def request(self, method: str, url: str, headers: dict[str, str],
                 body: Any | None, timeout: float) -> tuple[int, Any]: ...
@@ -88,9 +92,49 @@ class Transport(Protocol):
 class RequestsTransport:
     """真实传输。requests 延迟导入，测试环境不需要装。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, keepalive: bool = True) -> None:
         import requests  # noqa: F401  (ImportError 时给出明确提示)
         self._session = requests.Session()
+        self._keepalive = bool(keepalive)
+        if self._keepalive:
+            self._enable_tcp_keepalive()
+
+    def _enable_tcp_keepalive(self) -> None:
+        """给 HTTP 连接开 TCP keepalive，避免长时间计算时连接被中间层静默回收。"""
+        import socket
+
+        options: list[tuple[int, int, int]] = [
+            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+        ]
+        for name, value in (
+            ("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4),
+        ):
+            option = getattr(socket, name, None)
+            if option is not None:
+                options.append((socket.IPPROTO_TCP, option, value))
+        try:
+            for adapter in self._session.adapters.values():
+                poolmanager = getattr(adapter, "poolmanager", None)
+                pool_kw = getattr(poolmanager, "connection_pool_kw", None)
+                if not isinstance(pool_kw, dict):
+                    continue
+                existing = list(pool_kw.get("socket_options") or [])
+                for item in options:
+                    if item not in existing:
+                        existing.append(item)
+                pool_kw["socket_options"] = existing
+        except Exception:  # noqa: BLE001 - keepalive 是加固项，不能影响正常请求
+            return
+
+    def isolated(self) -> "RequestsTransport":
+        """新的独立 Session；用于可能长期挂起、事后会被放弃的请求。"""
+        return RequestsTransport(keepalive=self._keepalive)
+
+    def close(self) -> None:
+        try:
+            self._session.close()
+        except Exception:  # noqa: BLE001 - 清理失败不改变业务结果
+            pass
 
     def request(self, method: str, url: str, headers: dict[str, str],
                 body: Any | None, timeout: float) -> tuple[int, Any]:
@@ -144,6 +188,8 @@ class MapiClient:
         started: float,
         progress_probe: Callable[[], Any] | None = None,
         stall_timeout_s: float | None = None,
+        completion_probe: Callable[[], bool] | None = None,
+        completion_settle_s: float = 0.0,
     ) -> tuple[int, Any]:
         """请求期间定期上报心跳；有进度探针时按输出是否变化判定停滞。"""
         interval = self.heartbeat_interval_s
@@ -151,6 +197,8 @@ class MapiClient:
         outcome: dict[str, Any] = {}
         label = _operation_label(command)
         probe = progress_probe if callable(progress_probe) else None
+        complete_check = completion_probe if callable(completion_probe) else None
+        settle_s = max(0.0, float(completion_settle_s or 0.0))
         stall_s = (
             max(0.0, float(stall_timeout_s or 0.0)) if probe is not None else 0.0
         )
@@ -158,9 +206,15 @@ class MapiClient:
         # 同时到点时先抛网络超时并触发一次不必要的重发。
         wire_timeout = timeout + max(5.0, 2 * interval) if probe is not None else timeout
 
+        transport = self._transport
+        if probe is not None:
+            isolated = getattr(self._transport, "isolated", None)
+            if callable(isolated):
+                transport = isolated()
+
         def invoke() -> None:
             try:
-                outcome["result"] = self._transport.request(
+                outcome["result"] = transport.request(
                     method, url, headers, body, wire_timeout
                 )
             except BaseException as exc:  # noqa: BLE001 - 原样送回调用线程
@@ -183,6 +237,8 @@ class MapiClient:
 
         last_snapshot = snapshot()
         last_progress_at = started
+        completion_snapshot: Any | None = None
+        completion_since: float | None = None
         poll_s: float | None = (
             interval if interval > 0 else (1.0 if probe is not None else None)
         )
@@ -201,6 +257,36 @@ class MapiClient:
                     progressed = True
                     last_progress_at = now
                 last_snapshot = current
+
+            if complete_check is not None:
+                try:
+                    complete_now = bool(complete_check())
+                except Exception:  # noqa: BLE001 - 完成判定失败按未完成处理
+                    complete_now = False
+                if complete_now and current:
+                    if progressed or completion_snapshot != current:
+                        completion_snapshot = current
+                        completion_since = now
+                    elif (
+                        completion_since is not None
+                        and now - completion_since >= settle_s
+                    ):
+                        message = (
+                            "MAPI 完成判定：{} 的本地输出已写完并稳定 {:.0f} 秒，"
+                            "但第 {}/{} 次 HTTP 请求仍没有响应；按 MIDAS 已完成处理，"
+                            "继续导结果表（已等待 {:.0f} 秒）".format(
+                                label, now - completion_since, attempt, attempts,
+                                elapsed,
+                            )
+                        )
+                        self._report(message, warning=True)
+                        close = getattr(transport, "close", None)
+                        if callable(close):
+                            close()
+                        raise MapiCompletedWithoutResponse(message)
+                else:
+                    completion_snapshot = None
+                    completion_since = None
 
             if probe is not None:
                 idle = now - last_progress_at
@@ -255,7 +341,9 @@ class MapiClient:
     def call(self, method: str, command: str, body: Any | None = None,
              *, timeout: float | None = None,
              progress_probe: Callable[[], Any] | None = None,
-             stall_timeout_s: float | None = None) -> Any:
+             stall_timeout_s: float | None = None,
+             completion_probe: Callable[[], bool] | None = None,
+             completion_settle_s: float = 0.0) -> Any:
         url = self.config.base_url + command
         headers = {"Content-Type": "application/json", "MAPI-Key": self.config.key}
         timeout = timeout or self.config.timeout_s
@@ -273,7 +361,11 @@ class MapiClient:
                     started=started,
                     progress_probe=progress_probe,
                     stall_timeout_s=stall_timeout_s,
+                    completion_probe=completion_probe,
+                    completion_settle_s=completion_settle_s,
                 )
+            except MapiCompletedWithoutResponse:
+                raise
             except MapiProgressTimeout:
                 raise
             except Exception as exc:  # 网络层
@@ -365,11 +457,22 @@ class MapiClient:
         *,
         progress_probe: Callable[[], Any] | None = None,
         stall_timeout_s: float | None = None,
+        completion_probe: Callable[[], bool] | None = None,
+        completion_settle_s: float = 0.0,
     ) -> Any:
-        return self.call(
-            "Post", ENDPOINTS["analyse"], {}, timeout=timeout,
-            progress_probe=progress_probe, stall_timeout_s=stall_timeout_s,
-        )
+        try:
+            return self.call(
+                "Post", ENDPOINTS["analyse"], {}, timeout=timeout,
+                progress_probe=progress_probe, stall_timeout_s=stall_timeout_s,
+                completion_probe=completion_probe,
+                completion_settle_s=completion_settle_s,
+            )
+        except MapiCompletedWithoutResponse:
+            # 本地输出已经证明分析完成；把长连接丢掉，后续导表请求照常验证结果。
+            return {
+                "message": "MIDAS CIVIL NX command complete",
+                "completion_inferred_from_output": True,
+            }
 
     def save_as(self, path: str) -> Any:
         return self.call("Post", ENDPOINTS["save_as"], {"Argument": str(path)})

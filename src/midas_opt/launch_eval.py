@@ -74,6 +74,8 @@ ANALYSIS_RESULT_WAIT_S = 300.0
 ANALYSIS_MARKER_SCHEMA = "m4_case_analysis_v1"
 DEFAULT_ANALYSIS_TIMEOUT_S = 4 * 3600.0
 DEFAULT_ANALYSIS_STALL_TIMEOUT_S = 30 * 60.0
+DEFAULT_ANALYSIS_COMPLETION_SETTLE_S = 20.0
+ANALYSIS_COMPLETION_MARKER = "TOTAL ELAPSED TIME"
 _ANALYSIS_PROGRESS_FILES = (
     "model.OUT", "model.CA6", "model.CA1", "model.TD1",
 )
@@ -116,6 +118,8 @@ class MapiEvaluationGateway(MapiGateway, Protocol):
         self, timeout: float | None = None, *,
         progress_probe: Callable[[], Any] | None = None,
         stall_timeout_s: float | None = None,
+        completion_probe: Callable[[], bool] | None = None,
+        completion_settle_s: float = 0.0,
     ) -> Any: ...
 
     def post_table(self, argument: dict[str, Any], *,
@@ -155,6 +159,47 @@ def _analysis_progress_probe(model_path: Path) -> Callable[[], tuple[Any, ...]]:
                 continue
             snapshot.append((name, int(stat.st_size), int(stat.st_mtime_ns)))
         return tuple(snapshot)
+
+    return probe
+
+
+def _analysis_completion_probe(
+    model_path: Path,
+    baseline: Sequence[tuple[Any, ...]],
+) -> Callable[[], bool]:
+    """分析输出已经写完（OUT 尾部出现总耗时、CA6 已生成）且不同于请求前。"""
+    case_dir = model_path.parent
+    baseline_map = {
+        str(item[0]): (int(item[1]), int(item[2]))
+        for item in baseline
+        if len(item) >= 3
+    }
+    out_path = case_dir / "model.OUT"
+    ca6_path = case_dir / "model.CA6"
+
+    def probe() -> bool:
+        try:
+            out_stat = out_path.stat()
+            ca6_stat = ca6_path.stat()
+        except OSError:
+            return False
+        if out_stat.st_size <= 0 or ca6_stat.st_size <= 0:
+            return False
+        if baseline_map.get(out_path.name) == (
+            int(out_stat.st_size), int(out_stat.st_mtime_ns)
+        ):
+            return False
+        if baseline_map.get(ca6_path.name) == (
+            int(ca6_stat.st_size), int(ca6_stat.st_mtime_ns)
+        ):
+            return False
+        try:
+            with out_path.open("rb") as stream:
+                stream.seek(max(0, out_stat.st_size - 65536))
+                tail = stream.read().decode("utf-8", "ignore")
+        except OSError:
+            return False
+        return ANALYSIS_COMPLETION_MARKER in tail
 
     return probe
 
@@ -288,6 +333,7 @@ class LaunchEvaluator:
         save_models: bool = True,
         analysis_timeout_s: float = DEFAULT_ANALYSIS_TIMEOUT_S,
         analysis_stall_timeout_s: float = DEFAULT_ANALYSIS_STALL_TIMEOUT_S,
+        analysis_completion_settle_s: float = DEFAULT_ANALYSIS_COMPLETION_SETTLE_S,
         table_timeout_s: float = 600.0,
         solver: str = SOLVER_NAME,
     ) -> None:
@@ -307,6 +353,7 @@ class LaunchEvaluator:
         self.save_models = bool(save_models)
         self.analysis_timeout_s = float(analysis_timeout_s)
         self.analysis_stall_timeout_s = float(analysis_stall_timeout_s)
+        self.analysis_completion_settle_s = float(analysis_completion_settle_s)
         self.table_timeout_s = float(table_timeout_s)
         self.solver = str(solver)
 
@@ -427,10 +474,16 @@ class LaunchEvaluator:
 
         # 分析前必须先保存模型（save_models 默认打开）；避免 MIDAS 弹保存框。
         try:
+            progress_probe = _analysis_progress_probe(model_path)
+            completion_probe = _analysis_completion_probe(
+                model_path, progress_probe()
+            )
             response = self.gateway.analyse(
                 timeout=self.analysis_timeout_s,
-                progress_probe=_analysis_progress_probe(model_path),
+                progress_probe=progress_probe,
                 stall_timeout_s=self.analysis_stall_timeout_s,
+                completion_probe=completion_probe,
+                completion_settle_s=self.analysis_completion_settle_s,
             )
             failure = _analysis_failure_text(response)
             if failure:

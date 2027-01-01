@@ -73,11 +73,15 @@ class HttpMapiGateway:
         *,
         progress_probe: Any | None = None,
         stall_timeout_s: float | None = None,
+        completion_probe: Any | None = None,
+        completion_settle_s: float = 0.0,
     ) -> Any:
         return self.client.analyse(
             timeout=timeout,
             progress_probe=progress_probe,
             stall_timeout_s=stall_timeout_s,
+            completion_probe=completion_probe,
+            completion_settle_s=completion_settle_s,
         )
 
     def post_table(self, argument: dict[str, Any], *,
