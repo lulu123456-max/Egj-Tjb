@@ -67,8 +67,22 @@ class HttpMapiGateway:
             result = self.client.call("Delete", f"/db/{code}/{int(item_id)}")
         return result
 
-    def analyse(self, timeout: float | None = None) -> Any:
-        return self.client.analyse(timeout=timeout)
+    def analyse(
+        self,
+        timeout: float | None = None,
+        *,
+        progress_probe: Any | None = None,
+        stall_timeout_s: float | None = None,
+        completion_probe: Any | None = None,
+        completion_settle_s: float = 0.0,
+    ) -> Any:
+        return self.client.analyse(
+            timeout=timeout,
+            progress_probe=progress_probe,
+            stall_timeout_s=stall_timeout_s,
+            completion_probe=completion_probe,
+            completion_settle_s=completion_settle_s,
+        )
 
     def post_table(self, argument: dict[str, Any], *,
                    timeout: float | None = None) -> Any:

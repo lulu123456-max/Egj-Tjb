@@ -47,7 +47,10 @@ from src.midas_opt.launch_state import (  # noqa: E402
     request_fingerprint,
     safe_component,
 )
-from src.midas_opt.mapi_client import ClientAbsent  # noqa: E402
+from src.midas_opt.mapi_client import (  # noqa: E402
+    ClientAbsent,
+    MapiProgressTimeout,
+)
 
 
 def _request(case_ids: tuple[str, ...], task_id: str = "TASK-PARALLEL-TEST"):
@@ -319,7 +322,68 @@ class TestParallelRequest(unittest.TestCase):
         self.assertEqual(replacements, [(1, failed)])
         self.assertEqual(failed.seen, ["C1"])
         self.assertEqual(replacement.seen, ["C1", "C2"])
+
+    def test_worker_no_progress_restarts_and_requeues_case(self):
+        class StalledEvaluator(RecordingEvaluator):
+            def __init__(self):
+                super().__init__("STALLED")
+                self.stalled = False
+
+            def evaluate_case(self, request, case):
+                if not self.stalled:
+                    self.stalled = True
+                    with self._lock:
+                        self.seen.append(case.case_id)
+                    raise MapiProgressTimeout(
+                        "MAPI 等待中止：连续 1800 秒未见 MIDAS 输出变化"
+                    )
+                return super().evaluate_case(request, case)
+
+        request = _request(("C1",))
+        stalled = StalledEvaluator()
+        replacement = RecordingEvaluator("B")
+        replacements: list[int] = []
+        logs: list[str] = []
+
+        def replacer(index, _evaluator):
+            replacements.append(index)
+            return replacement
+
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = run_parallel_analysis_request(
+                request, (stalled,), exchange_dir=directory,
+                worker_replacer=replacer, case_attempts=1, log=logs.append,
+            )
+            response_exists = outcome.response_path.is_file()
+
+        self.assertEqual(replacements, [1])
+        self.assertEqual(stalled.seen, ["C1"])
+        self.assertEqual(replacement.seen, ["C1"])
+        self.assertTrue(response_exists)
         self.assertTrue(all(result.ok for result in outcome.results.values()))
+        self.assertTrue(
+            any("长时间没有输出进展" in message for message in logs), logs
+        )
+
+    def test_no_progress_without_replacer_is_not_retried_on_same_worker(self):
+        class StalledEvaluator:
+            def __init__(self):
+                self.calls = 0
+
+            def evaluate_case(self, _request, _case):
+                self.calls += 1
+                raise MapiProgressTimeout("MAPI 等待中止：判定无进展")
+
+        evaluator = StalledEvaluator()
+        with tempfile.TemporaryDirectory() as directory:
+            outcome = run_parallel_analysis_request(
+                _request(("C1",)), (evaluator,), exchange_dir=directory,
+                case_attempts=2,
+            )
+
+        self.assertEqual(evaluator.calls, 1)
+        self.assertFalse(outcome.results["C1"].ok)
+        self.assertEqual(outcome.results["C1"].error_code, "SOLVER_FAILED")
 
     def test_worker_result_disconnect_restarts_and_requeues_case(self):
         request = _request(("C1", "C2"))
@@ -535,6 +599,35 @@ class TestWorkerLaunch(unittest.TestCase):
             self.assertEqual(
                 [path.name for path in run_dirs], ["worker_1", "worker_2"]
             )
+        finally:
+            workers.close()
+
+    def test_worker_mapi_events_reach_batch_log_with_instance_prefix(self):
+        captured: dict[str, object] = {}
+        logs: list[str] = []
+
+        def new_evaluator(*_args, **kwargs):
+            captured.update(kwargs)
+            evaluator = Mock()
+            evaluator.preflight = Mock()
+            return evaluator
+
+        with patch.object(
+            launch_parallel, "_new_evaluator", side_effect=new_evaluator
+        ), patch.object(launch_parallel.time, "sleep"), patch.object(
+            launch_parallel, "log_event"
+        ):
+            workers = launch_dedicated_evaluators(
+                1, "bridge.mcb", profile=object(),
+                session_factory=_FakeSession, log=logs.append,
+            )
+        try:
+            self.assertEqual(captured["analysis_timeout_s"], 14400.0)
+            self.assertEqual(captured["analysis_stall_timeout_s"], 1800.0)
+            callback = captured["event_log"]
+            self.assertTrue(callable(callback))
+            callback("MAPI 等待中：测试")
+            self.assertIn("[实例1] MAPI 等待中：测试", logs)
         finally:
             workers.close()
 

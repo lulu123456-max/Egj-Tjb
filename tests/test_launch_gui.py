@@ -129,6 +129,8 @@ class TestExecuteM4Preflight(unittest.TestCase):
         kwargs = runner.call_args.kwargs
         self.assertEqual(kwargs["workers"], 3)
         self.assertFalse(kwargs["save_models"])
+        self.assertEqual(kwargs["analysis_timeout_s"], 14400.0)
+        self.assertEqual(kwargs["analysis_stall_timeout_s"], 1800.0)
         probe.assert_not_called()
 
     def test_execute_auto_probes_when_workers_not_given(self):
